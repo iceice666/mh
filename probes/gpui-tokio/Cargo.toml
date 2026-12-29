@@ -1,0 +1,14 @@
+[package]
+name = "probe-gpui-tokio"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { version = "=0.3.0" }
+# gpui 0.3.0 has no platform backend of its own: the window system code lives
+# in this second crate. Same feature set as gpui's own examples.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
