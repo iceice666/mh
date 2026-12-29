@@ -1,0 +1,16 @@
+[package]
+name = "probe-quickjs-limits"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# `futures` is only for the `async_*` scenarios, which try rquickjs's own
+# future <-> Promise bridge. The harness itself uses the plain sync runtime.
+rquickjs = { version = "=0.15.0", features = ["futures"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.release]
+debug = 1

@@ -1,0 +1,4 @@
+# Probes are throwaway programs. Send their build output to the repo's
+# ignored /target/ directory so nothing here shows up in `git status`.
+[build]
+target-dir = "../target"
