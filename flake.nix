@@ -24,6 +24,9 @@
             rustfmt
             rust-analyzer
 
+            # For ci/check-deps.sh.
+            jq
+
             # Sets LIBCLANG_PATH and the header search paths for the `bindgen` feature of
             # rquickjs, which is needed on targets that have no pre-generated bindings.
             rustPlatform.bindgenHook
