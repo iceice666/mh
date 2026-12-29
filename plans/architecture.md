@@ -15,7 +15,7 @@ flowchart LR
     subgraph server["Server process（server profile）"]
         direction TB
         agent["<b>agent-default</b><br>Agent loop，提供 AgentService"]
-        impls["<b>Agent 這一層的實作</b><br>session-sqlite · llm-core · tools-core<br>auth-siwc · contrib-core"]
+        impls["<b>Agent 這一層的實作</b><br>session-sqlite · llm-core · tools-core<br>auth-siwc · contrib-core · host-admin"]
         jshost["<b>js-host</b><br>每個 JS 插件一個 QuickJS runtime"]
         rpcserver["<b>rpc-server</b><br>把請求轉給本機的 Service"]
         coreserver["<b>mh-core</b><br>Scope、Service、事件、task"]
@@ -24,15 +24,23 @@ flowchart LR
     rpcclient <-->|"AgentService · AuthService · UiFeed<br>（WebSocket）"| rpcserver
 ```
 
-UI 和 agent 之間只有一條連線，上面走 `AgentService`、`AuthService`、`UiFeed` 三個 contract。`desktop` profile 把兩邊的插件放進同一個 process，不載入 `rpc-client` 和 `rpc-server`。
+UI 和 agent 之間只有一條連線，上面走 `AgentService`、`AuthService`、`UiFeed` 三個 contract。
 
-單機使用時，`desktop` profile 把兩邊的插件放進同一個 process，UI 插件直接拿到本機的 Service。UI 插件的程式碼在兩種情況下完全相同。
+單機使用時，`desktop` profile 把兩邊的插件放進同一個 process，不載入 `rpc-client` 和 `rpc-server`，UI 插件直接拿到本機的 Service。UI 插件的程式碼在兩種情況下完全相同。
 
 ## Repository 結構
 
-一個 Cargo workspace，分成核心、contract、插件三層。依賴方向只有一個：插件依賴 contract 和核心，contract 可以依賴核心，核心不依賴 contract 和插件。
+一個 Cargo workspace，分成核心、contract、插件三層。依賴方向只有一個：插件依賴 contract 和核心，contract 可以依賴核心，核心不依賴 contract 和插件。這裡的核心指 `mh-core`。`crates/` 底下的 `siwc` 和 `ui-native-api` 是給插件用的函式庫，可以依賴 contract。
 
-定義事件的 contract crate 必須依賴 `mh-core`：`Event` trait 在 `mh-core`，Rust 的 orphan rule 不允許由第三個 crate 替別人的型別實作它。沒有事件的 contract 不依賴核心，例如 `contracts/auth`。
+定義事件或 registry 的 contract crate 必須依賴 `mh-core`。`Event` trait 在 `mh-core`，Rust 的 orphan rule 不允許由第三個 crate 替別人的型別實作它；[registry](contracts.md#registry) 的方法則用到 `mh-core` 的 `Context` 和 `Callback`。兩者都沒有的 contract 不依賴核心，例如 `contracts/auth`。
+
+Contract 之間的依賴也只有一個方向：
+
+- `auth` 和 `session` 在最底下，不依賴其他 contract。`session` 放 `SessionId`、`TurnId`、`AgentId` 這些 id，`auth` 放 `ProviderId`。
+- `tools` 和 `llm` 在中間，互不依賴。`Llm` 用自己的型別描述 tool，由 `agent-default` 從 `ToolInfo` 轉過去。
+- `agent` 在最上面。
+- `ui` 只依賴 `session`，`remote` 不依賴其他 contract。
+- `SessionStore` 存的是事件的種類和 JSON，所以 `session` 不用認識 `agent` 裡的事件型別。
 
 ```text
 mh/
@@ -41,31 +49,35 @@ mh/
 │   ├── mh-profile/              # 讀 TOML、解析插件清單、XDG 路徑
 │   ├── mh-cli/                  # binary；列出所有編進來的插件
 │   ├── siwc/                    # Sign in with ChatGPT 的登入流程；是函式庫，不是插件
-│   └── ui-native-api/           # 綁定 gpui 的 View 型別；是函式庫，不是插件
+│   └── ui-native-api/           # ViewHost、View 型別、啟動 gpui 的程式；是函式庫，不是插件
 ├── contracts/
-│   ├── agent/                   # AgentService、AgentRegistry、Approvals、Session 事件型別
-│   ├── auth/                    # AuthService
-│   ├── llm/
-│   ├── tools/
-│   ├── session/
+│   ├── agent/                   # AgentService、AgentRegistry、Approvals、Session 事件型別、context.build
+│   ├── auth/                    # AuthService、Credentials、ProviderId
+│   ├── llm/                     # Llm、LlmProtocols、訊息和串流型別
+│   ├── tools/                   # ToolRegistry、ToolDef、ToolCx、tool.before、tool.after
+│   ├── session/                 # SessionStore、SessionId 這些 id
+│   ├── remote/                  # 連線狀態的事件
 │   └── ui/                      # UiShell、UiRegistry、UiFeed、slot、貢獻、Action
 ├── plugins/
 │   ├── agent-default/
 │   ├── approval-default/
 │   ├── contrib-core/            # 提供 UiRegistry 和 UiFeed
+│   ├── host-admin/              # 停用和啟用插件的 Command；建構時拿到 Runtime
 │   ├── session-sqlite/
 │   ├── llm-core/
 │   ├── llm-openai-chat/
 │   ├── llm-openai-responses/
 │   ├── llm-anthropic-messages/
-│   ├── auth-siwc/               # 保管和 refresh 憑證；提供 AuthService
-│   ├── tools-core/
+│   ├── auth-siwc/               # 保管和 refresh 憑證；提供 AuthService 和 Credentials
+│   ├── tools-core/              # ToolRegistry、tool 呼叫的流程、read_output
 │   ├── tool-fs/
 │   ├── tool-shell/
 │   ├── ptc-quickjs/             # run_script tool
 │   ├── js-host/                 # QuickJS、oxc 轉譯
 │   ├── rpc-server/
 │   ├── rpc-client/
+│   ├── cli-run/                 # 命令列前端：送 prompt、印事件、回答核准
+│   ├── cli-auth/                # 命令列的登入、匯出、匯入
 │   ├── ui-shell/
 │   ├── ui-chat/
 │   ├── ui-sessions/
@@ -82,6 +94,7 @@ mh/
 ```
 
 - `mh-core` 的依賴清單裡不能出現 `contracts/` 或 `plugins/` 底下的任何 crate。CI 檢查這一條。
-- gpui 只能出現在 `ui-native-api` 和名稱以 `ui-` 開頭的插件裡。CI 也檢查這一條。
-- Rust toolchain 全部由 `flake.nix` 定義，版本由 `flake.lock` 釘住，不用 `rust-toolchain.toml`。要釘住是因為 gpui 不保證最低支援的 Rust 版本。CI 也在同一個 dev shell 裡跑。
-- `siwc` 只依賴 `contracts/auth` 的資料型別，不依賴 `mh-core`，所以 `contracts/auth` 也不能依賴 `mh-core`。用它的有 `mh-cli`、`auth-siwc`、`ui-auth`。
+- gpui 只能出現在 `ui-native-api` 和名稱以 `ui-` 開頭的插件的直接依賴裡。CI 也檢查這一條。`mh-cli` 要在主執行緒啟動 gpui，所以在 `gui` feature 底下依賴 `ui-native-api`，自己不直接依賴 gpui，見[執行緒](ui.md#執行緒)。
+- Rust toolchain 全部由 `flake.nix` 定義，版本由 `flake.lock` 釘住，不用 `rust-toolchain.toml`。要釘住是因為 gpui 不保證最低支援的 Rust 版本，而 oxc 要求的版本又緊跟最新的 stable。CI 也在同一個 dev shell 裡跑。
+- gpui、GPUI Kit 和 oxc 都還在頻繁發版，釘在確切的版號。升級其中一個，或升級 `flake.lock` 裡的 Rust，要當成同一次修改一起驗證。
+- `siwc` 只依賴 `contracts/auth` 的資料型別，不依賴 `mh-core`，所以 `contracts/auth` 也不能依賴 `mh-core`。用它的有 `cli-auth`、`auth-siwc`、`ui-auth`。

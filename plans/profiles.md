@@ -25,6 +25,7 @@ plugins = [
     "agent-default",
     "approval-default",
     "contrib-core",
+    "host-admin",
     "js-host",
     "ui-shell",
     "ui-chat",
@@ -52,7 +53,7 @@ await_timeout_ms = 30000 # 等一個 Promise
 plugins = ["rpc-client", "ui-shell", "ui-chat", "ui-sessions", "ui-status", "ui-auth"]
 
 [plugin.rpc-client]
-url = "ws://my-server:7400"
+url = "ws://127.0.0.1:7400" # 經過 SSH tunnel 連到 server
 token_file = "~/.config/mh/token"
 ```
 
@@ -73,6 +74,7 @@ plugins = [
     "agent-default",
     "approval-default",
     "contrib-core",
+    "host-admin",
     "js-host",
     "rpc-server",
 ]
@@ -80,7 +82,7 @@ plugins = [
 [plugin.rpc-server]
 bind = "127.0.0.1:7400"
 token_file = "~/.config/mh/token"
-export = ["agent", "auth", "ui"]
+export = ["agent.service", "auth.service", "ui.feed"]
 allow_remote_credential_import = false
 ```
 
@@ -88,10 +90,48 @@ allow_remote_credential_import = false
 
 - 啟動順序由 `requires` 決定，不由清單順序決定。
 - 列出的插件找不到、或設定區塊有不認識的欄位時，啟動失敗並指出是哪一行。
+- 清單裡有兩個插件提供同一個 Service 時，啟動失敗並指出是哪兩個。
 - 啟動完成後仍有插件停在 Pending，`mh` 印出它在等哪個 Service。
 - 插件的設定型別由插件自己定義。`mh-cli` 把對應的區塊交給插件的建構函式，核心不經手設定。
+- `export` 用的是 [Service 的名稱](contracts.md#service-的名稱)。
 
-上面的埠號和數值是示意，還沒定。
+上面的埠號和數值是示意，還沒定。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
+
+## 覆寫內建的 profile
+
+Repo 裡的 `profiles/` 是內建的三份 profile，編進 binary。使用者在設定目錄放一份 `<name>.toml`，有兩種寫法：
+
+- 有 `extends`：疊在指定的內建 profile 上面。插件清單用 `add` 和 `remove` 調整，設定區塊逐欄位蓋過內建的值。內建清單之後新增的插件，這份 profile 會自動跟上。
+- 沒有 `extends`：是一份完整的 profile。同名的內建 profile 不再使用。
+
+```toml
+# ~/.config/mh/desktop.toml
+[profile]
+extends = "desktop"
+remove = ["ptc-quickjs"]
+
+[plugin.llm-core]
+default_model = "<provider>/<model>"
+```
+
+## 命令列
+
+命令列的前端也是插件。它需要的 Service 用 `requires` 宣告；要傳回 `mh-cli` 的結果（例如 exit code）透過建構函式拿到的 channel 送。
+
+| 命令 | 載入的插件 | 做什麼 |
+| --- | --- | --- |
+| `mh --profile <name>` | Profile 列出的全部 | 啟動，直到視窗關閉或收到訊號 |
+| `mh run [--profile <name>] [--session <id>] <prompt>` | Profile 的插件，去掉名稱以 `ui-` 開頭的，加上 `cli-run` | 送一個 prompt，把事件印成文字，turn 結束後離開 |
+| `mh auth login <provider>` | `auth-siwc`、`cli-auth` | 在本機登入，憑證存在本機 |
+| `mh auth push` | `rpc-client`、`cli-auth` | 替 server 登入，把憑證交給它 |
+| `mh auth export --host-id <id>` | `cli-auth` | 替另一台機器登入，把憑證寫成檔案 |
+| `mh auth import <file>` | `auth-siwc`、`cli-auth` | 匯入一份憑證檔 |
+| `mh auth host-id` | `cli-auth` | 印出這台機器的 host id |
+
+- `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
+- `mh auth` 的命令不用 profile 的插件清單，只從 profile 取用到的插件的設定區塊。`push` 預設讀 `remote`，其餘預設讀 `desktop`，都可以用 `--profile` 換一份。
+- `cli-run` 遇到核准請求時，stdin 是 TTY 就印出呼叫內容並問 y/n；不是 TTY 就回答拒絕。
+- Session 資料庫或登入憑證已經被另一個 mh process 鎖住時，要載入對應插件的命令直接失敗，見[檔案位置](#檔案位置)。那個 process 是 server 的話，可以加 `--profile remote` 連過去。
 
 ## 檔案位置
 
@@ -100,13 +140,21 @@ mh 照 XDG Base Directory 放檔案。有設環境變數就用環境變數，沒
 | 內容 | 環境變數 | 預設路徑 |
 | --- | --- | --- |
 | 使用者的 profile、provider 設定、token、JS 和 TS 插件 | `XDG_CONFIG_HOME` | `~/.config/mh/` |
-| Session 資料庫、登入憑證、host id | `XDG_DATA_HOME` | `~/.local/share/mh/` |
+| Session 資料庫、截斷的 tool 輸出、登入憑證、host id、`client_id` | `XDG_DATA_HOME` | `~/.local/share/mh/` |
 | Log | `XDG_STATE_HOME` | `~/.local/state/mh/` |
 | 轉譯後的 TS | `XDG_CACHE_HOME` | `~/.cache/mh/` |
 
-Repo 裡的 `profiles/` 是內建的三份 profile。使用者在設定目錄放同名的檔案就會蓋過內建的。
+Session 資料庫和登入憑證同時只給一個 mh process 寫。`session-sqlite` 和 `auth-siwc` 各自在 `apply` 裡拿一把獨佔的檔案鎖，結束時用 effect 放掉。拿不到鎖時 `apply` 失敗，錯誤訊息指出持有鎖的 pid。這兩把鎖保證兩件事：
 
-- 內建的三份 profile 編進 binary。設定目錄有同名的檔案時，用設定目錄的。
+- 啟動時的 [crash 補救](agent.md#log-的不變式)不會動到另一個 process 正在跑的 turn。
+- 同一份憑證不會被兩個 process 同時 refresh。
+
+`remote` profile 不載入這兩個插件，所以可以同時開好幾個。
+
+Host id 和 `client_id` 不在鎖的範圍裡。這兩個檔案建立之後不再改，`siwc` 用原子性的方式建立，所以 `mh auth push` 和 `mh auth export` 可以在另一個 mh 執行時使用。
+
+其他規則：
+
 - JS 和 TS 插件放在 `~/.config/mh/plugins/`。
 - 設定檔裡的 `~` 由 mh 展開。
 - 第一版不支援 Windows。

@@ -12,17 +12,17 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 
 | 檔案 | 內容 |
 | --- | --- |
-| [milestones.md](milestones.md) | 五個步驟和完成條件；實作進度記在這裡 |
-| [decisions.md](decisions.md) | 每個決策的選擇和狀態 |
+| [milestones.md](milestones.md) | 開工前的實驗、五個步驟和完成條件；實作進度記在這裡 |
+| [decisions.md](decisions.md) | 每個決策的選擇和狀態、還沒確認的建議值 |
 | [architecture.md](architecture.md) | Process 之間的關係、Repository 結構、依賴規則 |
 | [runtime-core.md](runtime-core.md) | `mh-core`：Plugin、primitive、生命週期、事件 |
-| [contracts.md](contracts.md) | Local 和可遠端的 contract、給 JS 的介面 |
+| [contracts.md](contracts.md) | Local 和可遠端的 contract、Service 的名稱、registry、版本、給 JS 的介面 |
 | [plugins.md](plugins.md) | Rust 插件、JS 插件、programmatic tool calling |
-| [agent.md](agent.md) | `AgentService`、session 事件、agent loop、tool 核准 |
+| [agent.md](agent.md) | `AgentService`、session 事件、agent loop、tool、tool 核准 |
 | [llm-auth.md](llm-auth.md) | LLM provider、Sign in with ChatGPT、在 server 上登入 |
-| [remote.md](remote.md) | `rpc-server`、`rpc-client`、訊息格式、失敗語意 |
+| [remote.md](remote.md) | `rpc-server`、`rpc-client`、訊息格式、連線狀態、失敗語意 |
 | [ui.md](ui.md) | Slot、貢獻、執行緒、gpui |
-| [profiles.md](profiles.md) | 三份 profile、設定規則、檔案位置 |
+| [profiles.md](profiles.md) | 三份 profile、設定規則、命令列、檔案位置 |
 | [references.md](references.md) | 外部資料 |
 
 ## 目標與非目標

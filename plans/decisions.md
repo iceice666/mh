@@ -36,9 +36,7 @@
 | 子 scope | 第七個 primitive child，給 js-host 用 | 已定案 |
 | Tool 核准的表達方式 | 事件上的 approval 欄位；Intercept 只有 Continue 和 Reject | 已定案 |
 | Programmatic tool calling | 留在第一版，由 ptc-quickjs 提供 | 已定案 |
-| Contract 和核心的依賴 | Contract 可以依賴 `mh-core`，反向禁止；沒有事件的 contract 不依賴 | 已定案 |
 | 事件模式 | 用 `Event::Mode` 宣告，是 `Notification` 或 `Interception` | 已定案 |
-| 事件 handler 的時限 | 核心預設不設，由 `on_with` 選填；JS handler 由 `js-host` 管 | 已定案 |
 | 操作 runtime 的介面 | `Runtime` 型別，只給 host 用，不放進 `ctx` | 已定案 |
 | 插件的設定 | 由建構函式接收，核心不經手 | 已定案 |
 | Handler 的生效和取消 | `apply` 成功後才生效；dispose 時直接取消，攔截事件視為拒絕 | 已定案 |
@@ -46,13 +44,126 @@
 | 子 scope 的啟用和結束 | 先暫存，用 `activate` 啟用、`dispose` 單獨結束 | 已定案 |
 | Rust toolchain | 全部由 `flake.nix` 定義，不用 `rust-toolchain.toml` | 已定案 |
 
+## 2026-12-29 的 review 之後
+
+下面是 review 之後加進 spec 的選擇，全部還沒確認。前兩列取代了上表原本的兩列。其餘有幾列也改寫了各檔原本的做法，改之前的內容在 git 歷史裡。
+
+Runtime 核心：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| Contract 和核心的依賴 | Contract 可以依賴 `mh-core`，反向禁止；沒有事件也沒有 registry 的 contract 不依賴。原本只寫「沒有事件」 | 建議 |
+| 事件 handler 的時限 | 攔截事件預設不設，通知事件預設 5 秒；由 `on_with` 覆寫；JS handler 的時限由 `js-host` 用同一個欄位設定。原本兩種都不設 | 建議 |
+| 第八個 primitive | 在已定案的七個之外加 `callback`：交給別的插件呼叫的程式都是 `Callback`（View 工廠除外），scope 結束時取消執行中的呼叫 | 建議 |
+| Registry 的形狀 | 註冊方法收註冊者的 `&Context`，由 registry 登記撤銷；沒有 `unregister` | 建議 |
+| `ServiceKey` | 從 trait 型別的 `TypeId` 來，contract crate 不用實作任何東西 | 建議 |
+| `provide` 的檢查 | 全部靠 manifest：`start` 檢查重複的提供者，沒宣告的 key 回傳錯誤；子 scope 不能 `provide` | 建議 |
+| Dispose 的順序 | 先把 Service 標成撤回中，等消費者結束，最後才釋放；超時後剩下的 effect 仍然執行，Service 仍然釋放 | 建議 |
+| `Runtime` 回傳的時間點 | `start`、`enable`、`disable` 等 runtime 靜止才回傳；`add` 只能在 `start` 之前；插件並行 `apply`；轉換由 runtime 自己的 task 執行 | 建議 |
+| Host 怎麼用 Service | 命令列前端也是插件（`cli-run`、`cli-auth`）；`Runtime` 沒有取得 Service 的方法 | 建議 |
+| 執行期停用插件的入口 | `host-admin` 插件，建構時從 `mh-cli` 拿到 `Runtime`；用 `UiRegistry` 替每個插件註冊一個 Command；不列出停用後無法再啟用的插件 | 建議 |
+| Panic | `apply` 和 handler 的 panic 當成錯誤；task 和 effect 的只記 log；callback 的記 log，呼叫者得到 `Gone` | 建議 |
+| 拒絕的原因 | `Rejected` 分成 handler 拒絕、出錯、逾時、scope 結束四種 | 建議 |
+| `emit` 進行中的 handler | `emit` 開始時決定要呼叫哪些；scope 已經結束的跳過 | 建議 |
+| Service 的字串名稱 | 每個 Service 一個固定名稱，格式是「contract 目錄名.角色」；匯出清單、JS、RPC 共用 | 建議 |
+| Contract 之間的依賴 | `auth`、`session` 在最底下，`tools`、`llm` 在中間而且互不依賴，`agent` 在最上面 | 建議 |
+| 版本 | Contract crate 不各自算 semver；事件 log 和 JS 介面各有版本 | 建議 |
+
+Agent 這一層：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 核准的順序 | `approval-default` 排在所有預設優先權的 handler 後面 | 建議 |
+| 核准的雜湊 | `Approved` 帶呼叫內容的雜湊，執行前核對；對不上就不執行 | 建議 |
+| Handler 出問題時的 turn | 原因不是 handler 拒絕時，turn 以失敗結束，不把它當成拒絕交給模型；巢狀的呼叫也一樣 | 建議 |
+| Tool 不能用時的 turn | `NotAllowed` 和 `Gone` 寫成錯誤的 `ToolResult`，turn 繼續 | 建議 |
+| Tool 呼叫的流程 | 由 `tools-core` 的 `ToolRegistry::call` 負責；`run` 拿到 `ToolCx`；巢狀呼叫走同一條流程 | 建議 |
+| `tool.after` 的模式 | 通知 | 建議 |
+| `tool-fs` 的範圍 | `cwd` 底下，先解析 symlink；mh 自己的四個目錄一律拒絕 | 建議 |
+| 截斷的 tool 輸出 | 用 `tools-core` 內建的 `read_output` 讀回 | 建議 |
+| 資料目錄的鎖 | Session 資料庫和登入憑證只給一個 process 寫；`session-sqlite` 和 `auth-siwc` 各拿一把檔案鎖 | 建議 |
+| 輸入的大小 | `prompt` 的輸入有上限，本機呼叫也一樣，讓每一筆 durable 事件都放得進一則遠端訊息 | 建議 |
+| Log 的不變式 | 任何結束方式都補齊 `ToolResult` 和 `ApprovalResolved`；被中斷的回覆只留文字 | 建議 |
+| `AssistantDelta` 的識別 | 第幾則回覆、第幾次嘗試、位移 | 建議 |
+| Session 的建立和清單 | `create_session` 帶 `RequestKey`；`list_sessions` 分頁；`watch_sessions` 訂閱變更 | 建議 |
+| Session 的模型 | `SessionOpts.model` 和 `set_model`，優先於 agent 定義的模型 | 建議 |
+| Session 的標題 | 第一則 `UserMessage` 的開頭；第一版不能改名和刪除 | 建議 |
+| 子 session 的範圍 | 屬於開出它的那個 turn；父 turn 結束後不能再 `prompt` | 建議 |
+| Agent 定義不在時的 `prompt` | 回傳 `AgentUnavailable`，不寫事件 | 建議 |
+| 推理區塊的重用 | Provider、模型、認證方式都相同才送回 | 建議 |
+| Zen 上的 Gemini | 第一版走 `llm-openai-chat`，靠 gateway 轉換；不行就不支援 | 建議 |
+
+登入：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 登入時送出的 host id | 憑證最後存放的那台機器的，用 `AuthService::host_id` 取得 | 建議 |
+| 把 token 交給 `llm-core` | Local contract `Credentials`，由 `auth-siwc` 提供 | 建議 |
+| 多筆憑證記錄 | 鍵是 `client_id` 加 `sub`；每個 provider 記一筆使用中的；較舊的匯入被拒絕 | 建議 |
+| 登出 | 先向 OpenAI 撤銷，再刪掉本機的 token | 建議 |
+| 方案額度的請求 | 照 OpenAI 的 preview limitations 調整；用量上限不重試 | 建議 |
+
+Remote 和 UI：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 訂閱串流的內容 | Durable、live、快照、重置四種 | 建議 |
+| 連線狀態 | `rpc-client` 發出通知事件 `remote.link` | 建議 |
+| 沒有匯出的 Service | 握手時回報匯出清單；呼叫回傳 `not_exported` | 建議 |
+| gpui 的主執行緒 | App 迴圈由 `mh-cli` 啟動並活到 process 結束；`ui-shell` 只管視窗 | 建議 |
+| View 的註冊 | `ui-native-api` 裡的 `ViewHost`；`UiShell` 只收 Command 和 StatusItem，不用指定 slot | 建議 |
+| Slot | 第一版固定六個，插件不能宣告 | 建議 |
+| 快捷鍵衝突 | 插件名稱排前面的生效 | 建議 |
+
+設定、JS 和里程碑：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| Profile 的覆寫 | 有 `extends` 就疊在內建的上面；沒有就是完整的 profile | 建議 |
+| 命令列的核准 | `cli-run` 在 TTY 上問 y/n；不是 TTY 就拒絕 | 建議 |
+| JS 插件的全域功能 | `console`、計時器、`fetch`，以及 `js-host` 提供的 `mh` 模組；檔案和 process 透過 tool 呼叫 | 建議 |
+| JS 插件的信任 | 當成受信任的程式碼；上限是為了穩定 | 建議 |
+| 釘住版號的套件 | gpui、GPUI Kit、oxc；跟 `flake.lock` 一起升級 | 建議 |
+| 步驟 2 的切法 | 分成 2a 最小路徑和 2b 補齊；`mh-profile`、`mh-cli`、`tools-core` 在 2a | 建議 |
+| 開工前的實驗 | gpui 加 tokio、QuickJS 的上限在步驟 1 之前；SIWC 在步驟 2b 一開始 | 建議 |
+
 ## 未決問題
 
-第二階段開工前要決定：
+原本列的四個問題都有了建議的答案，在上面的表裡：
 
-- `mh-profile`、`mh-cli`、`tools-core` 沒有列在任何里程碑裡，要排進哪一步？
-- 步驟 2 只有命令列，但 shell tool 永遠要核准。使用者在命令列怎麼回答核准請求？
-- Session 的 agent 定義已經被卸載時，再對它 `prompt` 會怎樣？
-- [給 JS 插件的介面](contracts.md#給-js-插件的介面)說 key 用 contract crate 的目錄名，但 `agents` 對應的目錄是 `contracts/agent/`。要改 key、改目錄名，還是改規則？
+| 問題 | 答案在哪一列 |
+| --- | --- |
+| `mh-profile`、`mh-cli`、`tools-core` 排進哪一步 | 步驟 2 的切法 |
+| 命令列怎麼回答核准請求 | 命令列的核准 |
+| Agent 定義被卸載後再 `prompt` 會怎樣 | Agent 定義不在時的 `prompt` |
+| JS 的 key 和 contract 目錄名對不上 | Service 的字串名稱 |
 
-各節裡寫明是建議的做法和數字，還在等確認。
+還要實測才知道的事：
+
+- [SIWC 的三件事](llm-auth.md#要實測的事)：用 server 的 host id 登入、同一個 `client_id` 底下不同 host 的 session、方案額度能不能取回加密的推理內容。
+- [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。
+- [OpenCode Go](llm-auth.md#llm-provider) 每個模型走哪種協定。
+
+## 建議值
+
+散在各檔的數字都還沒確認，集中列在這裡。遠端訊息的上限在 review 之前是 1 MB，其餘沿用原本的數字或是新加的。
+
+| 數值 | 建議值 | 出處 |
+| --- | --- | --- |
+| Dispose 的時限 | 5 秒 | [Dispose 的順序](runtime-core.md#dispose-的順序) |
+| 超時後每個 effect 的時限 | 1 秒 | [Dispose 的順序](runtime-core.md#dispose-的順序) |
+| Task 的寬限時間 | 1 秒 | [Task 的取消](runtime-core.md#task-的取消) |
+| 通知事件 handler 的預設時限 | 5 秒 | [事件](runtime-core.md#事件) |
+| `approval-default` 的優先權 | 1000 | [Tool 核准](agent.md#tool-核准) |
+| Tool 輸出的上限 | 64 KB | [預設的 agent loop](agent.md#預設的-agent-loop) |
+| `list_sessions` 一頁的筆數 | 200 | [呼叫語意](agent.md#呼叫語意) |
+| Session 標題的長度 | 60 個字 | [AgentService](agent.md#agentservice) |
+| 模型呼叫的重試次數 | 3 次 | [LLM provider](llm-auth.md#llm-provider) |
+| 遠端單一訊息的上限 | 16 MB | [訊息格式](remote.md#訊息格式) |
+| `prompt` 輸入的上限 | 4 MB | [呼叫語意](agent.md#呼叫語意) |
+| RPC 的埠號 | 7400 | [profiles.md](profiles.md) |
+| JS 插件的記憶體上限 | 64 MB | [profiles.md](profiles.md) |
+| JS 同步執行的時限 | 1 秒 | [profiles.md](profiles.md) |
+| JS 等一個 Promise 的時限 | 30 秒 | [profiles.md](profiles.md) |
+| `ptc-quickjs` 的五個上限 | 見表 | [Programmatic tool calling](plugins.md#programmatic-tool-calling) |
+| 對話捲動和串流的 frame time | 第 95 百分位 16 毫秒 | [GUI 框架：gpui](ui.md#gui-框架gpui) |

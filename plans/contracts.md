@@ -1,13 +1,42 @@
 # Service contract
 
-Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料型別，包括事件型別。插件依賴 contract，不依賴彼此。定義事件的 contract 依賴 `mh-core`，見[依賴規則](architecture.md#repository-結構)。Contract 分成 local 和可遠端兩種。
+Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料型別，包括事件型別。插件依賴 contract，不依賴彼此。定義事件或 registry 的 contract 依賴 `mh-core`，見[依賴規則](architecture.md#repository-結構)。Contract 分成 local 和可遠端兩種。
 
 |  | Local | 可遠端 |
 | --- | --- | --- |
 | 參數與回傳值 | 任何 Rust 型別，可以傳 handle | 全部要能用 serde 序列化 |
 | 錯誤 | 由 contract 自己決定 | 每個方法回傳 `Result`，錯誤型別要能表示傳輸失敗 |
-| 串流 | 可以回傳 `Stream` | 用帶游標的事件訂閱，不用回傳值 |
-| 第一版的例子 | `Llm`、`ToolRegistry`、`SessionStore`、`UiShell`、`UiRegistry` | `AgentService`、`AuthService`、`UiFeed` |
+| 串流 | 可以回傳 `Stream` | 用訂閱：有 `seq` 的用游標接續，沒有的每次先送一份快照。不把單次呼叫的結果做成串流 |
+| 第一版的例子 | `Llm`、`LlmProtocols`、`ToolRegistry`、`SessionStore`、`AgentRegistry`、`Approvals`、`Credentials`、`UiShell`、`UiRegistry` | `AgentService`、`AuthService`、`UiFeed` |
+
+## Service 的名稱
+
+每個 Service 有一個固定的字串名稱，是 contract crate 裡的一個常數。格式是「contract 的目錄名.角色」。Profile 的匯出清單、JS 插件的 `requires`、RPC 的 method 前綴都用這個名稱。
+
+| 名稱 | Contract |
+| --- | --- |
+| `agent.service` | `AgentService` |
+| `agent.registry` | `AgentRegistry` |
+| `agent.approvals` | `Approvals` |
+| `auth.service` | `AuthService` |
+| `auth.credentials` | `Credentials` |
+| `llm.service` | `Llm` |
+| `llm.protocols` | `LlmProtocols` |
+| `tools.registry` | `ToolRegistry` |
+| `session.store` | `SessionStore` |
+| `ui.shell` | `UiShell` |
+| `ui.registry` | `UiRegistry` |
+| `ui.feed` | `UiFeed` |
+
+Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [`ServiceKey`](runtime-core.md#plugin-介面)。`ui-native-api` 的 [`ViewHost`](ui.md#slot) 只有 Rust 的畫面插件會用，所以沒有字串名稱。
+
+## Registry
+
+需要多個實作並存的東西透過 registry Service 註冊：tool、agent 定義、UI 貢獻、LLM 協定。Registry 的註冊方法都是同一個形狀。
+
+- 第一個參數是註冊者的 `&Context`。Registry 用它登記撤銷，註冊者的 scope 結束時項目自動移除。註冊者不用自己寫 `ctx.effect`，registry 也沒有 `unregister`。
+- 項目裡會被呼叫的程式是 [`Callback`](runtime-core.md#callback)。註冊者卸載時，正在執行的呼叫被取消。
+- 要提早移除某一項，就在一個子 scope 裡註冊，再 dispose 那個子 scope。UI 貢獻另外有 `remove`，因為狀態列的項目常常要單獨拿掉。
 
 ## 第一版不寫 proc macro
 
@@ -15,21 +44,32 @@ Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料�
 
 ## 版本
 
-- Contract crate 照 semver 走。
-- 遠端協定在連線時交換一個協定版本號，不相容就拒絕連線，不嘗試降級。
+第一版沒有 tree 以外的 Rust 插件，所以 contract crate 沒有需要保證相容的對象。真正要顧相容的是遠端協定、磁碟上的事件 log 和 JS 插件的介面。
+
+| 介面 | 規則 |
+| --- | --- |
+| Contract crate | 都在同一個 workspace，跟著 mh 的版本走，不各自算 semver |
+| 遠端協定 | 連線時交換一個協定版本號，不相容就拒絕連線，不嘗試降級 |
+| 事件 log | 資料庫記一個 schema 版本，每筆事件存種類和 JSON。平常只做相容的修改：新增事件種類、新增有預設值的欄位。不相容的修改要附 migration，啟動時執行 |
+| JS 插件的介面 | `js/types` 有一個整數的 API 版本。JS 插件在 manifest 的 `api` 寫自己用的版本 |
+| Profile | 沒有版本號，靠「不認識的欄位就啟動失敗」把關 |
+
+- 資料庫的 schema 版本比 mh 新時，拒絕啟動。
+- 讀到不認識的事件種類時跳過並記 log，session 仍然打得開。
+- `js-host` 不支援插件寫的 API 版本時，載入失敗並指出兩邊的版本。
 
 ## 給 JS 插件的介面
 
-JS 插件拿到的是 `ctx` 物件，上面有跟 Rust 同一組 primitive。`ctx.require(key)` 回傳的是 `js-host` 裡手寫的包裝，不是自動產生的。
+JS 插件拿到的是 `ctx` 物件，上面有跟 Rust 同一組 primitive。`provide` 例外，因為 JS 插件跑在子 scope 裡。`ctx.require(name)` 回傳的是 `js-host` 裡手寫的包裝，不是自動產生的。
 
-| JS key | 對應的 contract | JS 能做的事 |
+| Service 的名稱 | 對應的 contract | JS 能做的事 |
 | --- | --- | --- |
-| `tools` | `ToolRegistry` | 註冊 tool |
-| `agents` | `AgentRegistry` | 註冊 agent 定義 |
-| `ui` | `UiRegistry` | 加 Command 和 StatusItem |
+| `tools.registry` | `ToolRegistry` | 註冊 tool |
+| `agent.registry` | `AgentRegistry` | 註冊 agent 定義 |
+| `ui.registry` | `UiRegistry` | 加 Command 和 StatusItem |
 
-- Key 用 contract crate 的目錄名。
 - 第一版的 JS 插件不能呼叫 `Llm`、`SessionStore` 和 `AgentService`。
-- Tool 的 `run` 和事件 handler 是 Rust 呼叫 JS。`js-host` 替每個 callback 配一個 id；Rust 這邊用 id 透過插件的 channel 呼叫，JS 回傳的 Promise 完成後把結果送回來。
+- JS 能監聽的事件是 `context.build`、`tool.before` 和 `tool.after`。這三個事件型別要能用 serde 轉成 JSON 再轉回來。
+- Tool 的 `run` 和事件 handler 是 Rust 呼叫 JS。`js-host` 替每個 JS 函式建立一個綁在子 scope 上的 `Callback`；Rust 這邊呼叫它時，請求透過插件的 channel 送到 JS，JS 回傳的 Promise 完成後把結果送回來。
 - 跨過邊界的參數和回傳值都是 JSON。
-- 每多開放一個 contract 給 JS，就在 `js-host` 裡多寫一份包裝。包裝多了再考慮自動產生。
+- 每多開放一個 contract 或事件給 JS，就在 `js-host` 裡多寫一份包裝。包裝多了再考慮自動產生。

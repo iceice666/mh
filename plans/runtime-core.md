@@ -16,9 +16,24 @@ pub struct Manifest {
     pub requires: Vec<ServiceKey>, // 全部到齊才會呼叫 apply
     pub provides: Vec<ServiceKey>,
 }
+
+/// 由 contract 的 trait 型別決定：TypeId，加上給人看的型別名稱。
+pub struct ServiceKey { /* ... */ }
+
+impl ServiceKey {
+    pub fn of<T: ?Sized + 'static>() -> Self; // ServiceKey::of::<dyn AgentService>()
+}
 ```
 
 插件的設定由它的建構函式接收，`Plugin` 和 `Context` 都沒有設定的介面，核心也不認識 TOML。`manifest` 可以依設定而不同，例如 `rpc-server` 的 `requires` 跟著 `export` 走；同一個實例每次回傳的內容要相同。
+
+`ServiceKey` 不需要 contract crate 替它實作任何東西，所以不依賴 `mh-core` 的 contract 也能當成 Service，例如 `contracts/auth`。設定檔、JS 和 RPC 用的字串名稱是另一張表，見 [Service 的名稱](contracts.md#service-的名稱)。
+
+Manifest 由 runtime 檢查：
+
+- `provide` 或 `require` 一個沒宣告的 key，回傳錯誤。
+- `apply` 成功回傳時少了 `provides` 宣告的 Service，這次 `apply` 當成失敗。
+- 兩個已加入的插件宣告同一個 `provides`，`start` 直接報錯並指出是哪兩個。所以執行期不會出現第二個提供者。
 
 ## Runtime 介面
 
@@ -27,9 +42,10 @@ pub struct Manifest {
 ```rust
 impl Runtime {
     pub fn new() -> Self;
+    /// 只能在 `start` 之前呼叫。
     pub fn add(&self, plugin: Arc<dyn Plugin>) -> Result<()>;
 
-    /// 檢查 `requires` 的循環，再啟動全部插件。沒有插件停在 Applying 時回傳。
+    /// 檢查 manifest（循環、重複的提供者），再啟動全部插件。
     pub async fn start(&self) -> Result<()>;
 
     /// dispose 一個插件，並讓它停在 Disabled。
@@ -50,6 +66,24 @@ pub struct PluginStatus {
 }
 ```
 
+- `start`、`enable`、`disable` 都等 runtime 靜止才回傳，也就是沒有插件在 Applying 或 Disposing。測試和 `mh-cli` 不用另外輪詢。
+- 狀態的轉換由 runtime 自己的 task 執行。呼叫 `enable` 或 `disable` 的 future 中途被丟掉時，已經開始的轉換照樣做完。
+- 條件滿足的插件並行 `apply`。Handler 的順序不看啟動順序，見[事件](#事件)。
+- `Runtime` 沒有取得 Service 的方法。Host 要用 Service 時，自己也寫成插件加進來；`mh-cli` 的命令列前端就是這樣做的，見[命令列](profiles.md#命令列)。
+- 執行期停用和啟用插件的入口是 `host-admin` 插件，見 [Rust 插件](plugins.md#rust-插件)。它的建構函式從 `mh-cli` 拿到 `Runtime` 的 handle。它是 host 自己的一部分，其他插件仍然拿不到 `Runtime`。
+
+### Panic
+
+Runtime 不會因為插件 panic 而結束。
+
+| 發生的地方 | 處理 |
+| --- | --- |
+| `apply` | 當成回傳錯誤，插件進入 Failed |
+| 事件 handler | 當成 handler 出錯 |
+| `spawn` 的 task | 記 log，插件的狀態不變 |
+| Callback | 記 log，呼叫者得到 `Gone` |
+| Effect 的撤銷動作 | 記 log，繼續執行後面的 effect |
+
 ## Primitive
 
 | Primitive | 簽名（草案） | 作用 |
@@ -61,25 +95,62 @@ pub struct PluginStatus {
 | on | `ctx.on::<E>(handler)`、`ctx.on_with::<E>(opts, handler)` | 監聽事件；handler 是 async；`apply` 成功回傳後才開始收事件；scope 結束時自動取消訂閱 |
 | emit | `ctx.emit(event).await` | 發送事件，並等所有 handler 跑完；回傳型別由事件的模式決定 |
 | child | `ctx.child(name) -> Context` | 開一個可以單獨 dispose 的子 scope；父 scope 結束時一併結束，見[子 scope](#子-scope) |
+| callback | `ctx.callback(f) -> Callback<A, R>` | 把一個 async closure 綁在這個 scope 上，交給別的插件呼叫；scope 結束時取消執行中的呼叫，見 [Callback](#callback) |
+
+`Context` 可以 clone，`apply` 回傳後仍然能用，例如在 task 裡 `emit`。Scope 結束後，它的每個方法都回傳錯誤。
 
 `js-host` 用 `child` 替每個 JS 插件開一個能單獨 dispose 的 scope。載入另一個完整插件實例的 `mount` 延到有需要時再加。
 
+### Callback
+
+插件把自己的程式交給別的插件呼叫時，一律包成 `Callback`：tool 的 `run`、Command 的 `on_action`、協定插件的實作。Contract 裡這類欄位的型別就是 `Callback`，所以不會漏掉。唯一的例外是 View 工廠：它要在 UI 執行緒上同步執行，收尾由 `ViewHost` 負責，見[執行緒](ui.md#執行緒)。
+
+```rust
+impl<A, R> Callback<A, R> {
+    /// Scope 已經結束、在呼叫途中結束，或 callback panic 時，回傳 `Err(Gone)`。
+    pub async fn call(&self, args: A) -> Result<R, Gone>;
+}
+```
+
+- 執行中的呼叫在 scope dispose 時被取消，跟事件 handler 一樣。呼叫者的 task 不會留在一個已經卸載的插件裡。
+- `Callback` 可以 clone，也可以放在別的插件的資料結構裡。它不會讓 scope 活得更久；scope 結束後，呼叫它只會得到 `Gone`。
+- 跟 handler 不同，callback 交出去之後立刻能被呼叫，不等 `apply` 回傳。要等初始化完成才能用的東西，放在 `apply` 的最後才註冊。
+
 ## 生命週期
 
-1. **Pending**：等 `requires` 裡的 Service 全部出現。
+1. **Pending**：等 `requires` 裡的 Service 全部出現。撤回中的 Service 不算。
 2. **Applying**：`apply` 執行中。這段期間 `provide` 的 Service 和 `on` 的 handler 都先暫存：別的插件看不到 Service，handler 也收不到事件。
 3. **Active**：`apply` 成功回傳，暫存的 Service 和 handler 一次生效。
-4. **Disposing**：先停止接收新事件，並取消 task 和執行中的 handler；再反向執行 effect；最後撤回 provide。時限建議 5 秒，每個 scope 各自計算，不含等消費者或子 scope 結束的時間。因為上游撤回而 dispose 的插件回到 Pending。
-5. **Failed**：`apply` 回傳錯誤。已登記的 effect 反向執行，暫存的 Service 和 handler 丟棄，不自動重試。
+4. **Disposing**：照 [Dispose 的順序](#dispose-的順序)結束。因為上游撤回而 dispose 的插件回到 Pending。
+5. **Failed**：`apply` 回傳錯誤或 panic。已登記的 effect 反向執行，暫存的 Service 和 handler 丟棄，不自動重試。
 6. **Disabled**：由 `Runtime::disable` 停用。Service 回來也不會自動啟動，要呼叫 `Runtime::enable`。
-7. **Unclean**：dispose 超時，沒有乾淨結束。
+7. **Unclean**：dispose 有步驟被放棄，沒有乾淨結束。
 
 邊界情況：
 
 - 啟動時先檢查 `requires` 有沒有循環。有就直接報錯並列出循環裡的插件，不讓它們停在 Pending。
 - `apply` 進行中上游 Service 被撤回時，runtime 取消這次 `apply`，照 Failed 的方式撤銷，再讓插件回到 Pending。
-- Dispose 超時時，runtime 記 log，並把這個插件標成 Unclean，然後繼續 dispose 其他插件。Process 重啟前不再啟用它，避免兩份實例搶同一個 port 或資料庫。
-- Dispose 時還在執行的 handler 直接取消，不等它跑完。攔截事件的 handler 被取消時視為拒絕。
+- Dispose 時還在執行的 handler 和 callback 直接取消，不等它跑完。攔截事件的 handler 被取消時視為拒絕，原因是 `Disposed`。
+
+### Dispose 的順序
+
+1. 把自己 provide 的 Service 標成撤回中。依賴解析當它已經不在，所以回到 Pending 的消費者不會因為它而啟動；已經拿到 `Arc` 的消費者還能呼叫。
+2. 等所有消費者 dispose 完。這個順序是遞迴的。
+3. 停止接收新事件，觸發 cancellation token，取消執行中的 handler 和 callback。
+4. Dispose 所有子 scope，順序跟建立時相反。
+5. 等 task 結束，見 [Task 的取消](#task-的取消)。
+6. 反向執行 effect。
+7. 釋放 Service。
+
+第 3、5、6 步合起來的時限建議 5 秒，每個 scope 各自計算。等消費者和子 scope 結束的時間不算在內。
+
+時限到的時候：
+
+- Runtime 放棄正在等的那一步。還沒結束的 task 留給 abort，卡住的 effect 直接丟掉。
+- 還沒執行的 effect 仍然依序執行，每個最多等 1 秒（建議值）。Registry 裡的登記靠 effect 移除，不能因為前面一個卡住就全部留下。
+- 第 7 步一定執行。Service 釋放後，消費者停在 Pending，不會對著一個沒收乾淨的提供者重新啟動。
+- 有任何一步被放棄，插件就標成 Unclean。Runtime 記 log，繼續 dispose 其他插件。Process 重啟前不再啟用它，避免兩份實例搶同一個 port 或資料庫。
+- 子 scope 有步驟被放棄時，父插件 dispose 完之後也標成 Unclean。單獨 dispose 一個子 scope 而超時，`child.dispose()` 回傳錯誤，父插件維持 Active，同名的子 scope 不能再開。
 
 ### Task 的取消
 
@@ -96,19 +167,21 @@ pub struct PluginStatus {
 
 | 方法 | 作用 |
 | --- | --- |
-| `child.activate() -> Result<()>` | 讓暫存的東西生效 |
+| `child.activate() -> Result<()>` | 讓暫存的 handler 生效 |
 | `child.dispose().await -> Result<()>` | 單獨 dispose 這個子 scope，步驟和時限跟插件的 dispose 相同；不影響父 scope 和其他子 scope |
 
-- 子 scope 一開始也是暫存狀態：`activate` 之前，`provide` 和 `on` 登記的東西都不生效。父 scope 還沒 Active 時，要等父 scope 也 Active 才生效。
+- 子 scope 一開始也是暫存狀態：`activate` 之前，`on` 登記的 handler 不生效。父 scope 還沒 Active 時，要等父 scope 也 Active 才生效。
+- 子 scope 不能 `provide`，呼叫會回傳錯誤。它能 `require` 的範圍跟父插件的 manifest 相同。
+- 同一個父 scope 底下，還活著的子 scope 名稱不能重複。
 - `js-host` 在 JS 插件的 `apply` 成功後呼叫 `activate`；`apply` 失敗就呼叫 `dispose`。
 
 ## Service 撤回
 
-- 提供者要卸載時，runtime 先 dispose 所有 require 它的插件，再 dispose 提供者。這個順序是遞迴的。
+- 提供者要卸載時，照 [Dispose 的順序](#dispose-的順序)：先把 Service 標成撤回中，等所有 require 它的插件 dispose 完，自己才結束。
 - Service 再次出現後，Pending 中的消費者自動重新 `apply`。
-- `require` 拿到的 `Arc` 只能放在 scope 擁有的東西裡：`apply` 的區域變數、`spawn` 的 task、事件 handler 和 effect 的 closure、自己 `provide` 的物件。
-- Debug build 檢查洩漏：提供者 dispose 完、runtime 也放掉自己持有的 `Arc` 之後，用 `Weak` 看 strong count。大於 0 就記一筆警告，列出當時的消費者。不能在提供者還持有物件時檢查，因為同一個物件可以提供多個 contract，strong count 本來就大於 1。
-- 一個 contract 同時只能有一個提供者，第二個 `provide` 回傳錯誤。需要多個實作並存的東西（例如 tool）透過 registry Service 註冊。
+- `require` 拿到的 `Arc` 只能放在 scope 擁有的東西裡：`apply` 的區域變數、`spawn` 的 task、事件 handler、callback 和 effect 的 closure、自己 `provide` 的物件。
+- Debug build 檢查洩漏：提供者 dispose 完、runtime 也放掉自己持有的 `Arc` 之後，用 `Weak` 看 strong count。大於 0 就記一筆警告，列出當時的消費者。不能在提供者還持有物件時檢查，因為同一個物件可以提供多個 contract，strong count 本來就大於 1。Unclean 的插件不檢查。
+- 一個 contract 同時只能有一個提供者，由 `start` 檢查 manifest 保證。需要多個實作並存的東西（例如 tool）透過 [registry](contracts.md#registry) 註冊。
 
 ## 事件
 
@@ -141,7 +214,17 @@ Handler 回傳 `Result<HandlerOutput>`。
 
 `emit` 是 async，會等 handler 跑完。Handler 裡可以 `await`，例如等使用者核准，或等 JS 插件回覆。
 
-Handler 預設沒有時限，因為等使用者核准可能要很久。需要時限的 handler 用 `on_with` 的 `timeout` 指定。JS handler 的時限由 `js-host` 自己管，不用這個欄位。
+Handler 的時限依模式而不同：
+
+- 攔截事件預設沒有時限，因為等使用者核准可能要很久。
+- 通知事件預設 5 秒（建議值）。`emit` 會依序等每個 handler，沒有時限的話一個卡住的 handler 就卡住發送者。逾時只記 log，`emit` 繼續呼叫下一個。
+- 兩種都能用 `on_with` 的 `timeout` 覆寫。`js-host` 替 JS handler 設這個欄位：攔截事件用它自己的等待時限，通知事件不設，用模式的預設。
+
+`emit` 進行中 handler 有變動時：
+
+- `emit` 開始時就決定這次要呼叫哪些 handler。之後才生效的 handler 不會被這次 `emit` 呼叫。
+- 輪到某個 handler 時它的 scope 已經結束，就跳過它。執行到一半 scope 才結束，照取消處理。
+- Handler 裡可以再 `emit`，包括同一種事件。
 
 Handler 的順序由三層決定，所以跟插件的啟動順序無關：
 
@@ -150,7 +233,7 @@ Handler 的順序由三層決定，所以跟插件的啟動順序無關：
 3. 同一個插件內的註冊順序。
 
 ```rust
-ctx.on::<ToolBefore>(handler); // 優先權 0，沒有時限
+ctx.on::<ToolBefore>(handler); // 優先權 0，時限用模式的預設
 
 let opts = HandlerOpts { priority: -10, ..Default::default() };
 ctx.on_with::<ToolBefore>(opts, handler); // 比預設早執行
@@ -158,20 +241,35 @@ ctx.on_with::<ToolBefore>(opts, handler); // 比預設早執行
 #[derive(Default)]
 pub struct HandlerOpts {
     pub priority: i32,
-    pub timeout: Option<Duration>, // None 表示沒有時限
+    pub timeout: Option<Duration>, // None 表示用模式的預設
 }
 
 /// 攔截事件的 handler 回傳這兩種之一。
 pub enum Intercept<E> {
-    Continue(E),      // 交給下一個 handler，可以先改寫事件
-    Reject(Rejected), // 拒絕，後面的 handler 不再執行
+    Continue(E),    // 交給下一個 handler，可以先改寫事件
+    Reject(String), // 拒絕並附上理由，後面的 handler 不再執行
+}
+
+/// `emit` 一個攔截事件被拒絕時得到的值。
+pub struct Rejected {
+    pub by: String, // handler 所在的 scope，例如 `js-host/word-count`
+    pub cause: RejectCause,
+}
+
+pub enum RejectCause {
+    Handler(String), // handler 回傳 Reject
+    Error(String),   // handler 回傳錯誤或 panic
+    Timeout,
+    Disposed,        // handler 的 scope 在執行途中結束
 }
 ```
+
+發送者要分辨這四種原因。`Handler` 是有人決定拒絕；另外三種是出了問題，不能當成有人拒絕來處理。Agent loop 的做法見[預設的 agent loop](agent.md#預設的-agent-loop)。
 
 沒有「接受並跳過後面 handler」這種結果。一個 handler 要讓後面的 handler 不介入，就在事件上留下記號，由後面的 handler 自己判斷。這樣稽核、改寫參數這類 handler 不會被別的插件跳過。
 
 ## 寫插件時的三條規則
 
-- 建立資源後的下一行就登記 effect，兩者之間不能有 `.await`。
+- 自己建立的資源（port、檔案、執行緒），建立後的下一行就登記 effect，兩者之間不能有 `.await`。向 registry 註冊不用，registry 會替你登記。
 - Dispose 是明確的 async 階段，不依賴 `Drop`。
-- 長時間的工作一律用 `ctx.spawn`，不用 `tokio::spawn`。
+- 長時間的工作一律用 `ctx.spawn`，不用 `tokio::spawn`。自己開的 OS 執行緒不會被 abort，要登記一個 effect 通知它並等它結束。
