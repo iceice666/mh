@@ -100,30 +100,30 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 
 完成條件：
 
-- [ ] 測試證明 effect 反向執行。
-- [ ] 撤回一個 Service 會讓消費者退出，Service 回來後消費者自動重新啟動。
-- [ ] 提供者在等消費者 dispose 的期間，已經回到 Pending 的消費者不會被重新啟動。
-- [ ] `apply` 在中途失敗時，已經登記的 effect 全部被撤銷，暫存的 Service 沒有被別的插件看到。
-- [ ] dispose 時 `spawn` 的 task 被取消；子 scope 可以單獨 dispose。
-- [ ] `requires` 有循環時，啟動直接報錯。
-- [ ] `apply` 進行中上游 Service 被撤回時，這次 `apply` 被撤銷，插件回到 Pending。
-- [ ] 兩個插件宣告同一個 `provides` 時，`start` 報錯；`provide` 或 `require` 沒宣告的 key 回傳錯誤；`apply` 成功卻少了宣告的 Service 時進入 Failed。
-- [ ] 子 scope 呼叫 `provide` 回傳錯誤。
-- [ ] Handler 照優先權、名稱、註冊順序執行；攔截事件被拒絕後，後面的 handler 不執行；handler 出錯或逾時視為拒絕。
-- [ ] `emit` 被拒絕時，`Rejected` 的原因分得出 handler 拒絕、出錯、逾時、scope 結束四種。
-- [ ] 通知事件的 handler 超過預設時限時只記 log，後面的 handler 照常執行。
-- [ ] `apply` 成功之前，`on` 登記的 handler 收不到事件。
-- [ ] 子 scope 在 `activate` 之前，`on` 登記的 handler 收不到事件；父 scope 已經 Active 時也一樣。
-- [ ] `emit` 進行中才生效的 handler 不會被這次 `emit` 呼叫；handler 裡再 `emit` 同一種事件不會卡死。
-- [ ] Dispose 時執行中的攔截 handler 被取消，`emit` 得到拒絕。
-- [ ] Dispose 時別的插件正在執行的 `Callback` 被取消並得到錯誤；之後的呼叫直接回傳錯誤。
-- [ ] Task 收到 cancellation token 後能在寬限時間內收尾，超過才被 abort。
-- [ ] Dispose 超時的插件變成 Unclean 而且不能再啟用，其他插件照常 dispose。
-- [ ] Dispose 超時時，後面的 effect 仍然執行，Service 仍然被釋放，消費者停在 Pending。
-- [ ] `apply`、handler、task、callback、effect 裡的 panic 都不會讓 runtime 結束。
-- [ ] `Runtime` 能停用和重新啟用一個插件，並回報 Pending 的插件在等哪個 Service；`start`、`enable`、`disable` 回傳時沒有插件在 Applying 或 Disposing。
-- [ ] 一個物件提供兩個 contract 時，洩漏檢查不誤報；消費者真的留下 `Arc` 時會警告。
-- [ ] CI 檢查 [architecture.md](architecture.md#repository-結構) 的依賴規則；CI 和本機用同一個 `flake.nix` 的 dev shell。
+- [x] 測試證明 effect 反向執行。
+- [x] 撤回一個 Service 會讓消費者退出，Service 回來後消費者自動重新啟動。
+- [x] 提供者在等消費者 dispose 的期間，已經回到 Pending 的消費者不會被重新啟動。
+- [x] `apply` 在中途失敗時，已經登記的 effect 全部被撤銷，暫存的 Service 沒有被別的插件看到。
+- [x] dispose 時 `spawn` 的 task 被取消；子 scope 可以單獨 dispose。
+- [x] `requires` 有循環時，啟動直接報錯。
+- [x] `apply` 進行中上游 Service 被撤回時，這次 `apply` 被撤銷，插件回到 Pending。
+- [x] 兩個插件宣告同一個 `provides` 時，`start` 報錯；`provide` 或 `require` 沒宣告的 key 回傳錯誤；`apply` 成功卻少了宣告的 Service 時進入 Failed。
+- [x] 子 scope 呼叫 `provide` 回傳錯誤。
+- [x] Handler 照優先權、名稱、註冊順序執行；攔截事件被拒絕後，後面的 handler 不執行；handler 出錯或逾時視為拒絕。
+- [x] `emit` 被拒絕時，`Rejected` 的原因分得出 handler 拒絕、出錯、逾時、scope 結束四種。
+- [x] 通知事件的 handler 超過預設時限時只記 log，後面的 handler 照常執行。
+- [x] `apply` 成功之前，`on` 登記的 handler 收不到事件。
+- [x] 子 scope 在 `activate` 之前，`on` 登記的 handler 收不到事件；父 scope 已經 Active 時也一樣。
+- [x] `emit` 進行中才生效的 handler 不會被這次 `emit` 呼叫；handler 裡再 `emit` 同一種事件不會卡死。
+- [x] Dispose 時執行中的攔截 handler 被取消，`emit` 得到拒絕。
+- [x] Dispose 時別的插件正在執行的 `Callback` 被取消並得到錯誤；之後的呼叫直接回傳錯誤。
+- [x] Task 收到 cancellation token 後能在寬限時間內收尾，超過才被 abort。
+- [x] Dispose 超時的插件變成 Unclean 而且不能再啟用，其他插件照常 dispose。
+- [x] Dispose 超時時，後面的 effect 仍然執行，Service 仍然被釋放，消費者停在 Pending。
+- [x] `apply`、handler、task、callback、effect 裡的 panic 都不會讓 runtime 結束。
+- [x] `Runtime` 能停用和重新啟用一個插件，並回報 Pending 的插件在等哪個 Service；`start`、`enable`、`disable` 回傳時沒有插件在 Applying 或 Disposing。
+- [x] 一個物件提供兩個 contract 時，洩漏檢查不誤報；消費者真的留下 `Arc` 時會警告。
+- [x] CI 檢查 [architecture.md](architecture.md#repository-結構) 的依賴規則；CI 和本機用同一個 `flake.nix` 的 dev shell。
 
 ## 2. Headless agent
 
