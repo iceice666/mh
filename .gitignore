@@ -1,0 +1,12 @@
+# Rust
+/target/
+
+# Nix / direnv
+/.direnv/
+/result
+/result-*
+
+# Local environment variables, may contain secrets
+.env
+.env.*
+!.env.example
