@@ -32,9 +32,9 @@
 - `js-host` 是一個普通的 Rust 插件。它用 `ctx.child` 替每個 JS 插件開一個子 scope，JS 插件透過它使用 primitive。JS 的 `apply` 成功後，`js-host` 才[啟用這個子 scope](runtime-core.md#子-scope)。
 - `js-host` 的 manifest 宣告 `ToolRegistry`、`AgentRegistry`、`UiRegistry`。JS 插件的 `requires` 只能是這三個的子集；寫了別的名稱就載入失敗，並指出是哪一個。這三個 Service 在 `desktop` 和 `server` 都有，所以同一個 JS 插件兩邊都能載入。
 - `js-host` 在自己的 `apply` 裡等所有 JS 插件第一次載入完成才回傳。所以 `Runtime::start` 回傳時，JS 插件註冊的 tool 和 agent 定義都已經在了。
-- 時限有兩種。同步執行的 CPU 時限由 interrupt handler 把關。Promise 的等待時限由 host 這邊計時，因為 interrupt handler 擋不住一個永遠不完成的 Promise。等一次 tool 呼叫回來的時間不算在等待時限裡，因為其中可能包含等使用者核准。
+- 時限有兩種。同步執行的 CPU 時限由 interrupt handler 把關，算的是每一次進入 JS 到 job queue 跑完為止的時間，不是累計。Promise 的等待時限由 host 這邊計時，因為 interrupt handler 擋不住一個永遠不完成的 Promise。等一次 tool 呼叫回來的時間不算在等待時限裡，因為其中可能包含等使用者核准。
 - JS handler 的時限由 `js-host` 決定，交給核心計時。攔截事件用等待時限，設在 [`on_with` 的 `timeout`](runtime-core.md#事件)；通知事件用核心的預設。攔截事件的 handler 逾時或丟出例外時視為拒絕，原因分別是 `Timeout` 和 `Error`。Tool 的 `run` 逾時則回傳錯誤結果。
-- 插件超過 CPU 時限或記憶體上限時，host 中止它，dispose 它的子 scope，並結束那條執行緒。其他插件不受影響。被中止的插件不會自動重新載入，要等它的檔案變動。
+- 插件超過 CPU 時限或記憶體上限時，host 中止它，dispose 它的子 scope，並通知那條執行緒結束。其他插件不受影響。被中止的插件不會自動重新載入，要等它的檔案變動。做法見[上限怎麼把關](#上限怎麼把關)。
 - 熱重載：`js-host` 監看插件目錄，變動後等 300 毫秒再處理。新版先轉譯和解析，成功才換掉舊版；新版的 `apply` 失敗就重新載入舊版。
 
 JS 插件能用的東西：
@@ -93,12 +93,41 @@ export default async function apply(ctx: Context) {
 
 透過 `ctx` 註冊的東西在 scope 結束時自動撤回，JS 插件不需要自己寫清理。
 
+### 上限怎麼把關
+
+下面的做法來自[開工前的實驗](milestones.md#quickjs-的上限的結果)，數字都在那裡。QuickJS 自己的兩個機制都不夠，host 要各補一層。
+
+CPU 時限：
+
+- Interrupt handler 不夠準。QuickJS 每 10000 次分支或函式呼叫才問它一次：純 JS 的迴圈會準時被中斷，每一輪都花在內建函式裡的迴圈可能晚幾十秒，單一次內建函式呼叫則完全不能中斷。
+- 所以 host 另外有一個 watchdog，看每一段同步執行的時間。超過 CPU 時限再加 0.3 秒（建議值）還沒被中斷，就直接中止插件，不等執行緒。
+- 一段同步執行跑完時已經超過時限，也照中止處理，它的結果不採用。
+
+記憶體上限：
+
+- 用自己計數的 allocator 把關：超過時拒絕配置，並通知 host。只設 QuickJS 的記憶體上限不夠，那樣 host 不知道插件撞到上限，JS 也可能接住錯誤繼續跑。
+- 上限實際能用的大約是三分之二。存活的資料超過這個量時，本來可以回收的垃圾也可能撞到上限。
+
+中止由 host 單方面決定，不靠 JS 配合：
+
+- 中止的旗標立起來就不會放下。Interrupt handler 從此一律回答中斷，那條執行緒不再進 JS，也不再跑 job queue，JS 在那之後送出的訊息一律丟掉。中斷可能被 JS 接住，所以不能只靠它：迴圈在 `new Promise` 的 executor 裡時，中斷只是一個普通的 rejection。
+- 等著插件回覆的呼叫立刻得到錯誤。
+- 執行緒通常在幾毫秒內自己結束，卡在內建函式裡的則要等引擎下一次問 handler。`js-host` 登記的 effect 通知執行緒之後最多等 0.3 秒，等不到就放手讓它自己結束，並記一筆警告。這樣子 scope 的 dispose 不會超時，插件還能重新載入。
+- 放手是安全的，因為那條執行緒上只有它自己的 QuickJS runtime 和 channel 的一端。`require` 來的 `Arc`、registry 的登記和 callback 都在 host 這一邊，跟著子 scope 一起收掉。
+- 執行緒因為別的原因結束時也照中止處理，例如 `js-host` 自己的 host function panic。
+
+執行緒自己的收尾：
+
+- 先放掉 Rust 這邊握著的每一個 JS 值，再 drop context 和 runtime。漏掉一個，QuickJS 會 `abort` 整個 process。所以 JS 的函式留在 JS 這邊的表裡，Rust 只握固定幾個進入點。
+- 執行緒的堆疊要比 QuickJS 的堆疊上限大。建議執行緒 8 MiB，上限用 QuickJS 預設的 1 MiB。上限不能關掉；rquickjs 把超過 16 MiB 的值也當成關掉。
+
 ## Programmatic tool calling
 
 `ptc-quickjs` 讓模型寫一段 JavaScript，在裡面呼叫多個 tool，只把最後的結果送回模型。下面的做法和數值是建議，還沒確認。
 
 - 它向 `ToolRegistry` 註冊一個 tool，叫 `run_script`，參數是一段 JS 程式碼。
 - 每次執行開一個新的 QuickJS context，跑在自己的執行緒上，用完就丟。它跟 JS 插件用同一個引擎，但不共用 context。
+- 上限的把關跟 JS 插件[相同](#上限怎麼把關)。被中止的腳本如果卡在內建函式裡，它的執行緒要過一陣子才結束。這樣的執行緒同時最多留 4 條（建議值）；到了這個數目，`run_script` 直接回傳錯誤，等其中一條結束為止。
 - 腳本裡能用的只有 `tools.<名稱>(參數)` 和 `console.log`。沒有檔案、網路、計時器，也沒有 `ctx`。
 - `tools` 底下只有這個 session 的 agent 定義允許的 tool，也就是 `ToolCx` 的 `allowed`，而且不含 `run_script` 自己。
 - 腳本裡的每一次 tool 呼叫都是一次 [`ToolRegistry::call`](agent.md#tool)，照常經過 `tool.before` 和 `tool.after`。有副作用的呼叫一樣要核准，所以 `run_script` 本身宣告成沒有副作用。

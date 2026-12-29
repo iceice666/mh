@@ -132,6 +132,7 @@ default_model = "<provider>/<model>"
 - `mh auth` 的命令不用 profile 的插件清單，只從 profile 取用到的插件的設定區塊。`push` 預設讀 `remote`，其餘預設讀 `desktop`，都可以用 `--profile` 換一份。
 - `cli-run` 遇到核准請求時，stdin 是 TTY 就印出呼叫內容並問 y/n；不是 TTY 就回答拒絕。
 - Session 資料庫或登入憑證已經被另一個 mh process 鎖住時，要載入對應插件的命令直接失敗，見[檔案位置](#檔案位置)。那個 process 是 server 的話，可以加 `--profile remote` 連過去。
+- `ui-shell` 連不上顯示伺服器時，`mh --profile <name>` 也直接失敗並印出原因，見[執行緒](ui.md#執行緒)。`mh run` 不載入 `ui-shell`，所以沒有顯示伺服器也能用。
 
 ## 檔案位置
 

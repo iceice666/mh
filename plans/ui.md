@@ -98,11 +98,16 @@ pub enum DataContribution {
 
 - gpui 的 app 迴圈佔住主執行緒，mh runtime 跑在背景的 tokio 執行緒上。
 - App 迴圈由 `mh-cli` 啟動，活到 process 結束。Profile 裡有 `ui-shell` 時，`mh-cli` 的 `main` 先在背景啟動 tokio 和 `Runtime`，再呼叫 `ui-native-api` 的啟動函式；沒有 `ui-shell` 時不啟動 gpui。
-- `ui-shell` 的建構函式從 `mh-cli` 拿到 `UiThread`，用它把工作送到主執行緒。`ui-shell` 被 dispose 時只關視窗，app 迴圈還在，所以它可以再次啟用。
-- 使用者關掉視窗時，`ui-shell` 透過建構時拿到的 channel 通知 `mh-cli`，由 `mh-cli` 呼叫 `Runtime::shutdown`。
+- 啟動函式把 gpui 的結束方式設成 `QuitMode::Explicit`。預設值在 macOS 以外是最後一個視窗關掉就結束 app 迴圈，那樣 `ui-shell` 停用之後就沒有迴圈能再開視窗。
+- `ui-shell` 的建構函式從 `mh-cli` 拿到 `UiThread`，用它把工作送到主執行緒。`ui-shell` 被 dispose 時只關掉視窗、放掉顯示伺服器的連線，app 迴圈還在，所以它可以再次啟用。
+- `UiThread` 在 app 迴圈結束後回傳錯誤。這要 `ui-native-api` 自己記：gpui 結束時不執行也不丟掉還排著的工作，只等回覆的呼叫者會永遠等下去。所以啟動函式在迴圈結束時立一個旗標，`UiThread` 的每次呼叫同時等回覆和這個旗標。
+- 啟動函式讓 gpui 以 headless 啟動，不連顯示伺服器。`ui-shell` 的 `apply` 才用 `App::request_windowing` 連上去，連不上就回傳錯誤；它的撤銷在關掉視窗之後切回 headless。不照 gpui 的預設一啟動就連，是因為那樣連不上時沒有錯誤可以處理：環境裡沒有顯示伺服器時 gpui 開出一個看不到的視窗，環境指到一個連不上的顯示伺服器時它在主執行緒 panic。
+- 使用者關掉視窗時，`ui-shell` 透過建構時拿到的 channel 通知 `mh-cli`，由 `mh-cli` 呼叫 `Runtime::shutdown`。`shutdown` 回傳之後，`mh-cli` 才透過 `UiThread` 要求 gpui 結束。
+- 結束前要做的事都放在要求 gpui 結束之前，不放在啟動函式回傳之後。在 Linux 上啟動函式會回傳；在 macOS 上 gpui 用 `[NSApp terminate:]` 結束，process 就停在那裡。後面這一點是從 gpui 的原始碼看到的，還沒有實測。
 - UI 插件的 `apply` 在 runtime 這邊執行，把 View 工廠交給 `ViewHost`；工廠在 UI 執行緒上被呼叫。
 - 插件的 scope 結束時，`ViewHost` 登記的撤銷會等主執行緒把 view 釋放才完成。所以 dispose 結束時 view 握著的 `Arc` 已經放掉，洩漏檢查不會誤報。
-- View 在 gpui 的 executor 上開的 task 跟著 view 一起結束。View 以外的地方不用 gpui 的 executor 開 task。
+- 移除 view 的呼叫回傳時 view 還在，所以撤銷要等兩件事：先等 view 的釋放通知，再送一件空的工作到主執行緒並等它回來。gpui 在釋放通知回傳之後才 drop view 的狀態，而這發生在下一件工作執行之前。
+- View 在 gpui 的 executor 上開的 task 跟著 view 一起結束：`Task` 存在 view 的欄位裡，不 `detach`，view 被 drop 時它就被取消。View 以外的地方不用 gpui 的 executor 開 task；唯一的例外是 `ui-native-api` 自己，它用一個 task 接收 `UiThread` 送來的工作。
 - View 只透過 `AgentService` 和事件訂閱拿資料，不碰其他插件的狀態。
 
 ## 第一版的 UI 插件
@@ -122,14 +127,16 @@ pub enum DataContribution {
 
 GUI 用 gpui，從 crates.io 上的 0.3.0 開始。
 
+- gpui 0.3.0 的平台後端在另一個 crate `gpui_platform`，app 從 `gpui_platform::application()` 建立。它跟 gpui 釘在同一個版號，只有 `ui-native-api` 依賴它。Feature 照 gpui 自己的範例開 `wayland`、`x11`、`font-kit`。
 - `ui-native-api` 把 View 工廠定義成「在 UI 執行緒上建立一個型別抹除過的 gpui view」。確切的簽名以 gpui 0.3 的 API 為準。
+- 0.3.0 的 `open_window` 是非同步的，回傳一個 `Task`。`ui-shell` 的 `apply` 等視窗開好才回傳。
 - 每個 UI 插件持有自己的 entity 和狀態。Shell 只持有各 slot 裡的 view，不知道插件內部的型別。
-- gpui 有自己的 executor，不是 tokio。mh runtime 跑在自己的 tokio 執行緒上；UI 插件用 channel 收 `AgentService` 的事件，再回到 gpui 的主執行緒更新 entity。
+- gpui 有自己的 executor，不是 tokio。mh runtime 跑在自己的 tokio 執行緒上；UI 插件用 channel 收 `AgentService` 的事件，再回到 gpui 的主執行緒更新 entity。tokio 的 channel 可以直接在 gpui 的 executor 上等，不需要 tokio 的 runtime，也不用輪詢。
 - 串流對話裡的每一則訊息是一個獨立的 entity，新的 token 只讓那一則訊息重畫。
 - gpui 還在 1.0 之前，每一版都可能有 breaking change。版本釘在確切的版號，升級當成一次獨立的修改。
 - 元件庫用 GPUI Kit，crate 的名稱是 `gpui-component`。Dock、virtual list、markdown 和 diff 都用它的元件，不自己寫。它用 `=` 指定 gpui 的版本，所以兩個要一起升級。
 
-有三件事要先確認，再寫其餘的 UI 插件。第一件會影響 `mh-cli` 怎麼啟動 `Runtime`，所以提前到[開工前的實驗](milestones.md#開工前的實驗)；另外兩件在[里程碑的步驟 4](milestones.md#4-gui) 一開始做。
+有三件事要先確認，再寫其餘的 UI 插件。第一件會影響 `mh-cli` 怎麼啟動 `Runtime`，所以提前到開工前的實驗，在 Linux 上已經確認，見[結果](milestones.md#gpui-加-tokio-的結果)；另外兩件在[里程碑的步驟 4](milestones.md#4-gui) 一開始做。
 
 - 主執行緒跑 gpui、背景跑 tokio 的組合能正常啟動和結束；`ui-shell` 停用再啟用後，視窗能重新打開。
 - 三個 slot 的 shell 能在執行期加入和移除 view。

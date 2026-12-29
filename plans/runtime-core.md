@@ -174,6 +174,7 @@ impl<A, R> Callback<A, R> {
 - 子 scope 不能 `provide`，呼叫會回傳錯誤。它能 `require` 的範圍跟父插件的 manifest 相同。
 - 同一個父 scope 底下，還活著的子 scope 名稱不能重複。
 - `js-host` 在 JS 插件的 `apply` 成功後呼叫 `activate`；`apply` 失敗就呼叫 `dispose`。
+- 子 scope 的 dispose 不能卡在 JS 執行緒上。[實驗](milestones.md#quickjs-的上限的結果)顯示一條卡在內建函式裡的執行緒可能幾十秒後才結束，照著等就會超時，同名的子 scope 不能再開，插件也就不能重新載入。所以 `js-host` 的 effect 只等很短的時間就放手，而那條執行緒上不放任何屬於 scope 的東西，見[上限怎麼把關](plugins.md#上限怎麼把關)。
 
 ## Service 撤回
 
@@ -272,4 +273,4 @@ pub enum RejectCause {
 
 - 自己建立的資源（port、檔案、執行緒），建立後的下一行就登記 effect，兩者之間不能有 `.await`。向 registry 註冊不用，registry 會替你登記。
 - Dispose 是明確的 async 階段，不依賴 `Drop`。
-- 長時間的工作一律用 `ctx.spawn`，不用 `tokio::spawn`。自己開的 OS 執行緒不會被 abort，要登記一個 effect 通知它並等它結束。
+- 長時間的工作一律用 `ctx.spawn`，不用 `tokio::spawn`。自己開的 OS 執行緒不會被 abort，要登記一個 effect 通知它並等它結束。可能等不到的執行緒是例外，目前只有 `js-host` 和 `ptc-quickjs` 的 JS 執行緒：effect 等一小段時間就放手，條件是那條執行緒上沒有任何屬於 scope 的資源。

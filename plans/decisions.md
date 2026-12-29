@@ -125,7 +125,32 @@ Remote 和 UI：
 | JS 插件的信任 | 當成受信任的程式碼；上限是為了穩定 | 建議 |
 | 釘住版號的套件 | gpui、GPUI Kit、oxc；跟 `flake.lock` 一起升級 | 建議 |
 | 步驟 2 的切法 | 分成 2a 最小路徑和 2b 補齊；`mh-profile`、`mh-cli`、`tools-core` 在 2a | 建議 |
-| 開工前的實驗 | gpui 加 tokio、QuickJS 的上限在步驟 1 之前；SIWC 在步驟 2b 一開始 | 建議 |
+| 開工前的實驗 | gpui 加 tokio、QuickJS 的上限在步驟 1 之前，已經做完；SIWC 在步驟 2b 一開始 | 建議 |
+
+## 2026-12-29 的實驗之後
+
+[開工前的兩個實驗](milestones.md#開工前的實驗)做完之後加進 spec 的選擇，全部還沒確認。
+
+GUI：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| gpui 的結束方式 | `QuitMode::Explicit`；`Runtime::shutdown` 回傳之後 `mh-cli` 才要求 gpui 結束，結束前要做的事不放在啟動函式回傳之後 | 建議 |
+| gpui 連顯示伺服器的時間點 | 以 headless 啟動；`ui-shell` 的 `apply` 才連上去，連不上就回傳錯誤；撤銷時切回 headless | 建議 |
+| 顯示伺服器連不上時的命令列 | `mh --profile <name>` 直接失敗並印出原因 | 建議 |
+| App 迴圈結束後的 `UiThread` | 回傳錯誤，靠 `ui-native-api` 自己立的旗標 | 建議 |
+| View 的釋放 | `ViewHost` 的撤銷先等 view 的釋放通知，再等主執行緒跑完一件空的工作 | 建議 |
+| gpui 的平台後端 | `gpui_platform` 跟 gpui 釘同一個版號，只有 `ui-native-api` 依賴它 | 建議 |
+
+JS：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| JS 的 CPU 時限 | Interrupt handler 之外加 host 的 watchdog；超過時限再加寬限時間就中止，不等執行緒 | 建議 |
+| JS 的記憶體上限 | 自己計數的 allocator，超過時通知 host；不只設 QuickJS 的上限 | 建議 |
+| JS 插件的中止 | 由 host 單方面決定；旗標立起來之後不再執行那個插件的 JS，也不收它的訊息 | 建議 |
+| 還沒結束的 JS 執行緒 | Effect 等一小段時間就放手；執行緒上不放屬於 scope 的東西；`ptc-quickjs` 限制同時有幾條 | 建議 |
+| QuickJS 問 interrupt handler 的間隔 | 用原本的 10000，不改 `rquickjs-sys`。改成 100 的效果量過了，留作之後的選項 | 建議 |
 
 ## 未決問題
 
@@ -143,6 +168,7 @@ Remote 和 UI：
 - [SIWC 的三件事](llm-auth.md#要實測的事)：用 server 的 host id 登入、同一個 `client_id` 底下不同 host 的 session、方案額度能不能取回加密的推理內容。
 - [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。
 - [OpenCode Go](llm-auth.md#llm-provider) 每個模型走哪種協定。
+- [gpui 加 tokio](milestones.md#gpui-加-tokio-的結果) 在 macOS 上的啟動、結束和切換 headless。實驗只在 Linux 的 Wayland 上做過。
 
 ## 建議值
 
@@ -165,5 +191,9 @@ Remote 和 UI：
 | JS 插件的記憶體上限 | 64 MB | [profiles.md](profiles.md) |
 | JS 同步執行的時限 | 1 秒 | [profiles.md](profiles.md) |
 | JS 等一個 Promise 的時限 | 30 秒 | [profiles.md](profiles.md) |
+| JS 超過 CPU 時限後的寬限時間 | 0.3 秒 | [上限怎麼把關](plugins.md#上限怎麼把關) |
+| 等 JS 執行緒結束的時間 | 0.3 秒 | [上限怎麼把關](plugins.md#上限怎麼把關) |
+| JS 執行緒的堆疊 | 8 MiB，QuickJS 的堆疊上限 1 MiB | [上限怎麼把關](plugins.md#上限怎麼把關) |
 | `ptc-quickjs` 的五個上限 | 見表 | [Programmatic tool calling](plugins.md#programmatic-tool-calling) |
+| `ptc-quickjs` 還沒結束的執行緒 | 最多 4 條 | [Programmatic tool calling](plugins.md#programmatic-tool-calling) |
 | 對話捲動和串流的 frame time | 第 95 百分位 16 毫秒 | [GUI 框架：gpui](ui.md#gui-框架gpui) |
