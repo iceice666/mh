@@ -6,10 +6,10 @@
 
 | 插件 | 需要 | 提供 | 做什麼 |
 | --- | --- | --- | --- |
-| `rpc-server` | `AgentService`、`AuthService`、`UiFeed` | — | 開一個 listener，把請求轉給本機的 Service |
+| `rpc-server` | `export` 列出的 Service，最多是 `AgentService`、`AuthService`、`UiFeed` | — | 開一個 listener，把請求轉給本機的 Service |
 | `rpc-client` | — | `AgentService`、`AuthService`、`UiFeed` | 連到 server，把方法呼叫轉成請求 |
 
-Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。
+Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以步驟 3 還沒有 `contrib-core` 時，不匯出 `ui` 就能啟動。
 
 ## 連線
 

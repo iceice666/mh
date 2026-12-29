@@ -34,9 +34,25 @@
 | gpui 的元件庫 | GPUI Kit（gpui-component） | 已定案 |
 | 事件 handler 的順序 | 明確的優先權 | 已定案 |
 | 子 scope | 第七個 primitive child，給 js-host 用 | 已定案 |
-| Tool 核准的表達方式 | 事件上的 approval 欄位；Intercept 只有 Continue 和 Reject | 建議 |
+| Tool 核准的表達方式 | 事件上的 approval 欄位；Intercept 只有 Continue 和 Reject | 已定案 |
 | Programmatic tool calling | 留在第一版，由 ptc-quickjs 提供 | 已定案 |
+| Contract 和核心的依賴 | Contract 可以依賴 `mh-core`，反向禁止；沒有事件的 contract 不依賴 | 已定案 |
+| 事件模式 | 用 `Event::Mode` 宣告，是 `Notification` 或 `Interception` | 已定案 |
+| 事件 handler 的時限 | 核心預設不設，由 `on_with` 選填；JS handler 由 `js-host` 管 | 已定案 |
+| 操作 runtime 的介面 | `Runtime` 型別，只給 host 用，不放進 `ctx` | 已定案 |
+| 插件的設定 | 由建構函式接收，核心不經手 | 已定案 |
+| Handler 的生效和取消 | `apply` 成功後才生效；dispose 時直接取消，攔截事件視為拒絕 | 已定案 |
+| Task 的取消 | 先觸發 token，寬限時間過後才 abort；dispose 的時限每個 scope 各自計算 | 已定案 |
+| 子 scope 的啟用和結束 | 先暫存，用 `activate` 啟用、`dispose` 單獨結束 | 已定案 |
+| Rust toolchain | 全部由 `flake.nix` 定義，不用 `rust-toolchain.toml` | 已定案 |
 
 ## 未決問題
 
-目前沒有未決問題。決策表裡標成「建議」的項目，以及各節裡寫明是建議值的數字，還在等確認。
+第二階段開工前要決定：
+
+- `mh-profile`、`mh-cli`、`tools-core` 沒有列在任何里程碑裡，要排進哪一步？
+- 步驟 2 只有命令列，但 shell tool 永遠要核准。使用者在命令列怎麼回答核准請求？
+- Session 的 agent 定義已經被卸載時，再對它 `prompt` 會怎樣？
+- [給 JS 插件的介面](contracts.md#給-js-插件的介面)說 key 用 contract crate 的目錄名，但 `agents` 對應的目錄是 `contracts/agent/`。要改 key、改目錄名，還是改規則？
+
+各節裡寫明是建議的做法和數字，還在等確認。

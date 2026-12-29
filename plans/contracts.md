@@ -1,6 +1,6 @@
 # Service contract
 
-Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料型別。插件依賴 contract，不依賴彼此。Contract 分成 local 和可遠端兩種。
+Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料型別，包括事件型別。插件依賴 contract，不依賴彼此。定義事件的 contract 依賴 `mh-core`，見[依賴規則](architecture.md#repository-結構)。Contract 分成 local 和可遠端兩種。
 
 |  | Local | 可遠端 |
 | --- | --- | --- |

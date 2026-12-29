@@ -13,7 +13,7 @@
 
 ## Rust 插件
 
-- 每個插件是 `plugins/` 底下的一個 crate，匯出一個建構函式。
+- 每個插件是 `plugins/` 底下的一個 crate，匯出一個建構函式。它接收這個插件的設定區塊，回傳插件實例；設定不合法就回傳錯誤。
 - `mh-cli` 用一張明確的表列出所有編進來的插件；不用連結期的自動註冊。
 - 在執行期卸載一個 Rust 插件，是 dispose 它的 scope。程式碼仍在 binary 裡，可以再次啟用。
 
@@ -25,10 +25,10 @@
 - 型別定義放在 `js/types`，型別檢查交給編輯器。
 - `import` 只能用相對路徑，而且不能離開插件自己的目錄。不解析 npm 套件；要用就先自己打包成單一檔案。
 - 每個 JS 插件有自己的 OS 執行緒和自己的 QuickJS runtime。Host 和插件之間用 channel 傳訊息。
-- `js-host` 是一個普通的 Rust 插件。它用 `ctx.child` 替每個 JS 插件開一個子 scope，JS 插件透過它使用 primitive。
+- `js-host` 是一個普通的 Rust 插件。它用 `ctx.child` 替每個 JS 插件開一個子 scope，JS 插件透過它使用 primitive。JS 的 `apply` 成功後，`js-host` 才[啟用這個子 scope](runtime-core.md#子-scope)。
 - `js-host` 的 manifest 宣告 `ToolRegistry`、`AgentRegistry`、`UiRegistry`。JS 插件的 `requires` 只能是這三個的子集；寫了別的 key 就載入失敗，並指出是哪一個。這三個 Service 在 `desktop` 和 `server` 都有，所以同一個 JS 插件兩邊都能載入。
 - 時限有兩種。同步執行的 CPU 時限由 interrupt handler 把關。Promise 的等待時限由 host 這邊計時，因為 interrupt handler 擋不住一個永遠不完成的 Promise。
-- 攔截事件的 handler 逾時或丟出例外時，視為拒絕。Tool 的 `run` 逾時則回傳錯誤結果。
+- JS handler 的時限由 `js-host` 管，核心不設時限。攔截事件的 handler 逾時或丟出例外時，視為拒絕。Tool 的 `run` 逾時則回傳錯誤結果。
 - 插件超過 CPU 時限或記憶體上限時，host 中止它，dispose 它的子 scope，並結束那條執行緒。其他插件不受影響。
 - 熱重載：`js-host` 監看插件目錄，變動後等 300 毫秒再處理。新版先轉譯和解析，成功才換掉舊版；新版的 `apply` 失敗就重新載入舊版。
 

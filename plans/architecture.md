@@ -30,12 +30,14 @@ UI 和 agent 之間只有一條連線，上面走 `AgentService`、`AuthService`
 
 ## Repository 結構
 
-一個 Cargo workspace，分成核心、contract、插件三層。依賴方向只有一個：插件依賴 contract 和核心，contract 和核心互不依賴。
+一個 Cargo workspace，分成核心、contract、插件三層。依賴方向只有一個：插件依賴 contract 和核心，contract 可以依賴核心，核心不依賴 contract 和插件。
+
+定義事件的 contract crate 必須依賴 `mh-core`：`Event` trait 在 `mh-core`，Rust 的 orphan rule 不允許由第三個 crate 替別人的型別實作它。沒有事件的 contract 不依賴核心，例如 `contracts/auth`。
 
 ```text
 mh/
 ├── crates/
-│   ├── mh-core/                 # Context、scope、Service、事件、task
+│   ├── mh-core/                 # Runtime、Context、scope、Service、事件、task
 │   ├── mh-profile/              # 讀 TOML、解析插件清單、XDG 路徑
 │   ├── mh-cli/                  # binary；列出所有編進來的插件
 │   ├── siwc/                    # Sign in with ChatGPT 的登入流程；是函式庫，不是插件
@@ -75,10 +77,11 @@ mh/
 │   └── remote.toml
 ├── js/
 │   └── types/                   # 給 JS 和 TS 插件用的 .d.ts
-└── rust-toolchain.toml          # 釘住 Rust 版本
+├── flake.nix                    # dev shell，包括 Rust toolchain
+└── flake.lock                   # 釘住 Rust 版本
 ```
 
 - `mh-core` 的依賴清單裡不能出現 `contracts/` 或 `plugins/` 底下的任何 crate。CI 檢查這一條。
 - gpui 只能出現在 `ui-native-api` 和名稱以 `ui-` 開頭的插件裡。CI 也檢查這一條。
-- Rust 版本用 `rust-toolchain.toml` 釘住，因為 gpui 不保證最低支援的 Rust 版本。
-- `siwc` 只依賴 `contracts/auth` 的資料型別，不依賴 `mh-core`。用它的有 `mh-cli`、`auth-siwc`、`ui-auth`。
+- Rust toolchain 全部由 `flake.nix` 定義，版本由 `flake.lock` 釘住，不用 `rust-toolchain.toml`。要釘住是因為 gpui 不保證最低支援的 Rust 版本。CI 也在同一個 dev shell 裡跑。
+- `siwc` 只依賴 `contracts/auth` 的資料型別，不依賴 `mh-core`，所以 `contracts/auth` 也不能依賴 `mh-core`。用它的有 `mh-cli`、`auth-siwc`、`ui-auth`。

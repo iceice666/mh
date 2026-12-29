@@ -4,9 +4,9 @@
 
 ## 1. Runtime 核心
 
-`mh-core` 的 primitive 和生命週期。
+`mh-core` 的 primitive、生命週期、事件和 `Runtime`，加上 CI 的依賴檢查和釘住的 Rust 版本。
 
-規格：[runtime-core.md](runtime-core.md)、[contracts.md](contracts.md)
+規格：[runtime-core.md](runtime-core.md)、[contracts.md](contracts.md)、[architecture.md](architecture.md#repository-結構)
 
 完成條件：
 
@@ -15,6 +15,17 @@
 - [ ] `apply` 在中途失敗時，已經登記的 effect 全部被撤銷，暫存的 Service 沒有被別的插件看到。
 - [ ] dispose 時 `spawn` 的 task 被取消；子 scope 可以單獨 dispose。
 - [ ] `requires` 有循環時，啟動直接報錯。
+- [ ] `apply` 進行中上游 Service 被撤回時，這次 `apply` 被撤銷，插件回到 Pending。
+- [ ] 第二個插件 `provide` 同一個 contract 時收到錯誤。
+- [ ] Handler 照優先權、名稱、註冊順序執行；攔截事件被拒絕後，後面的 handler 不執行；handler 出錯或逾時視為拒絕。
+- [ ] `apply` 成功之前，`on` 登記的 handler 收不到事件。
+- [ ] 子 scope 在 `activate` 之前，`on` 登記的 handler 收不到事件；父 scope 已經 Active 時也一樣。
+- [ ] Dispose 時執行中的攔截 handler 被取消，`emit` 得到拒絕。
+- [ ] Task 收到 cancellation token 後能在寬限時間內收尾，超過才被 abort。
+- [ ] Dispose 超時的插件變成 Unclean 而且不能再啟用，其他插件照常 dispose。
+- [ ] `Runtime` 能停用和重新啟用一個插件，並回報 Pending 的插件在等哪個 Service。
+- [ ] 一個物件提供兩個 contract 時，洩漏檢查不誤報；消費者真的留下 `Arc` 時會警告。
+- [ ] CI 檢查 [architecture.md](architecture.md#repository-結構) 的依賴規則；CI 和本機用同一個 `flake.nix` 的 dev shell。
 
 ## 2. Headless agent
 
