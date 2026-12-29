@@ -1,0 +1,46 @@
+# mh 重寫版 Spec
+
+2026-12-29 · Brian Duan
+
+mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原生 GUI、遠端控制都只是不同的插件組合，核心不認識 LLM。
+
+這份 spec 描述重寫版，跟原本的 mh 程式碼無關。標成「建議」的內容還沒經過確認。
+
+拆自 [Claude Doc 上的原稿](https://claude.ai/artifact/Hmhtt52q2v2KhyXxikJtFt)（rev 77）。之後的修改只寫在這裡，沒有同步回原稿。
+
+## 檔案
+
+| 檔案 | 內容 |
+| --- | --- |
+| [milestones.md](milestones.md) | 五個步驟和完成條件；實作進度記在這裡 |
+| [decisions.md](decisions.md) | 每個決策的選擇和狀態 |
+| [architecture.md](architecture.md) | Process 之間的關係、Repository 結構、依賴規則 |
+| [runtime-core.md](runtime-core.md) | `mh-core`：Plugin、primitive、生命週期、事件 |
+| [contracts.md](contracts.md) | Local 和可遠端的 contract、給 JS 的介面 |
+| [plugins.md](plugins.md) | Rust 插件、JS 插件、programmatic tool calling |
+| [agent.md](agent.md) | `AgentService`、session 事件、agent loop、tool 核准 |
+| [llm-auth.md](llm-auth.md) | LLM provider、Sign in with ChatGPT、在 server 上登入 |
+| [remote.md](remote.md) | `rpc-server`、`rpc-client`、訊息格式、失敗語意 |
+| [ui.md](ui.md) | Slot、貢獻、執行緒、gpui |
+| [profiles.md](profiles.md) | 三份 profile、設定規則、檔案位置 |
+| [references.md](references.md) | 外部資料 |
+
+## 目標與非目標
+
+目標：
+
+- 核心只管四件事：插件生命週期、Service、事件、task。
+- 同一個 binary 靠 profile 組成 desktop、headless server、remote client 三種應用。
+- 插件可以用 Rust（靜態連結）或 JavaScript 或 TypeScript（QuickJS）寫。
+- UI 和 agent 可以跑在不同機器上，斷線重連不掉事件。
+- 每個註冊、task、資源都有明確的擁有者，插件卸載後不留東西。
+
+第一版不做：
+
+- Rust 插件的動態載入和熱重載。
+- WASM 插件。
+- 描述式 UI，也就是讓 JS 插件畫介面。
+- TUI、Web、Discord 這些其他前端。
+- 任意 Service 的遠端代理；遠端只開 agent、登入、agent 端插件的 UI 貢獻這三條。
+- 遠端的檔案瀏覽和終端機。
+- 產生 RPC stub 和 JS binding 的 proc macro。
