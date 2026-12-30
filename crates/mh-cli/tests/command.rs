@@ -656,3 +656,94 @@ async fn the_chatgpt_plan() {
         assert_eq!(bodies.lock().unwrap().len(), 3);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_and_its_text_client() {
+    let read = json!({"path": "a.txt"});
+    let (url, bodies) = model_server(vec![
+        vec![item(0, call("1", "read_file", read)), done()],
+        vec![item(0, message("It is 42")), done()],
+    ])
+    .await;
+    let home = home(&url);
+    let config = home.path().join("config/mh");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = port.local_addr().unwrap();
+    drop(port);
+    let desktop = std::fs::read_to_string(config.join("desktop.toml")).unwrap();
+    let server = desktop.replace("\"desktop\"", "\"server\"");
+    let server = format!("{server}\n[plugin.rpc-server]\nbind = \"{addr}\"\n");
+    std::fs::write(config.join("server.toml"), server).unwrap();
+    let remote =
+        format!("[profile]\nextends = \"remote\"\n[plugin.rpc-client]\nurl = \"ws://{addr}\"\n");
+    std::fs::write(config.join("remote.toml"), remote).unwrap();
+
+    // Without a server, and first even without a token.
+    let run = || {
+        let mut command = mh(home.path(), &["run", "--profile", "remote", "look"]);
+        // The server reads the file in its own working directory.
+        command.current_dir(home.path());
+        command
+    };
+    let (status, _, err) = output(run()).await;
+    assert_eq!(status.status.code(), Some(1));
+    assert!(err.contains("cannot read the token file"), "{err}");
+    std::fs::write(config.join("token"), "a-token").unwrap();
+    let (status, _, err) = output(run()).await;
+    assert_eq!(status.status.code(), Some(1));
+    assert!(
+        err.contains(&format!("cannot connect to ws://{addr}")),
+        "{err}"
+    );
+    std::fs::remove_file(config.join("token")).unwrap();
+
+    let mut server = mh(home.path(), &["--profile", "server"]).spawn().unwrap();
+    let up = async {
+        while tokio::net::TcpStream::connect(addr).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let limit = Duration::from_secs(30);
+    tokio::time::timeout(limit, up).await.expect("the server");
+    let (status, out, err) = output(run()).await;
+    assert!(status.status.success(), "{err}");
+    assert_eq!(out, "It is 42\n");
+    assert!(err.contains("the answer is 42"), "{err}");
+
+    // An interrupt of the client cancels its turn, and the server goes on.
+    let mut client = run().spawn().unwrap();
+    until_requests(&bodies, 3).await;
+    // The client can only cancel a turn that it knows.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    interrupt(&mut client).await;
+    let is_cancelled = async {
+        while outcomes(home.path()).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(limit, is_cancelled)
+        .await
+        .expect("the end of the turn");
+    assert!(outcomes(home.path())[1]["cancelled"].is_object());
+    assert!(server.try_wait().unwrap().is_none());
+
+    let pid = server.id().unwrap().to_string();
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status();
+    assert!(kill.unwrap().success());
+    let status = tokio::time::timeout(limit, server.wait()).await.unwrap();
+    assert!(status.unwrap().success());
+
+    // The sign-in must not start when there is nobody who could take the credentials.
+    let (status, _, err) = output(mh(home.path(), &["auth", "push"])).await;
+    assert_eq!(status.status.code(), Some(1));
+    assert!(
+        err.contains("cannot connect") && !err.contains("browser"),
+        "{err}"
+    );
+    let push = ["auth", "push", "--profile", "desktop"];
+    let (status, _, err) = output(mh(home.path(), &push)).await;
+    assert_eq!(status.status.code(), Some(1));
+    assert!(err.contains("has no plugin `rpc-client`"), "{err}");
+}

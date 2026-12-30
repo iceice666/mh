@@ -143,6 +143,9 @@ pub enum AuthError {
     /// The connection to the server failed.
     #[error("{0}")]
     Transport(String),
+    /// The server does not offer this Service to remote clients.
+    #[error("the server does not export `{0}`")]
+    NotExported(String),
 }
 
 /// The credentials of one machine. The UI and remote clients use this. `rpc-client`

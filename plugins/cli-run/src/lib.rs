@@ -7,19 +7,27 @@ mod print;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use contract_agent::{
-    AgentId, AgentService, Answer, RequestKey, SessionEvent, SessionId, SessionItem, SessionOpts,
-    TurnOutcome, UserInput,
+    AgentError, AgentId, AgentService, Answer, RequestKey, SessionEvent, SessionId, SessionItem,
+    SessionOpts, TurnId, TurnOutcome, UserInput,
 };
+use contract_remote::LinkChanged;
 use futures_util::StreamExt as _;
 use mh_core::{CancellationToken, Context, Manifest, Plugin, async_trait};
 use rustix::termios::{QueueSelector, tcflush};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::print::Printer;
+
+/// How long the server can be away while a request waits for it.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// The time to tell the server about an interrupt. The core gives a task one second.
+const LAST_WORDS: Duration = Duration::from_millis(800);
 
 pub struct CliRun {
     request: Request,
@@ -34,6 +42,9 @@ pub struct Request {
     pub session: Option<SessionId>,
     /// The working directory of a new session. `None` uses the default of the server.
     pub cwd: Option<PathBuf>,
+    /// The agent is in another process. It does not stop together with this one, so an
+    /// interrupt has to cancel the turn.
+    pub is_remote: bool,
 }
 
 impl CliRun {
@@ -62,16 +73,9 @@ impl Plugin for CliRun {
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
         let agent = ctx.require::<dyn AgentService>()?;
         let (request, ready) = (self.request.clone(), self.ready.clone());
-        let (done, stop, ctx_) = (self.done.clone(), ctx.cancel_token(), ctx.clone());
+        let (done, ctx_) = (self.done.clone(), ctx.clone());
         ctx.spawn(async move {
-            let work = async {
-                ready.cancelled().await;
-                run(&ctx_, &agent, request).await
-            };
-            let result = tokio::select! {
-                result = work => result,
-                () = stop.cancelled() => return,
-            };
+            let result = run(&ctx_, &agent, request, ready).await;
             let completed = result.unwrap_or_else(|error| {
                 print::error(&format!("{error:#}"));
                 false
@@ -88,7 +92,45 @@ async fn run(
     ctx: &Context,
     agent: &Arc<dyn AgentService>,
     request: Request,
+    ready: CancellationToken,
 ) -> anyhow::Result<bool> {
+    let (stop, is_remote) = (ctx.cancel_token(), request.is_remote);
+    let begin = async {
+        ready.cancelled().await;
+        begin(agent, request).await
+    };
+    let (session, turn) = tokio::select! {
+        begun = begin => begun?,
+        () = stop.cancelled() => return Ok(false),
+    };
+    print::note(&format!("session {session}"));
+    if is_remote {
+        report_link(ctx)?;
+    }
+    tokio::select! {
+        result = follow(ctx, agent, session, turn.clone()) => result,
+        () = stop.cancelled() => {
+            if is_remote {
+                let cancel = tokio::time::timeout(LAST_WORDS, agent.cancel(turn)).await;
+                if !matches!(cancel, Ok(Ok(()))) {
+                    print::note("the turn still runs on the server");
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Sends the prompt.
+async fn begin(
+    agent: &Arc<dyn AgentService>,
+    request: Request,
+) -> anyhow::Result<(SessionId, TurnId)> {
+    if request.is_remote {
+        // Without a second try: a server that was never there is a mistake.
+        agent.list_agents().await?;
+    }
+    // The same key for every try, so that the server does the work only once.
     let new_key = || RequestKey(Uuid::new_v4().to_string());
     let session = match request.session {
         Some(session) => session,
@@ -99,20 +141,87 @@ async fn run(
                 parent: None,
                 cwd: request.cwd,
             };
-            let made = agent.create_session(opts, new_key()).await;
+            let key = new_key();
+            let make = || agent.create_session(opts.clone(), key.clone());
+            let made = again(Some(PATIENCE), make).await;
             made.context("cannot make a session")?
         }
     };
     let input = UserInput {
         text: request.prompt,
     };
-    let turn = agent.prompt(session.clone(), input, new_key()).await;
+    let key = new_key();
+    let send = || agent.prompt(session.clone(), input.clone(), key.clone());
+    let turn = again(Some(PATIENCE), send).await;
     let turn = turn.context("cannot send the prompt")?;
-    print::note(&format!("session {session}"));
+    Ok((session, turn))
+}
 
-    let mut events = agent.subscribe(session.clone(), None).await?;
+/// Tries again while there is no connection to the server. `call` must be safe to
+/// repeat. `None` has no end.
+async fn again<T, F>(
+    patience: Option<Duration>,
+    mut call: impl FnMut() -> F,
+) -> Result<T, AgentError>
+where
+    F: Future<Output = Result<T, AgentError>>,
+{
+    let mut since = None;
+    loop {
+        let result = call().await;
+        let Err(AgentError::Transport(_)) = result else {
+            return result;
+        };
+        let since = *since.get_or_insert_with(Instant::now);
+        if patience.is_some_and(|patience| since.elapsed() > patience) {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Says when the connection is lost and when it is back.
+fn report_link(ctx: &Context) -> anyhow::Result<()> {
+    let mut is_down = false;
+    let (changes, mut changed) = mpsc::unbounded_channel();
+    ctx.on::<LinkChanged>(move |change| {
+        let _ = changes.send(change);
+        async { Ok(()) }
+    })?;
+    ctx.spawn(async move {
+        while let Some(change) = changed.recv().await {
+            // The line before it can be a part of the reply.
+            match &*change {
+                LinkChanged::Connected if !is_down => {}
+                LinkChanged::Connected => print::note("\nconnected again"),
+                LinkChanged::Reconnecting { error, .. } => {
+                    print::note(&format!("\n{error}. Trying again"));
+                }
+                LinkChanged::Incompatible { client, server } => print::note(&format!(
+                    "\nthe server now speaks version {server} of the protocol, and this mh \
+                     version {client}"
+                )),
+            }
+            is_down = !matches!(*change, LinkChanged::Connected);
+        }
+    })?;
+    Ok(())
+}
+
+/// Prints the turn. Returns whether it was completed.
+async fn follow(
+    ctx: &Context,
+    agent: &Arc<dyn AgentService>,
+    session: SessionId,
+    turn: TurnId,
+) -> anyhow::Result<bool> {
+    let subscribe = || agent.subscribe(session.clone(), None);
+    let mut events = again(Some(PATIENCE), subscribe).await?;
     let mut printer = Printer::new(turn.clone());
     while let Some(item) = events.next().await {
+        if matches!(item, SessionItem::Reset) {
+            bail!("the server lost the newest events of the session");
+        }
         if let SessionItem::Durable { event, .. } = &item {
             match event {
                 SessionEvent::ApprovalRequested {
@@ -131,7 +240,10 @@ async fn run(
                             answer = ask(call) => answer,
                             () = stop.cancelled() => return,
                         };
-                        if let Err(error) = agent.respond(session, approval, answer).await {
+                        // The turn waits for it as long as the server lives.
+                        let respond =
+                            || agent.respond(session.clone(), approval.clone(), answer.clone());
+                        if let Err(error) = again(None, respond).await {
                             print::error(&error.to_string());
                         }
                     })?;

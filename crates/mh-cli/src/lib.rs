@@ -5,4 +5,4 @@ pub mod plugins;
 mod run;
 
 pub use crate::plugins::{BUILT_IN_PROFILES, Host, Table, build};
-pub use crate::run::{Launch, auth, launch, run, serve, stop};
+pub use crate::run::{Launch, auth, launch, push, run, serve, stop};

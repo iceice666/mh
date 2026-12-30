@@ -27,11 +27,19 @@ pub fn start(state_dir: &Path, level: Option<&str>) -> anyhow::Result<()> {
         .with_context(|| format!("cannot open the log file {}", path.display()))?;
     // At their lower levels, the HTTP libraries write down whole requests.
     let http = level.min(LevelFilter::WARN);
-    let filter = ["h2", "hyper", "hyper_util", "reqwest", "rustls"]
-        .into_iter()
-        .fold(Targets::new().with_default(level), |filter, name| {
-            filter.with_target(name, http)
-        });
+    let filter = [
+        "h2",
+        "hyper",
+        "hyper_util",
+        "reqwest",
+        "rustls",
+        "tokio_tungstenite",
+        "tungstenite",
+    ]
+    .into_iter()
+    .fold(Targets::new().with_default(level), |filter, name| {
+        filter.with_target(name, http)
+    });
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_writer(Mutex::new(file))

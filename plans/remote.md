@@ -11,14 +11,17 @@
 
 Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以步驟 3 還沒有 `contrib-core` 時，不匯出 `ui.feed` 就能啟動。
 
-握手時 server 回報自己匯出了哪些 Service。Client 呼叫沒有匯出的 Service 時，`rpc-client` 的代理直接回傳 `not_exported`，不送出請求。`ui-shell` 遇到 `UiFeed` 沒有匯出，就當成沒有任何遠端貢獻；`ui-auth` 的登入 Command 則顯示錯誤。
+WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自己的協定版本，server 在回應的 `mh-protocol` 帶自己的版本，在 `mh-services` 列出匯出的 Service，用逗號分開。Client 呼叫沒有匯出的 Service 時，`rpc-client` 的代理直接回傳 `not_exported`，不送出請求。`ui-shell` 遇到 `UiFeed` 沒有匯出，就當成沒有任何遠端貢獻；`ui-auth` 的登入 Command 則顯示錯誤。
 
 ## 連線
 
 - Transport：WebSocket。一條連線上同時跑多個請求和多個訂閱。
 - 編碼：JSON，方便用手除錯。
-- 認證：設定檔裡的 bearer token，放在 WebSocket 升級請求的 `Authorization` header。
+- 認證：bearer token，放在 WebSocket 升級請求的 `Authorization` header。不對就回 401，client 會繼續重試，每次重讀檔案，所以換 token 不用重開 client。
+- Token 放在 `token_file` 指的檔案，沒寫就是設定目錄下的 `token`。`rpc-server` 啟動時沒有這個檔案就產生一個，權限 `0600`；使用者把它的內容複製到 client 那一端。
 - 加密：mh 自己不做 TLS，交給 Tailscale 或 SSH tunnel。
+- Client 每 10 秒送一個 ping。任何一邊 30 秒沒有收到任何位元組就當成斷線，因為網路被切斷時 TCP 自己不會說。算位元組而不是算訊息，所以很慢的大訊息不會被誤判。
+- 重連的間隔從 0.5 秒開始加倍，最多 15 秒。連線和握手合起來最多 10 秒。
 - `rpc-server` 預設只綁 `127.0.0.1`。要綁其他位址，得在設定裡明確寫出來。
 
 ## 訊息格式
@@ -28,17 +31,21 @@ Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最�
 {"id": 7, "result": {}}
 {"id": 7, "error": {"code": "session_busy", "message": "..."}}
 {"sub": 3, "event": {}}
-{"sub": 3, "end": "lagged"}
+{"sub": 3, "end": "closed"}
 ```
 
 - Method 的前綴是 [Service 的名稱](contracts.md#service-的名稱)。
-- `subscribe` 的回應帶一個訂閱編號 `sub`，之後的事件用它標記。取消訂閱是一個普通的請求。
-- 單一訊息的大小上限建議 16 MB。超過上限的請求回傳 `too_large`，連線不中斷。
+- 錯誤的 `code` 是 contract 的錯誤型別裡那個 variant 的名稱。Variant 帶著資料時多一個 `data`，例如 `already_resolved` 的原本答案。協定自己的錯誤有 `not_exported`、`too_large`、`unknown_method`、`invalid_params` 和 `too_many_requests`。
+- Contract 的錯誤型別不認識的 `code`，client 當成傳輸錯誤。
+- `subscribe` 的回應帶一個訂閱編號 `sub`，之後的事件用它標記。取消訂閱是一個普通的請求 `rpc.unsubscribe`，參數是 `sub`。
+- 單一訊息的大小上限建議 16 MB。超過上限的請求回傳 `too_large`，連線不中斷。超過 64 MB 的訊息不讀完，直接斷線。
+- 一條連線上同時最多 1024 個請求和訂閱，超過的回傳 `too_many_requests`。
 - 上限要容得下最大的一筆 durable 事件，不然訂閱會卡在那一筆。使用者貼上的長文，或帶著推理區塊的 `AssistantMessage`，都可能超過 1 MB。
 - 所以每一種 durable 事件的大小都要有界：`prompt` 的輸入上限建議 4 MB，本機呼叫也一樣；`ToolResult` 會截斷；`AssistantMessage` 受模型的輸出上限限制。16 MB 另外留了事件其他欄位和 JSON 編碼的空間。
 - `watch_sessions` 的快照一筆 session 一則訊息，不會因為 session 多而超過上限。
-- 每個訂閱有一個有界的佇列。Client 太慢讓佇列滿了，server 就結束這個訂閱並標記 `lagged`；client 從最後收到的 `seq` 重新訂閱。
-- `UiFeed` 和 `watch_sessions` 的訂閱沒有 `seq`。每次訂閱先收到完整的快照，再收到變更；重連或 `lagged` 之後重新訂閱，用新的快照取代舊的內容。
+- 每條連線有一個有界的送出佇列。網路太慢讓佇列滿了，server 就先不向 `AgentService` 要新的事件，等有空位再要。落後的部分由 `AgentService` 的訂閱補上：durable 事件從 log 讀，漏掉的 live 事件換成一份快照。所以 server 不用因為 client 太慢而結束訂閱。
+- Client 這邊，每個訂閱最多留 64 MB 還沒被讀走的事件。超過時 `rpc-client` 只結束這個訂閱，等留著的事件都被讀走，再從最後的 `seq` 重新訂閱。同一條連線上的其他請求和訂閱不受影響。
+- `UiFeed` 和 `watch_sessions` 的訂閱沒有 `seq`。每次訂閱先收到完整的快照，再收到變更；重新訂閱之後，用新的快照取代舊的內容。
 - 斷線時 `rpc-client` 不撤回 `AgentService`。進行中的呼叫回傳傳輸錯誤，訂閱暫停；斷線期間的新呼叫也立刻回傳傳輸錯誤，不排隊。它在內部重連，連上後從最後的 `seq` 接續。UI 插件不會因為斷線被卸載，輸入到一半的文字不會消失。
 - 重連後 server 回 `CursorAhead` 時，`rpc-client` 在串流裡送出 [`Reset`](agent.md#agentservice)，再從頭訂閱。UI 插件不用自己處理重連。
 
@@ -49,16 +56,20 @@ Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最�
 | 狀態 | 意思 |
 | --- | --- |
 | 已連線 | 握手完成，版本相符 |
-| 重連中 | 連線斷了，`rpc-client` 正在重試；帶著斷線的時間 |
+| 重連中 | 沒有連線，`rpc-client` 正在重試；帶著斷線的時間和原因 |
 | 版本不符 | 握手被拒絕，不會再重試；帶著兩邊的版本 |
 
 `ui-status` 監聽這個事件，把狀態顯示在狀態列。它只依賴 `contracts/remote`，不依賴 `rpc-client`。`desktop` 沒有人發這個事件，狀態列就不顯示這一項。
+
+事件只說狀態的改變，不能問目前的狀態。`rpc-client` 等第一次連線有結果才提供 Service，第一個事件也在那時發出，所以比較晚啟動的插件會漏掉它。步驟 4 做 `ui-status` 時要解決這件事。
+
+`mh run` 在 turn 進行中也聽這個事件，把斷線和恢復印到 stderr。
 
 ## 失敗語意
 
 | 情況 | 行為 |
 | --- | --- |
-| 請求逾時 | 回傳傳輸錯誤。Client 可以用同一個 `RequestKey` 重送 |
+| 請求逾時，建議 90 秒 | 回傳傳輸錯誤。Client 可以用同一個 `RequestKey` 重送 |
 | 重複的 `prompt` | Server 用 `RequestKey` 辨認，回傳原本的 `TurnId`，不開新 turn |
 | 重複的 `create_session` | Server 用 `RequestKey` 辨認，回傳原本的 `SessionId`，不開新 session |
 | 斷線 | Server 上的 turn 繼續跑。Client 重連後從最後收到的 `seq` 重新訂閱 |
@@ -68,6 +79,14 @@ Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最�
 | `UiFeed::invoke` 逾時或斷線 | 回傳傳輸錯誤，不自動重送，因為 Command 不一定能安全地重複執行。由使用者決定要不要再按一次 |
 | 呼叫沒有匯出的 Service | 回傳 `not_exported` |
 | 協定版本不符 | 握手階段就拒絕，兩邊都顯示對方的版本 |
+
+`cli-run` 自己做到「可以重送」的部分：
+
+- `create_session`、`prompt` 和 `subscribe` 遇到傳輸錯誤時，用同一個 key 每秒重試一次，最多 60 秒。`respond` 重試到成功為止。
+- 一開始就連不上的 server 不重試，馬上印出原因。
+- 在 client 按 Ctrl-C 會取消 server 上的 turn。0.8 秒內送不到，就說明 turn 還在 server 上跑。
+- `rpc-client` 送出 `Reset`，表示 server 失去了最新的事件，`mh run` 以失敗結束。
+- 遠端的 session 用 server 的預設工作目錄，也就是啟動 server 時所在的目錄。Client 這邊的目錄對 server 沒有意義。
 
 ## 第一版不跨機器的東西
 

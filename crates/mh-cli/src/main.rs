@@ -57,6 +57,12 @@ enum Auth {
     Import { file: PathBuf },
     /// Print the id of this machine
     HostId,
+    /// Sign in for a server, and give it the credentials over the connection
+    Push {
+        /// The profile with the address of the server
+        #[arg(long, default_value = "remote")]
+        profile: String,
+    },
 }
 
 impl From<Auth> for cli_auth::Request {
@@ -69,6 +75,7 @@ impl From<Auth> for cli_auth::Request {
             },
             Auth::Import { file } => Self::Import(file),
             Auth::HostId => Self::HostId,
+            Auth::Push { .. } => Self::Push,
         }
     }
 }
@@ -96,16 +103,14 @@ async fn start(args: Args) -> anyhow::Result<ExitCode> {
         .create()
         .context("cannot make the directories of mh")?;
     mh_cli::log::start(&paths.state, std::env::var("MH_LOG").ok().as_deref())?;
-    if let Some(Command::Auth(auth)) = args.command {
-        return mh_cli::auth(&paths, auth.into()).await;
-    }
     let launch = |profile| Launch {
         table: Table::built_in(),
-        paths,
+        paths: paths.clone(),
         profile,
     };
     match args.command {
-        Some(Command::Auth(_)) => unreachable!("handled above"),
+        Some(Command::Auth(Auth::Push { profile })) => mh_cli::push(launch(profile)).await,
+        Some(Command::Auth(auth)) => mh_cli::auth(&paths, auth.into()).await,
         None => mh_cli::serve(launch(args.profile)).await,
         Some(Command::Run {
             profile,
@@ -116,6 +121,8 @@ async fn start(args: Args) -> anyhow::Result<ExitCode> {
                 prompt,
                 session: session.map(SessionId),
                 cwd: Some(std::env::current_dir().context("cannot find the working directory")?),
+                // `run` finds that out from the profile.
+                is_remote: false,
             };
             mh_cli::run(launch(profile), request).await
         }

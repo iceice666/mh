@@ -5,13 +5,17 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
-use contract_auth::{AuthError, AuthService, CredentialRecord, HostId, ProviderId};
+use contract_auth::{AccountInfo, AuthError, AuthService, CredentialRecord, HostId, ProviderId};
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use siwc::Siwc;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
+
+/// Between two tries to give the server the credentials.
+const RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub enum Request {
@@ -23,12 +27,15 @@ pub enum Request {
     Import(PathBuf),
     /// Prints the id of this machine.
     HostId,
+    /// Signs in for the server that provides `AuthService`, and gives it the
+    /// credentials. They are never in a file here.
+    Push,
 }
 
 impl Request {
-    /// Whether the command changes the credentials of this machine.
+    /// Whether the command changes credentials, here or on the server.
     pub fn needs_service(&self) -> bool {
-        matches!(self, Self::Login(_) | Self::Import(_))
+        matches!(self, Self::Login(_) | Self::Import(_) | Self::Push)
     }
 }
 
@@ -132,8 +139,36 @@ async fn run(
         Request::HostId => {
             let _ = writeln!(std::io::stdout(), "{}", siwc.host_id()?);
         }
+        Request::Push => {
+            let auth = auth()?;
+            // First, so that a wrong address is known before the sign-in.
+            let host = auth.host_id().await?;
+            let record = sign_in(siwc, host).await?;
+            welcome(push(&*auth, record).await?.email);
+            note("The credentials and this setting belong to the server.");
+        }
     }
     Ok(())
+}
+
+/// Tries again until the server has the record: without it, the user would have to sign
+/// in again. The server knows a record that it already has.
+async fn push(auth: &dyn AuthService, record: CredentialRecord) -> Result<AccountInfo, AuthError> {
+    let mut is_told = false;
+    loop {
+        match auth.import(record.clone()).await {
+            Err(error @ (AuthError::Transport(_) | AuthError::Internal(_))) => {
+                if !std::mem::replace(&mut is_told, true) {
+                    note(&format!(
+                        "The server does not have the credentials yet: {error}. Trying again. \
+                         After Ctrl-C you have to sign in again."
+                    ));
+                }
+                tokio::time::sleep(RETRY).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn welcome(email: Option<String>) {
@@ -204,15 +239,15 @@ fn open(url: &str) -> std::io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Mutex;
 
     use contract_auth::{Secret, Tokens};
 
     use super::*;
 
-    #[test]
-    fn an_export_is_private_and_replaces_nothing() {
+    fn record() -> CredentialRecord {
         let secret = || Secret::new("t");
-        let record = CredentialRecord {
+        CredentialRecord {
             provider: ProviderId::new("openai"),
             host_id: HostId("h".into()),
             client_id: "c".into(),
@@ -227,7 +262,51 @@ mod tests {
                 refresh_at: None,
                 scopes: vec![],
             },
-        };
+        }
+    }
+
+    /// Fails with these errors, the last one first, and then works.
+    struct Server(Mutex<Vec<AuthError>>);
+
+    #[async_trait]
+    impl AuthService for Server {
+        async fn host_id(&self) -> Result<HostId, AuthError> {
+            unimplemented!()
+        }
+
+        async fn import(&self, record: CredentialRecord) -> Result<AccountInfo, AuthError> {
+            match self.0.lock().unwrap().pop() {
+                Some(error) => Err(error),
+                None => Ok(AccountInfo {
+                    provider: record.provider,
+                    email: None,
+                    signed_out: false,
+                }),
+            }
+        }
+
+        async fn status(&self, _: ProviderId) -> Result<Option<AccountInfo>, AuthError> {
+            unimplemented!()
+        }
+
+        async fn logout(&self, _: ProviderId) -> Result<(), AuthError> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_push_survives_a_lost_connection() {
+        let lost = || AuthError::Transport("lost".into());
+        let server = Server(Mutex::new(vec![lost(), lost()]));
+        push(&server, record()).await.unwrap();
+
+        let server = Server(Mutex::new(vec![AuthError::Older, lost()]));
+        assert_eq!(push(&server, record()).await, Err(AuthError::Older));
+    }
+
+    #[test]
+    fn an_export_is_private_and_replaces_nothing() {
+        let record = record();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("out.json");
         write(&file, &record).unwrap();

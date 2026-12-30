@@ -22,6 +22,7 @@ use contract_tools::ToolRegistry;
 use futures_util::StreamExt as _;
 use mh_core::{Context, Manifest, Plugin, Runtime, async_trait};
 use mh_profile::Paths;
+use tokio::sync::mpsc;
 
 pub enum Step {
     /// A whole reply. Its text is streamed first.
@@ -34,6 +35,8 @@ pub enum Step {
     RetryAndHang(&'static str, &'static str),
     /// Streams both texts, but the reply that was cut has only the first one.
     CutInText(&'static str, &'static str),
+    /// Streams each text that comes, and is done when the sender is gone.
+    Slow(mpsc::UnboundedReceiver<String>),
 }
 
 pub fn text(text: &str) -> Block {
@@ -102,6 +105,19 @@ impl Llm for FakeLlm {
                     sink.send(LlmEvent::Text(part.into()));
                 }
                 std::future::pending().await
+            }
+            Step::Slow(mut parts) => {
+                let mut whole = String::new();
+                while let Some(part) = parts.recv().await {
+                    whole.push_str(&part);
+                    sink.send(LlmEvent::Text(part));
+                }
+                return Ok(Reply {
+                    origin,
+                    content: vec![text(&whole)],
+                    stop: StopReason::Done,
+                    usage: Usage::default(),
+                });
             }
             Step::Hang(text) => {
                 sink.send(LlmEvent::Text(text.into()));

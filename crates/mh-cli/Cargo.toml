@@ -34,6 +34,8 @@ llm-anthropic-messages = { path = "../../plugins/llm-anthropic-messages" }
 llm-core = { path = "../../plugins/llm-core" }
 llm-openai-chat = { path = "../../plugins/llm-openai-chat" }
 llm-openai-responses = { path = "../../plugins/llm-openai-responses" }
+rpc-client = { path = "../../plugins/rpc-client" }
+rpc-server = { path = "../../plugins/rpc-server" }
 session-sqlite = { path = "../../plugins/session-sqlite" }
 tool-fs = { path = "../../plugins/tool-fs" }
 tool-shell = { path = "../../plugins/tool-shell" }
@@ -43,10 +45,13 @@ tools-core = { path = "../../plugins/tools-core" }
 async-trait.workspace = true
 contract-agent.workspace = true
 contract-llm.workspace = true
+contract-remote.workspace = true
 contract-tools.workspace = true
 futures-util.workspace = true
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs", "pty"] }
 serde_json.workspace = true
 tempfile.workspace = true
+rpc-protocol.workspace = true
+tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }

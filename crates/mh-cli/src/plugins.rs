@@ -5,8 +5,11 @@ use mh_core::Plugin;
 use mh_profile::{ConfigError, NoSettings, Paths, PluginConfig, Profile};
 
 /// The profiles in the program.
-pub const BUILT_IN_PROFILES: &[(&str, &str)] =
-    &[("desktop", include_str!("../../../profiles/desktop.toml"))];
+pub const BUILT_IN_PROFILES: &[(&str, &str)] = &[
+    ("desktop", include_str!("../../../profiles/desktop.toml")),
+    ("server", include_str!("../../../profiles/server.toml")),
+    ("remote", include_str!("../../../profiles/remote.toml")),
+];
 
 /// What the constructors of the plugins can need.
 pub struct Host {
@@ -48,6 +51,12 @@ impl Table {
         table.add("llm-openai-chat", |_| llm_openai_chat::LlmOpenaiChat);
         table.add("llm-openai-responses", |_| {
             llm_openai_responses::LlmOpenaiResponses
+        });
+        table.add_with("rpc-client", |host, config| {
+            rpc_client::RpcClient::new(config, &host.paths.config)
+        });
+        table.add_with("rpc-server", |host, config| {
+            rpc_server::RpcServer::new(config, &host.paths.config)
         });
         table.add("session-sqlite", |host| {
             session_sqlite::SessionSqlite::new(host.paths.data.clone())

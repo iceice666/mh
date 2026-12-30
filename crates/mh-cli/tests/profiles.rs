@@ -33,11 +33,15 @@ async fn the_built_in_profiles_start() {
     for (name, _) in BUILT_IN_PROFILES {
         let dir = tempfile::tempdir().unwrap();
         let host = host(&dir);
-        let profiles = Profiles {
-            builtin: BUILT_IN_PROFILES,
-            dir: host.paths.config.clone(),
+        // The port of the profile can be in use on this machine, and no server is there.
+        let block = match *name {
+            "server" => "[plugin.rpc-server]\nbind = \"127.0.0.1:0\"\n",
+            "remote" => "[plugin.rpc-client]\nurl = \"ws://127.0.0.1:1\"\n",
+            _ => "",
         };
-        let profile = profiles.read(name).unwrap();
+        let text = format!("[profile]\nextends = \"{name}\"\n{block}");
+        let profile = read(&host, name, &text);
+        std::fs::write(host.paths.config.join("token"), "t").unwrap();
         let plugins = build(&Table::built_in(), &profile, &host, |_| true).unwrap();
         launch(plugins).await.unwrap().shutdown().await;
     }

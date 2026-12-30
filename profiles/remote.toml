@@ -1,0 +1,5 @@
+[profile]
+plugins = ["rpc-client"]
+
+[plugin.rpc-client]
+url = "ws://127.0.0.1:7400"

@@ -15,7 +15,8 @@ contract-auth.workspace = true
 mh-core.workspace = true
 serde_json.workspace = true
 siwc.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

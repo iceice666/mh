@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, anyhow, bail, ensure};
 use auth_siwc::AuthSiwc;
 use cli_auth::CliAuth;
 use cli_run::{CliRun, Request};
@@ -17,6 +17,9 @@ use crate::plugins::{BUILT_IN_PROFILES, Host, Table, build};
 /// What the shell expects of a program that a signal ended: 128 and the number.
 const INTERRUPTED: u8 = 130;
 const TERMINATED: u8 = 143;
+
+/// The plugin of a profile whose agent is in another process.
+const REMOTE: &str = "rpc-client";
 
 /// What to start.
 pub struct Launch {
@@ -122,15 +125,35 @@ pub async fn serve(launch_: Launch) -> anyhow::Result<ExitCode> {
 }
 
 /// `mh run`: one prompt.
-pub async fn run(launch_: Launch, request: Request) -> anyhow::Result<ExitCode> {
+pub async fn run(launch_: Launch, mut request: Request) -> anyhow::Result<ExitCode> {
     let ready = CancellationToken::new();
     let (done, result) = mpsc::unbounded_channel();
     let mut plugins = launch_.plugins(|name| !name.starts_with("ui-") && name != "cli-run")?;
+    if plugins.iter().any(|p| p.manifest().name == REMOTE) {
+        request.is_remote = true;
+        // A directory of this machine means nothing on the server.
+        request.cwd = None;
+    }
     plugins.push(Arc::new(CliRun::new(request, ready.clone(), done)));
     command(plugins, ready, result).await
 }
 
-/// `mh auth ...`. The profile has no part in it: `auth-siwc` has no settings.
+/// `mh auth push`: signs in for the server of the profile.
+pub async fn push(launch_: Launch) -> anyhow::Result<ExitCode> {
+    let siwc = Siwc::new(launch_.paths.data.clone())?;
+    let (done, result) = mpsc::unbounded_channel();
+    let mut plugins = launch_.plugins(|name| name == REMOTE)?;
+    let profile = &launch_.profile;
+    ensure!(
+        !plugins.is_empty(),
+        "the profile `{profile}` has no plugin `{REMOTE}`, so it names no server"
+    );
+    let request = cli_auth::Request::Push;
+    plugins.push(Arc::new(CliAuth::new(request, siwc, done)));
+    command(plugins, CancellationToken::new(), result).await
+}
+
+/// The other `mh auth ...`. The profile has no part in it: `auth-siwc` has no settings.
 pub async fn auth(paths: &Paths, request: cli_auth::Request) -> anyhow::Result<ExitCode> {
     let siwc = Siwc::new(paths.data.clone())?;
     let (done, result) = mpsc::unbounded_channel();

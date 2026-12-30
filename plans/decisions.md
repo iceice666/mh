@@ -245,8 +245,22 @@ LLM：
 | Provider 撤銷 token | `Credentials` 多一個 `revoked`，帶著被拒絕的 token，所以晚到的回應不會清掉新的 token | 建議 |
 | 內建 profile 的 `openai` | 維持 API key。登入之後使用者自己在 profile 加 `openai = "siwc"` | 建議 |
 | `mh auth logout` 和 `status` | 沒有這兩個命令；`AuthService` 已經有對應的方法 | 未定 |
-| `mh auth push` | 等步驟 3 的 `rpc-client` | 決定 |
+| `mh auth push` | 等步驟 3 的 `rpc-client`。已經做好 | 決定 |
 | `shell` 的環境變數 | 跟 mh 的一樣，包括放在環境變數裡的 API key。每次呼叫都要使用者核准 | 未定 |
+
+## 2026-12-30 做完步驟 3 之後
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| WebSocket 函式庫 | tokio-tungstenite 0.30，不開 TLS | 建議 |
+| 兩端共用的程式 | `crates/rpc-protocol`：訊息、每個方法的參數和回傳型別、錯誤的轉換、token 檔案 | 建議 |
+| 太慢的 client | Server 等網路有空再要新的事件，不用 `lagged` 結束訂閱 | 建議，改了原本的規格 |
+| `not_exported` 的型別 | `AgentError` 和 `AuthError` 各多一個 `NotExported` | 建議 |
+| 協定版本 | 一個字串，兩邊要完全相同，現在是 `1` | 建議 |
+| 連線的 token | Server 第一次啟動時自動產生 | 建議 |
+| 遠端的 `mh run` 被中斷 | 取消 server 上的 turn | 建議 |
+| 遠端 session 的工作目錄 | Server 的預設工作目錄；`mh run` 沒有參數可以指定別的 | 未定 |
+| `remote.link` 目前的狀態 | 比較晚啟動的插件會漏掉第一個事件，見[連線狀態](remote.md#連線狀態) | 未定，步驟 4 要解決 |
 
 ## 未決問題
 
@@ -293,6 +307,9 @@ LLM：
 | 模型呼叫的連線時限 | 10 秒 | [LLM provider](llm-auth.md#llm-provider) |
 | 模型呼叫兩次讀取之間的時限 | 120 秒 | [LLM provider](llm-auth.md#llm-provider) |
 | 遠端單一訊息的上限 | 16 MB | [訊息格式](remote.md#訊息格式) |
+| 遠端請求的時限 | 90 秒 | [失敗語意](remote.md#失敗語意) |
+| Ping 的間隔，和當成斷線的沉默時間 | 10 秒，30 秒 | [連線](remote.md#連線) |
+| 重連的間隔 | 0.5 秒開始加倍，最多 15 秒 | [連線](remote.md#連線) |
 | `prompt` 輸入的上限 | 4 MB | [呼叫語意](agent.md#呼叫語意) |
 | RPC 的埠號 | 7400 | [profiles.md](profiles.md) |
 | 拿不到鎖時等多久再讀 pid | 20 毫秒 | [檔案位置](profiles.md#檔案位置) |

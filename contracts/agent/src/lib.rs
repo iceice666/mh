@@ -186,6 +186,9 @@ pub enum AgentError {
     /// The connection to the server failed.
     #[error("{0}")]
     Transport(String),
+    /// The server does not offer this Service to remote clients.
+    #[error("the server does not export `{0}`")]
+    NotExported(String),
 }
 
 pub type Result<T, E = AgentError> = std::result::Result<T, E>;

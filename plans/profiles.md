@@ -100,7 +100,7 @@ allow_remote_credential_import = false
 - 設定型別的每個 struct 都要寫 `#[serde(deny_unknown_fields)]`，而且不用 `#[serde(flatten)]`，不然不認識的欄位會被默默接受。`mh-profile` 提供一個測試來檢查這件事，有設定的插件都要跑。
 - `export` 用的是 [Service 的名稱](contracts.md#service-的名稱)。
 
-上面的埠號和數值是示意，還沒定。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
+上面的埠號和數值是示意，還沒定。內建的 `server` 和 `remote` 只列已經做好的插件，也不寫 `token_file`，用設定目錄下的 `token`。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
 
 ## 覆寫內建的 profile
 
@@ -131,7 +131,7 @@ default_model = "<provider>/<model>"
 | `mh --profile <name>` | Profile 列出的全部 | 啟動，直到視窗關閉或收到訊號 |
 | `mh run [--profile <name>] [--session <id>] <prompt>` | Profile 的插件，去掉名稱以 `ui-` 開頭的，加上 `cli-run` | 送一個 prompt，把事件印成文字，turn 結束後離開 |
 | `mh auth login <provider>` | `auth-siwc`、`cli-auth` | 在本機登入，憑證存在本機 |
-| `mh auth push` | `rpc-client`、`cli-auth` | 替 server 登入，把憑證交給它 |
+| `mh auth push [--profile <name>]` | `rpc-client`、`cli-auth` | 替 server 登入，把憑證交給它 |
 | `mh auth export --host-id <id> [--file <file>]` | `cli-auth` | 替另一台機器登入，把憑證寫成新的檔案，預設是 `mh-credentials.json` |
 | `mh auth import <file>` | `auth-siwc`、`cli-auth` | 匯入一份憑證檔 |
 | `mh auth host-id` | `cli-auth` | 印出這台機器的 host id |
@@ -139,7 +139,8 @@ default_model = "<provider>/<model>"
 - `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
 - `mh run` 的 exit code：turn 完成是 0，失敗、取消或啟動不了是 1，被 SIGINT 中斷是 130，SIGTERM 是 143。模型的文字印到 stdout，其餘的都印到 stderr。印出來之前拿掉控制字元，讓模型和檔案的內容不能控制終端機。
 - stdout 是 TTY 時，模型的文字邊收邊印。重試時從第一個不同的地方接著印；新的文字跟印過的對不上時，換行、在 stderr 說明，再從頭印。stdout 不是 TTY 時，每則回覆完成後才印，所以檔案裡不會有重試留下的文字。
-- `mh auth` 的命令不用 profile 的插件清單。`push` 要等步驟 3 的 `rpc-client`，它從 profile（預設 `remote`）讀那個插件的設定區塊。其餘的命令現在沒有設定可讀，所以沒有 `--profile`。
+- `mh auth` 的命令不用 profile 的插件清單。只有 `push` 例外：它從 profile（預設 `remote`）讀 `rpc-client` 的設定區塊，profile 沒有這個插件就失敗。其餘的命令現在沒有設定可讀，所以沒有 `--profile`。
+- `mh auth push` 先問到 server 的 host id 才開瀏覽器，所以連不上的 server 不會白費一次登入。登入之後送不到時，每 2 秒重試一次，直到成功或使用者按 Ctrl-C。
 - `mh auth login` 和 `import` 成功後印出要加進 profile 的設定，不自己改 profile。
 - `cli-run` 遇到核准請求時，stdin 是 TTY 就印出呼叫內容並問 y/n；不是 TTY 就回答拒絕。只有 `y` 和 `yes` 算核准，問之前就打好的字會丟掉。印出來之前除了控制字元，也拿掉會改變文字方向的字元，不然一個命令可以看起來像另一個。
 - Session 資料庫或登入憑證已經被另一個 mh process 鎖住時，要載入對應插件的命令直接失敗，見[檔案位置](#檔案位置)。那個 process 是 server 的話，可以加 `--profile remote` 連過去。

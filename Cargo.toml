@@ -29,6 +29,8 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
+# Without TLS: mh leaves that to an SSH tunnel or to Tailscale.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.2.3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
@@ -38,6 +40,7 @@ uuid = { version = "1", features = ["v4", "v7"] }
 contract-agent = { path = "contracts/agent" }
 contract-auth = { path = "contracts/auth" }
 contract-llm = { path = "contracts/llm" }
+contract-remote = { path = "contracts/remote" }
 contract-session = { path = "contracts/session" }
 contract-tools = { path = "contracts/tools" }
 data-lock = { path = "crates/data-lock" }
@@ -45,6 +48,7 @@ llm-http = { path = "crates/llm-http" }
 llm-testkit = { path = "crates/llm-testkit" }
 mh-core = { path = "crates/mh-core" }
 mh-profile = { path = "crates/mh-profile" }
+rpc-protocol = { path = "crates/rpc-protocol" }
 siwc = { path = "crates/siwc" }
 
 [workspace.lints.rust]

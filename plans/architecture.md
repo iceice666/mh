@@ -30,7 +30,7 @@ UI 和 agent 之間只有一條連線，上面走 `AgentService`、`AuthService`
 
 ## Repository 結構
 
-一個 Cargo workspace，分成核心、contract、插件三層。依賴方向只有一個：插件依賴 contract 和核心，contract 可以依賴核心，核心不依賴 contract 和插件。這裡的核心指 `mh-core`。`crates/` 底下的 `siwc`、`llm-http`、`data-lock` 和 `ui-native-api` 是給插件用的函式庫，可以依賴 contract。
+一個 Cargo workspace，分成核心、contract、插件三層。依賴方向只有一個：插件依賴 contract 和核心，contract 可以依賴核心，核心不依賴 contract 和插件。這裡的核心指 `mh-core`。`crates/` 底下的 `siwc`、`llm-http`、`data-lock`、`rpc-protocol` 和 `ui-native-api` 是給插件用的函式庫，可以依賴 contract。
 
 定義事件或 registry 的 contract crate 必須依賴 `mh-core`。`Event` trait 在 `mh-core`，Rust 的 orphan rule 不允許由第三個 crate 替別人的型別實作它；[registry](contracts.md#registry) 的方法則用到 `mh-core` 的 `Context` 和 `Callback`。兩者都沒有的 contract 不依賴核心，例如 `contracts/auth`。
 
@@ -51,6 +51,7 @@ mh/
 │   ├── llm-http/                # 協定插件共用的 HTTP、SSE 和錯誤分類；是函式庫，不是插件
 │   ├── llm-testkit/             # 協定插件的測試用的假 server
 │   ├── data-lock/               # 資料目錄的檔案鎖；session-sqlite 和 auth-siwc 共用
+│   ├── rpc-protocol/            # rpc-server 和 rpc-client 共用的訊息、方法和 token 檔案
 │   ├── siwc/                    # Sign in with ChatGPT 的登入流程；是函式庫，不是插件
 │   └── ui-native-api/           # ViewHost、View 型別、啟動 gpui 的程式；是函式庫，不是插件
 ├── contracts/
@@ -80,7 +81,7 @@ mh/
 │   ├── rpc-server/
 │   ├── rpc-client/
 │   ├── cli-run/                 # 命令列前端：送 prompt、印事件、回答核准
-│   ├── cli-auth/                # 命令列的登入、匯出、匯入
+│   ├── cli-auth/                # 命令列的登入、匯出、匯入、push
 │   ├── ui-shell/
 │   ├── ui-chat/
 │   ├── ui-sessions/

@@ -1,0 +1,23 @@
+[profile]
+plugins = [
+    "session-sqlite",
+    "llm-core",
+    "llm-openai-chat",
+    "llm-openai-responses",
+    "llm-anthropic-messages",
+    "auth-siwc",
+    "tools-core",
+    "tool-fs",
+    "tool-shell",
+    "agent-default",
+    "approval-default",
+    "rpc-server",
+]
+
+[plugin.llm-core]
+providers = ["openai", "anthropic", "opencode-zen", "opencode-go"]
+
+[plugin.rpc-server]
+bind = "127.0.0.1:7400"
+export = ["agent.service", "auth.service"]
+allow_remote_credential_import = false

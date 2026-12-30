@@ -446,15 +446,23 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 
 完成條件：
 
-- [ ] Mac 上的 client 驅動 Linux 上的 agent。
-- [ ] turn 進行中切斷網路再恢復，client 收到的 durable 事件沒有缺少也沒有重複，進行中那則回覆的文字靠快照補齊。
-- [ ] 重送同一個 `prompt` 不會開出第二個 turn，server 重啟後也一樣。
-- [ ] 重送同一個 `create_session` 不會多出一個 session。
-- [ ] 斷線和重連時，`rpc-client` 發出[連線狀態](remote.md#連線狀態)的事件。
-- [ ] Server 沒有匯出的 Service，client 呼叫時得到 `not_exported`。
+- [x] Mac 上的 client 驅動 Linux 上的 agent。
+- [x] turn 進行中切斷網路再恢復，client 收到的 durable 事件沒有缺少也沒有重複，進行中那則回覆的文字靠快照補齊。
+- [x] 重送同一個 `prompt` 不會開出第二個 turn，server 重啟後也一樣。
+- [x] 重送同一個 `create_session` 不會多出一個 session。
+- [x] 斷線和重連時，`rpc-client` 發出[連線狀態](remote.md#連線狀態)的事件。
+- [x] Server 沒有匯出的 Service，client 呼叫時得到 `not_exported`。
 - [ ] 在本機登入後把憑證匯入 server，server 能用它送出請求。
-- [ ] 重送同一份憑證記錄，不會蓋掉 server 已經 refresh 過的 token。
-- [ ] Host id 不是 server 的憑證記錄，匯入時被拒絕。
+- [x] 重送同一份憑證記錄，不會蓋掉 server 已經 refresh 過的 token。
+- [x] Host id 不是 server 的憑證記錄，匯入時被拒絕。
+
+2026-12-30 的結果：
+
+- 在 Linux 容器裡跑 `mh --profile server`，在 macOS 上用 `mh run --profile remote` 連過去，透過 OpenCode Go 的 `glm-5.3-flash` 完成一個有兩次 tool call 的 turn。
+- 同一個組合下，在一則 1200 行的回覆中途凍結兩邊之間的轉送程式。兩邊都在大約 30 秒的沉默之後發現斷線；恢復之後畫面上的 1200 行沒有缺少也沒有重複。
+- 其餘的條件由 `crates/mh-cli/tests/remote.rs` 檢查：client 和 server 在同一個 process，中間是一個能切斷、能弄丟回應的代理。
+- 匯入的憑證是假的，refresh 和模型的 server 也是假的。還沒有用真的 ChatGPT 帳號跑過 `mh auth push`，所以「在本機登入後匯入」那一項還沒打勾。
+- 從非 loopback 的位址匯入會被拒絕，用上面的容器確認過。
 
 ## 4. GUI
 
