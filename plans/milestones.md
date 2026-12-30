@@ -15,6 +15,7 @@
 | Profile 的錯誤位置 | 設定型別由插件自己定義、又有 `extends` 時，錯誤還指得出檔案和行號嗎？ | `mh-profile` 交給插件建構函式的型別，見 [profiles.md](profiles.md) | 步驟 2a 之前 | 做完了，見[結果](#profile-的錯誤位置的結果) |
 | HTTP 和 SSE | reqwest 在 dev shell 裡編得起來嗎？丟掉回應就能取消嗎？逾時怎麼設？ | 三個協定插件，見 [LLM provider](llm-auth.md#llm-provider) | 步驟 2a 之前 | 做完了，見[結果](#http-和-sse-的結果)和 [gateway 的模型清單](#gateway-的模型清單) |
 | Responses 的真實串流 | 事件的形狀、tool call、推理區塊、用量、串流中途的錯誤 | `Llm` 的訊息和串流型別 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 和方案額度做完了，見[結果](#responses-的真實串流的結果)；用 OpenAI 的 API key 還沒測 |
+| Chat Completions 和 Messages 的真實串流 | 推理要怎麼送回去？歷史被改過時會怎樣？各種錯誤長什麼樣子？模型會沉默多久？ | `Llm` 的訊息和串流型別；`context.build` 能改什麼 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 做完了，見[結果](#chat-completions-和-messages-的真實串流的結果)；直接連廠商還沒測 |
 | SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 三件事都成立，見[結果](#siwc-的結果)；真的換機器還沒測 |
 
 ### gpui 加 tokio 的結果
@@ -121,11 +122,17 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 - 兩個 process 同時啟動時，輸的那個讀到的 pid 常常是錯的。贏的那個拿到鎖之後才寫 pid，輸的馬上讀檔，400 次裡有 382 次讀到上一個持有者的 pid 或空的內容。等 20 毫秒再讀，400 次都對。
 - SQLite 自己的 `locking_mode=EXCLUSIVE` 不適合當這把鎖。第二個 process 連唯讀都打不開，說不出持有者是誰，而且 rusqlite 預設先等 5 秒才回報失敗。
 
+同一天在 macOS 26 的 APFS 上重跑，19 項檢查也全過。Kill 之後批次都完整，鎖的行為跟 Linux 一樣。不同的地方：
+
+- WAL 加 `synchronous=FULL` 的 commit 中位數只有 0.06 毫秒，因為 macOS 的 `fsync` 不要求硬碟把自己的 cache 寫下去。打開 `PRAGMA fullfsync` 之後是 3.9 毫秒，這才跟 Linux 上的保證相同。
+- 8 個 session 同時寫時每秒 22000 次 commit，沒有開 `fullfsync`。
+- 兩個 process 同時啟動時，400 次裡有 173 次讀到錯的 pid。等 20 毫秒再讀一樣都對。
+
 `SessionStore` 要有的形狀：寫入是 async 的，一次收一批；通知由寫入端照 commit 的順序發出。寫進了 [Log 的不變式](agent.md#log-的不變式)和[檔案位置](profiles.md#檔案位置)。
 
 ### 路徑限制的結果
 
-2026-12-30 在 Linux 上做，release build。macOS 沒有測。
+2026-12-30 在 Linux 上做，release build。下表是 Linux 的數字，macOS 的在[後面](#路徑限制在-macos-上的結果)。
 
 做法：建一棵有各種連結的目錄樹，讓五種做法各處理 37 個讀寫請求，再檢查 `cwd` 外面和 mh 自己的目錄有沒有被碰到。另外讓一條執行緒不停把一個目錄換成 symlink 再換回來，看檢查和打開之間有沒有空隙，每種情況跑 2 秒。11 項檢查全過。
 
@@ -145,9 +152,20 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 - 只收一般檔案。E 用 `O_NONBLOCK` 打開，再從開好的檔案讀型別，所以 FIFO 不會卡住，型別也不會在檢查之後被換掉。
 - Hardlink 五種做法都擋不住。`cwd` 裡一個指到外面檔案的 hardlink 讀得到也寫得到，從路徑看不出來。
 - 五種做法每讀一次檔都是 3 微秒左右。
-- `openat2` 要 Linux 5.6 以上。rustix 有包好的函式，不用寫 unsafe。macOS 對應的是 `O_NOFOLLOW_ANY`，沒有測。
+- `openat2` 要 Linux 5.6 以上。rustix 有包好的函式，不用寫 unsafe。macOS 對應的是 `openat` 加 `O_NOFOLLOW_ANY`。
 
 寫進了[預設的 agent loop](agent.md#預設的-agent-loop)。
+
+#### 路徑限制在 macOS 上的結果
+
+2026-12-30 在 macOS 26 的 APFS 上做，不分大小寫的那一種。E 改用 `openat` 加 `O_NOFOLLOW_ANY`，20 項檢查全過。
+
+- 37 個請求的結果跟 Linux 相同，E 全對。目錄被換成 symlink 時 E 三種情況都是 0 次漏出。B 的寫入 1.5 萬次漏了大約 2000 到 2800 次；cap-std 往 mh 目錄漏了 100 到 260 次。
+- `O_NOFOLLOW_ANY` 不是只看最後一段：路徑中間有 symlink 也會被拒絕。單獨測過，沒有靠前面的檢查。它在 rustix 裡沒有名字，要用數值 `0x20000000`，不用寫 unsafe。
+- **mh 的目錄還不存在時，換一種寫法就能繞過比對。** 檔案系統不分大小寫，也不分 Unicode 的組合方式。`.mh-late` 還不存在時，寫 `.MH-LATE/x.txt` 會被放行，之後 mh 用的就是同一個目錄。`é` 的兩種編碼也一樣。先把四個目錄建好、再解析它們的路徑，就全部擋下來了，因為解析會得到硬碟上真正的名稱。
+- `/.vol/<裝置>/<inode>` 和 `/System/Volumes/Data` 開頭的路徑打得開同一個檔案，E 都拒絕。
+- 每讀一次檔 22 微秒，cap-std 要 65 微秒。
+- 有一次，目錄改名之後舊名稱仍然找得到它，`ls` 卻看不到，過了幾分鐘還是這樣。發生在兩條執行緒不停改名和寫檔的時候，之後重跑兩次沒有再出現。它讓實驗程式卡住，沒有造成漏出。
 
 ### Profile 的錯誤位置的結果
 
@@ -207,7 +225,7 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 
 ### Responses 的真實串流的結果
 
-2026-12-30 在 macOS 上做，程式是 `probes/responses-stream`。全部經過 OpenCode Go，主要用 `gpt-6-luna`，每個情境只跑一到兩次。Gateway 有可能改過請求或事件；用方案額度直接連 OpenAI 的差別在[下一節](#siwc-的結果)。用 OpenAI 的 API key 沒有測。
+2026-12-30 在 macOS 上做，程式是 `probes/responses-stream`。全部經過 OpenCode Go，主要用 `gpt-6-luna`，每個情境只跑一到兩次。Gateway 有可能改過請求或事件；用方案額度直接連 OpenAI 的差別在 [SIWC 的結果](#siwc-的結果)。用 OpenAI 的 API key 沒有測。
 
 | 問題 | 結果 |
 | --- | --- |
@@ -236,9 +254,62 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 - 不接受 `previous_response_id`。
 - **Gemini 走 Chat Completions 和 Responses 都可以**，包括 tool call 和帶結果的第二輪。走 Responses 時 tool 不能帶 `strict: true`，不然回 400。Gateway 把 Google 的 thought signature 包在推理區塊的 `encrypted_content` 裡，裡面有 session id；換了 session id 還能不能用沒有測。這是在 Go 上測的，Zen 沒有測。
 
-還沒回答的：用 OpenAI 的 API key 時的錯誤事件、429 真正的 `retry-after`，以及 `xhigh` 和 `max` 會沉默多久。
+還沒回答的：用 OpenAI 的 API key 時的錯誤事件，以及 429 真正的 `retry-after`。`max` 會沉默多久在[下一節](#chat-completions-和-messages-的真實串流的結果)量過了。
 
 寫進了 [LLM provider](llm-auth.md#llm-provider)。
+
+### Chat Completions 和 Messages 的真實串流的結果
+
+2026-12-30 在 macOS 上做，程式是 `probes/llm-protocols`。全部經過 OpenCode Go，沒有直接連過任何一家廠商。Chat Completions 用 GLM、Kimi、MiniMax、MiMo 各一個便宜的模型，Messages 用 `claude-haiku-5-5`、`qwen3.8-flash` 和 `minimax-m3`。多數情境只跑一到兩次。
+
+做法：第一輪讓模型先想再同時呼叫兩個 tool，第二輪把歷史送回去，每次改掉一個地方，看 input 的 token 數和有沒有報錯。
+
+| 問題 | Chat Completions | Messages |
+| --- | --- | --- |
+| 結束的樣子 | 最後一個 chunk 有 `finish_reason`，接著是 `[DONE]`。`stream_options.include_usage` 打開時有用量 | `message_delta` 帶 `stop_reason` 和用量，接著是 `message_stop` |
+| 平行的 tool call | 7 個模型都在一次回覆裡呼叫兩個，用 `index` 分開 | 同左，每個 call 是一個 content block |
+| 內容會交錯嗎 | GLM 會：文字開始之後推理還在繼續。其他三個不會 | 不會 |
+| 推理在哪裡 | 看 gateway 後面是誰。同一個 `mimo-v2.6-flash`，有時是 `reasoning_content`，有時是 `reasoning` 加 `reasoning_details` | `thinking` block。Claude 預設的文字是空的，內容在 `signature` 裡；Qwen 有文字，`signature` 是空的 |
+| 推理送回去有用嗎 | GLM 540 對 422 個 token，Kimi 814 對 387。MiniMax 那次沒有推理 | Claude 857 對 618，Qwen 1008 對 465，MiniMax 988 對 720 |
+| 推理少了或被改過 | 不報錯 | Claude 的 `signature` 壞掉時回 400；Qwen 和 MiniMax 不報錯 |
+| 別的模型的推理 | 不報錯 | MiniMax 的送給 Claude 時回 400 `Invalid signature in thinking block`。Claude 的送給 Qwen、Qwen 的送給 MiniMax 都不報錯 |
+| 有 tool call 但沒有結果 | 四個模型都接受，有的會再呼叫一次 | Claude 回 400；Qwen 和 MiniMax 接受 |
+| Context 超過上限 | HTTP 400，`code` 是 `context_length_exceeded` | HTTP 400，`type` 是 `invalid_request_error`，沒有 `code`，只有訊息寫 `prompt is too long` |
+| 被 `max_tokens` 切斷 | `finish_reason` 是 `length`，可能只有推理 | `stop_reason` 是 `max_tokens`，可能只有推理 |
+| 不認識的欄位 | GLM 忽略 | Claude 回 400 |
+| 用量 | `prompt_tokens` 包含從 cache 讀的 | `input_tokens` 不包含從 cache 讀和寫進 cache 的，要自己加 |
+
+- MiMo 去掉推理之後 token 數幾乎不變，換了 session id 也一樣，但把 tool call 的 id 改掉就少了一半以上。看起來是上游用 call id 記住了推理。所以 call id 要原樣送回去，不能換成 mh 自己的。
+- 兩種協定都沒有遇到串流中途的錯誤，所以它的形狀還沒看過。Anthropic 的文件說會有 `error` 事件，例如 `overloaded_error`。
+
+**Claude 的推理跟它前面的內容綁在一起**，包括 `system`、`tools` 和每一則更早的訊息。改掉其中一個，或拿掉中間的一個推理區塊，它就失效，見 [Anthropic 的文件](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking)。
+
+| 用 `claude-haiku-5-5` 改了什麼 | 沒有另外要求時 | 要求 `drop_block` 時 |
+| --- | --- | --- |
+| 沒有改 | 推理有效 | 推理有效 |
+| `system` 多一句 | 仍然有效，API 回報 `thinking_mismatch_allowed` | 推理被丟掉，請求成功 |
+| 多一個 tool | 沒有測 | 同上 |
+| 改一個 tool 的說明 | 仍然有效 | 沒有測 |
+| 改第一則使用者訊息 | 仍然有效 | 同上 |
+
+- 文件說較新的模型（Opus 5.6、Sonnet 5.6 等）預設就會回 400。這裡沒有用它們測。
+- 要求 `error` 時應該回 400，但 6 次都是 200，推理被丟掉，原因是 `organization_binding_mismatch`。沒有改任何東西時，12 次裡也有 2 次因為這個原因被丟掉。看起來 Go 後面有不只一個 Anthropic 帳號，換到另一個帳號時推理就讀不到。這是推測，但結果是確定的：經過 Go 時，Claude 的推理有時會不見，而且不報錯。
+- Qwen 和 MiniMax 收到 `block_binding` 時不報錯。
+
+用最高的 effort 做一個難題，讀 100 秒就停：
+
+| 模型 | 最久沒有事件 | 最久沒有任何位元組 |
+| --- | --- | --- |
+| `gpt-6-luna`，Responses，要或不要摘要 | 5 秒 | 5 秒 |
+| `gpt-6-luna`，由 gateway 轉成 Chat Completions | 99 秒以上，第一個事件之後就沒有了 | 15 秒 |
+| `claude-haiku-5-5`，有摘要 | 1.9 到 7.4 秒 | 1.9 秒 |
+| `claude-haiku-5-5`，`display` 是 `omitted` | 36 秒 | 15 秒 |
+| `glm-5.3-flash` | 0.5 到 7.2 秒 | 0.6 秒 |
+
+- 沉默時 gateway 大約每 15 秒送一行 SSE 註解 `: keep-alive`。它不是事件，但會重設 reqwest 的 `read_timeout`。
+- Claude 自己的 `ping` 大約每 30 秒一次。直接連 Anthropic 時沒有 gateway 的註解，所以兩次讀取之間的時限要明顯比 30 秒長。
+
+寫進了 [LLM provider](llm-auth.md#llm-provider) 和[預設的 agent loop](agent.md#預設的-agent-loop)。
 
 ### SIWC 的結果
 

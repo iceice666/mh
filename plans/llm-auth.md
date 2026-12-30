@@ -32,6 +32,10 @@
 執行時的規則：
 
 - 推理區塊只有在 provider、模型和認證方式都跟產生它的那次相同時，才原樣送回去；有一項不同就不送。送錯的後果各家不同：Go 默默丟掉，方案額度可能整個請求回 400 `invalid_encrypted_content`。只看協定不夠，因為同一個協定的端點可能服務不同廠商的模型，例如 Zen 的 Responses 端點同時有 GPT 和 Grok。
+- 例外是 Claude。在同一個 provider 上從一個 Claude 模型換到另一個時，推理區塊全部照送，讀不懂的由 API 自己丟掉。照上一條規則會變成只拿掉中間幾個，那會讓後面的推理失效。這一條的依據是 Anthropic 的文件，還沒實測。
+- `llm-anthropic-messages` 送回去的內容跟收到的一樣：文字是空的 `thinking` block 也要留著，順序不變。收到「推理屬於另一段對話」的 400 時，加上 `block_binding` 的 `drop_block` 重送一次，這個 session 之後的請求也都帶著它。平常不帶，因為那會蓋掉自己的錯誤。
+- `llm-openai-chat` 把 `reasoning_content`、`reasoning` 和 `reasoning_details` 照收到的欄位存下來，也照原本的欄位送回去。同一個模型可能今天用這個、明天用那個，所以不照模型決定欄位。
+- Tool call 的 id 原樣送回去，不換成 mh 自己的。有的上游用它找回推理。
 - 用方案額度時請求帶 `store: false`，所以多輪之間的推理要靠 log 裡存的推理區塊帶回去。`store: false` 時預設就會附上，不用 `include`。方案額度也[實測](milestones.md#siwc-的結果)過。
 - 遇到 429 和 5xx 會退避重試，建議最多 3 次。之後 turn 以失敗結束。重試時 `AssistantDelta` 的嘗試次數加一，見 [Session 事件](agent.md#session-事件)。
 - `retry-after` 超過一個上限時不重試，turn 直接以失敗結束。Zen 的免費額度用完時回的 `retry-after` 超過一小時。
@@ -39,12 +43,13 @@
 HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果)：
 
 - 協定插件用 reqwest 和它預設的 rustls，SSE 用 eventsource-stream。
-- 不設整個請求的時限，那會切斷還在進行的串流。設連線的時限，以及兩次讀取之間的時限。
+- 不設整個請求的時限，那會切斷還在進行的串流。設連線的時限（建議 10 秒），以及兩次讀取之間的時限（建議 120 秒）。後者量的是位元組，不是事件：gateway 在模型沉默時送 SSE 註解，[實測](milestones.md#chat-completions-和-messages-的真實串流的結果)有一條串流 99 秒沒有事件，但是正常的。
 - 取消一次模型呼叫就是丟掉 response，不用另外通知 server。
-- HTTP 200 不代表請求被接受。Context 超過上限和少了 tool 結果都是 200，之後才在串流裡送 `error` 事件。協定插件要把它當成跟非 2xx 一樣的錯誤，用 `code` 分辨種類。
+- HTTP 200 不代表請求被接受。在 Responses 上，context 超過上限和少了 tool 結果都是 200，之後才在串流裡送 `error` 事件；另外兩種協定回 400。協定插件要把它當成跟非 2xx 一樣的錯誤，用 `code` 分辨種類。
 - 不檢查成功回應的 `content-type`，方案額度的串流沒有這個 header。不認識的事件種類跳過。
 - 要不要重試看 status 和 `code`，不看錯誤的 `type`。
-- 串流中的 item 用 `output_index` 分開累積，因為兩個 item 可能交錯。
+- 串流中的 item 分開累積，因為兩個 item 可能交錯。Responses 用 `output_index`，Messages 和 Chat Completions 的 tool call 用 `index`。
+- `Usage` 的 input 一律包含從 cache 讀的部分。Messages 的 `input_tokens` 不包含，插件要自己加上去。
 - 送回歷史時保留 `message` 的 `phase`。每個 `function_call` 都要有對應的結果，不然整個請求被拒絕。
 - 收到協定的結束事件才算成功。Body 正常結束但少了結束事件時 reqwest 不會回報錯誤，協定插件要自己把它當成失敗。
 - 非 2xx 的回應要自己看 status，reqwest 不把它當成錯誤。錯誤的 body 各家形狀不同，也可能不是 JSON：找得到 `error.message` 就用，找不到就用整段文字。

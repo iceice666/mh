@@ -176,7 +176,7 @@ Session 和鎖：
 
 | 項目 | 目前的選擇 | 狀態 |
 | --- | --- | --- |
-| SQLite 的綁定和設定 | rusqlite 的 `bundled`；WAL 加 `synchronous=FULL` | 建議 |
+| SQLite 的綁定和設定 | rusqlite 的 `bundled`；WAL 加 `synchronous=FULL`，macOS 上再加 `fullfsync` | 建議 |
 | `SessionStore` 的寫入 | Async，一次一批，一批一個交易；由一條專用的執行緒寫；呼叫者被取消時不撤回 | 建議 |
 | 訂閱怎麼接上 | `SessionStore` 照 commit 的順序發出通知；訂閱者先接通知再讀資料庫，通知滿了就從資料庫補讀 | 建議 |
 | 資料目錄的鎖的做法 | 一個獨立的鎖檔加 `flock`，檔案裡寫 pid；拿不到鎖的一方等一下再讀 pid；不用 SQLite 的 exclusive 模式 | 建議 |
@@ -185,7 +185,8 @@ Session 和鎖：
 
 | 項目 | 目前的選擇 | 狀態 |
 | --- | --- | --- |
-| 打開檔案的方式 | 解析、比對，再用路上不准有 symlink 的方式打開，Linux 上是 `openat2`；不用 cap-std | 建議 |
+| 打開檔案的方式 | 解析、比對，再用路上不准有 symlink 的方式打開，Linux 上是 `openat2`，macOS 上是 `O_NOFOLLOW_ANY`；不用 cap-std | 建議 |
+| mh 自己的目錄 | `tool-fs` 啟動時先建好四個目錄再解析 | 建議 |
 | 檔案的種類 | 只收一般檔案；型別從開好的檔案讀 | 建議 |
 | `cwd` 的解析 | Session 建立時解析一次，之後都用解析過的 | 建議 |
 | Hardlink | 擋不住，寫進文件，不處理 | 建議 |
@@ -210,7 +211,13 @@ LLM：
 | Provider 的 base URL | 每種協定一個，不是每個 provider 一個 | 建議 |
 | Gateway 的模型表 | Zen 和 Go 的模型、協定、base URL 和 context 上限從它們的模型清單取得，不內建 | 建議 |
 
-上表有三個數值還沒有依據，等有了 API key 再量：連線的時限、兩次讀取之間的時限、`retry-after` 的上限。
+| 推理區塊什麼時候送回去 | Provider、模型和認證方式都相同才送；同一個 provider 的 Claude 模型之間全部照送 | 建議 |
+| Claude 的推理失效時 | 加上 `drop_block` 重送一次，這個 session 之後都帶著 | 建議 |
+| Chat Completions 的推理欄位 | 照收到的欄位存和送，不照模型決定 | 建議 |
+| `context.build` 能改什麼 | 什麼都能改，但規定加在尾端；改前面的代價寫進文件 | 建議 |
+| Session 中途 tool 清單改變 | 照常生效，接受之前的推理失效 | 建議 |
+
+`retry-after` 的上限還沒有依據，因為沒有遇過真的 429。
 
 ## 未決問題
 
@@ -229,7 +236,9 @@ LLM：
 - [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。在 Go 上可以，Zen 還沒測。
 - [gpui 加 tokio](milestones.md#gpui-加-tokio-的結果) 在 macOS 上的啟動、結束和切換 headless。實驗只在 Linux 的 Wayland 上做過。
 - 用 OpenAI 的 API key 的 Responses 串流。OpenCode Go 和方案額度都[測過](milestones.md#responses-的真實串流的結果)了，這一種還沒有。
-- [`tool-fs`](milestones.md#路徑限制的結果) 在 macOS 上用 `O_NOFOLLOW_ANY` 打開檔案。實驗只在 Linux 上做過。
+- 直接連 Anthropic 和直接連 Chat Completions 的廠商。兩種協定都[只透過 OpenCode Go 測過](milestones.md#chat-completions-和-messages-的真實串流的結果)。
+- 較新的 Claude 模型在歷史被改過時真的會回 400 嗎，以及在 Claude 模型之間切換時推理區塊全部照送會怎樣。目前只看過文件。
+- 兩種協定在串流中途的錯誤事件。
 - [事件 log](milestones.md#sqlite-的事件-log-和檔案鎖的結果) 在斷電之後的狀態。實驗只 kill 了 process。
 
 「OpenCode Go 每個模型走哪種協定」已經有答案，在[模型清單](milestones.md#gateway-的模型清單)裡。
@@ -249,6 +258,8 @@ LLM：
 | `list_sessions` 一頁的筆數 | 200 | [呼叫語意](agent.md#呼叫語意) |
 | Session 標題的長度 | 60 個字 | [AgentService](agent.md#agentservice) |
 | 模型呼叫的重試次數 | 3 次 | [LLM provider](llm-auth.md#llm-provider) |
+| 模型呼叫的連線時限 | 10 秒 | [LLM provider](llm-auth.md#llm-provider) |
+| 模型呼叫兩次讀取之間的時限 | 120 秒 | [LLM provider](llm-auth.md#llm-provider) |
 | 遠端單一訊息的上限 | 16 MB | [訊息格式](remote.md#訊息格式) |
 | `prompt` 輸入的上限 | 4 MB | [呼叫語意](agent.md#呼叫語意) |
 | RPC 的埠號 | 7400 | [profiles.md](profiles.md) |

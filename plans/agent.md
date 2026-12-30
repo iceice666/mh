@@ -215,6 +215,7 @@ pub struct AgentDef {
 另外幾條：
 
 - `UserMessage` 和 `TurnStarted` 在同一個交易裡寫入。`SessionStore` 的寫入介面一次收一批事件。
+- `session-sqlite` 在 macOS 上打開 `PRAGMA fullfsync`，不然斷電時可能丟掉已經回報成功的批次。一次 commit 從 0.06 變成 3.9 毫秒。
 - 寫入是 async 的，由 `session-sqlite` 的一條專用執行緒執行。一批事件不是全寫進去就是全沒寫。呼叫者在等的時候被取消，這一批仍然可能寫進去，所以取消之後不能假設它沒寫，見[實驗](milestones.md#sqlite-的事件-log-和檔案鎖的結果)。
 - `SessionStore` 在每次 commit 之後照 commit 的順序發出通知。訂閱要先接上通知，再從資料庫讀游標之後的事件，然後丟掉通知裡 `seq` 已經讀過的；順序反過來會漏事件。通知的 buffer 滿了時，從資料庫補讀。
 - 串流到一半被取消或失敗時，已經收到的文字仍然寫成一則 `AssistantMessage`，標成不完整。不完整的回覆只留文字，裡面的 tool call 和推理區塊丟掉。
@@ -252,14 +253,19 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 
 其他規則：
 
+- 送給模型的歷史盡量只在尾端增加。改掉 `system`、tool 定義或更早的訊息，會讓 prompt cache 失效，也會讓 Claude 之前的推理失效，見[實驗](milestones.md#chat-completions-和-messages-的真實串流的結果)。所以：
+  - `context.build` 的 handler 要加內容時加在尾端。它仍然可以改前面的訊息，代價寫進 contract 的文件。
+  - 會變的東西，例如日期，不放進 system prompt。
+  - Turn 之間有插件載入或卸載時，新的 tool 清單照常生效，接受之前的推理失效。
 - 每個 turn 有自己的 cancellation token，tool 的 task 都掛在它底下。`cancel` 之後一定會寫入 `TurnEnded`。卸載 `agent-default` 時，turn 的 task 在[寬限時間](runtime-core.md#task-的取消)內寫入 `TurnEnded`；來不及寫的，由下次啟動時補上。
 - 一則回覆裡有多個 tool call 時，第一版依序執行，不並發。
 - Tool 的輸出有大小上限，建議 64 KB。超過的部分截斷，完整輸出存成資料目錄下的檔案，`ToolResult` 裡留下輸出的 id。模型用 `tools-core` 內建的 `read_output` 讀回其餘的部分；它沒有副作用，只讀得到同一個 session 的輸出。
 - `tool-fs` 只能碰 session 的 `cwd` 底下的路徑，比對前先解析 symlink。mh 自己的設定、資料、state、cache 四個目錄一律拒絕，即使它們在 `cwd` 底下，因為裡面有登入憑證和遠端連線的 token。`tool-shell` 不受這些限制，所以它永遠要核准。
 - 只解析和比對不夠，[實驗](milestones.md#路徑限制的結果)找到三個洞，`tool-fs` 這樣補：
-  - 比對之後用路上不准有 symlink 的方式打開解析出來的路徑，Linux 上是 `openat2`。這樣檢查之後才被換成 symlink 的目錄進不去，往 `cwd` 外面和往 mh 自己的目錄都一樣。
+  - 比對之後用路上不准有 symlink 的方式打開解析出來的路徑，Linux 上是 `openat2`，macOS 上是 `openat` 加 `O_NOFOLLOW_ANY`。這樣檢查之後才被換成 symlink 的目錄進不去，往 `cwd` 外面和往 mh 自己的目錄都一樣。
   - 寫新檔時，路上有一個指到不存在目標的 symlink 就拒絕，不然檔案會建在 symlink 指的地方。
   - 只收一般檔案，型別從開好的檔案讀。讀 FIFO 會卡住。
+- mh 自己的四個目錄在 `tool-fs` 的 `apply` 裡先建好，再解析。目錄還不存在時，macOS 上換個大小寫就能繞過比對。
 - `cwd` 在 session 建立時解析一次。比對是一段一段比，不比字串。
 - Hardlink 擋不住：`cwd` 裡一個指到外面檔案的 hardlink 讀得到也寫得到。
 - Process 在 turn 中途死掉時，下次啟動照[不變式](#log-的不變式)補齊。這個補救假設資料目錄只有一個 process 在寫，由[資料目錄的鎖](profiles.md#檔案位置)保證。
