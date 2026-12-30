@@ -1,0 +1,13 @@
+[package]
+name = "probe-notify"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+notify-rust = "=4.19.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-notification-sys = "=0.6.16"
