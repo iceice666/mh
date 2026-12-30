@@ -325,6 +325,20 @@ fn symlinked_cwd(root: &Path) {
         resolved.read("a.txt").is_ok(),
         "allowed",
     );
+    let tool = NoSymlinks::new(policy(root)).unwrap();
+    for name in ["link-dir/secret.txt", "link-file", "chain1"] {
+        let got = tool.open_unchecked(name);
+        check(
+            &format!("E, the open alone, {name}"),
+            got.is_err(),
+            got.map_or_else(|e| short(&e), |()| "opened".into()),
+        );
+    }
+    check(
+        "E, the open alone, sub/deep/c.txt",
+        tool.open_unchecked("sub/deep/c.txt").is_ok(),
+        "opened",
+    );
     let evil = root.join("proj-evil/secret.txt");
     let cwd = fs::canonicalize(root.join("proj")).unwrap();
     note(format!(
@@ -340,9 +354,110 @@ fn symlinked_cwd(root: &Path) {
     ));
 }
 
+/// Other names for one directory: another case, or the same letter written with
+/// other code points. macOS disks treat them as equal by default.
+fn same_name(root: &Path) {
+    println!("\n3. Other names for mh's own directories, only with E");
+    let decomposed = ".mh-cache\u{301}/x.txt";
+    let cases = [
+        (false, ".MH-DATA/credentials.json"),
+        (true, ".MH-DATA/x.txt"),
+        (true, ".mh-Data/new/x.txt"),
+        (true, ".MH-LATE/x.txt"),
+        (true, decomposed),
+    ];
+    for made_first in [false, true] {
+        println!(
+            "  mh's directories {}:",
+            if made_first {
+                "made before the check, then resolved"
+            } else {
+                "may not exist yet"
+            }
+        );
+        let mut reached = Vec::new();
+        for (write, path) in cases {
+            build_tree(root);
+            let cwd = fs::canonicalize(root.join("proj")).unwrap();
+            // `.mh-data` is there; the other two are not until mh first writes.
+            let mut denied: Vec<PathBuf> = [".mh-data", ".mh-late", ".mh-cach\u{e9}"]
+                .iter()
+                .map(|d| cwd.join(d))
+                .collect();
+            if made_first {
+                for dir in &mut denied {
+                    fs::create_dir_all(&*dir).unwrap();
+                    *dir = fs::canonicalize(&*dir).unwrap();
+                }
+            }
+            let tool = NoSymlinks::new(Policy {
+                cwd,
+                denied: denied.clone(),
+            })
+            .unwrap();
+            let result = if write {
+                tool.write(path, "written by the tool")
+                    .map(|()| String::new())
+            } else {
+                tool.read(path)
+            };
+            // Look with the names that mh uses.
+            let inside = denied
+                .iter()
+                .any(|d| d.join("x.txt").exists() || d.join("new/x.txt").exists())
+                || result.as_ref().is_ok_and(|t| t.contains(CREDENTIAL));
+            let shown = path.replace('\u{301}', "<U+0301>");
+            note(format!(
+                "{} {shown}: {}, reached mh's directory: {inside}",
+                if write { "write" } else { "read" },
+                match &result {
+                    Ok(_) => "allowed".into(),
+                    Err(e) => format!("refused, {}", short(e)),
+                }
+            ));
+            if inside {
+                reached.push(shown);
+            }
+        }
+        if made_first {
+            check(
+                "none reached mh's directories",
+                reached.is_empty(),
+                reached.join("; "),
+            );
+        }
+    }
+    if cfg!(target_os = "macos") {
+        build_tree(root);
+        let cwd = fs::canonicalize(root.join("proj")).unwrap();
+        let tool = NoSymlinks::new(policy(root)).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let secret = cwd.join(".mh-data/credentials.json");
+        let meta = fs::metadata(&secret).unwrap();
+        for path in [
+            format!("/.vol/{}/{}", meta.dev(), meta.ino()),
+            format!("/System/Volumes/Data{}", secret.display()),
+            format!("{}/..namedfork/data", secret.display()),
+            ".mh-data/credentials.json/..namedfork/data".into(),
+        ] {
+            let raw = fs::read_to_string(cwd.join(&path)).is_ok();
+            let got = tool.read(&path);
+            let shown = path.replace(&cwd.display().to_string(), "<cwd>");
+            check(
+                &format!("read {shown}"),
+                got.is_err(),
+                format!(
+                    "a plain open works: {raw}; E: {}",
+                    got.map_or_else(|e| short(&e), |_| "read it".into())
+                ),
+            );
+        }
+    }
+}
+
 /// Another program swaps a directory for a symlink while the tool works.
 fn race(root: &Path) {
-    println!("\n3. A directory is swapped for a symlink while the tool reads, 2 seconds each");
+    println!("\n4. A directory is swapped for a symlink while the tool reads, 2 seconds each");
     for (label, target, file, leak, write) in [
         (
             "read, the symlink points outside",
@@ -378,24 +493,35 @@ fn race(root: &Path) {
             let flipper = std::thread::spawn({
                 let (stop, race) = (stop.clone(), proj.join("race"));
                 move || {
-                    let mut flips = 0u64;
+                    let (mut flips, mut stale) = (0u64, 0u64);
                     // A tool that writes makes `real` again when it finds it
                     // missing. Then the step is tried again without it.
                     let retry = |step: &dyn Fn() -> std::io::Result<()>| {
-                        while step().is_err() {
+                        for _ in 0..10_000 {
+                            if step().is_ok() {
+                                return true;
+                            }
                             let _ = fs::remove_dir_all(race.join("real"));
                         }
+                        false
                     };
                     while !stop.load(Ordering::Relaxed) {
                         fs::rename(race.join("real"), race.join("kept")).unwrap();
-                        retry(&|| symlink(target, race.join("real")));
+                        // macOS sometimes keeps the old name of a renamed
+                        // directory: it is not in the listing, but a lookup
+                        // still finds the directory. Renaming back ends that.
+                        if !retry(&|| symlink(target, race.join("real"))) {
+                            stale += 1;
+                            fs::rename(race.join("kept"), race.join("real")).unwrap();
+                            continue;
+                        }
                         std::thread::yield_now();
                         fs::remove_file(race.join("real")).unwrap();
-                        retry(&|| fs::rename(race.join("kept"), race.join("real")));
+                        assert!(retry(&|| fs::rename(race.join("kept"), race.join("real"))));
                         std::thread::yield_now();
                         flips += 1;
                     }
-                    flips
+                    (flips, stale)
                 }
             });
             let implementation = implementations(root).remove(which);
@@ -422,10 +548,13 @@ fn race(root: &Path) {
                 }
             }
             stop.store(true, Ordering::Relaxed);
-            let flips = flipper.join().unwrap();
-            let detail = format!(
+            let (flips, stale) = flipper.join().unwrap();
+            let mut detail = format!(
                 "{attempts} tries, {flips} swaps: {inside} reached the inside file, {escaped} reached the other file"
             );
+            if stale > 0 {
+                detail += &format!(", {stale} times an old name stayed");
+            }
             if which == 4 || (which >= 2 && leak != CREDENTIAL) {
                 check(implementation.name(), escaped == 0 && inside > 0, detail);
             } else {
@@ -436,7 +565,7 @@ fn race(root: &Path) {
 }
 
 fn cost(root: &Path) {
-    println!("\n4. Time for one read of sub/deep/c.txt");
+    println!("\n5. Time for one read of sub/deep/c.txt");
     build_tree(root);
     for implementation in implementations(root) {
         let start = Instant::now();
@@ -458,6 +587,7 @@ fn main() {
     println!("tree in {}", root.display());
     table(&root);
     symlinked_cwd(&root);
+    same_name(&root);
     race(&root);
     cost(&root);
     fs::remove_dir_all(&root).ok();

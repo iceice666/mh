@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{Mode, OFlags};
 
 pub struct Policy {
     /// The working directory, with symlinks resolved.
@@ -244,8 +244,8 @@ impl Confine for Beneath {
 
 /// E: resolve and check like B, then open with `openat2` and refuse every
 /// symlink on the way. The resolved path has no symlink in it, so one that
-/// shows up was put there after the check. Linux only; macOS has
-/// `O_NOFOLLOW_ANY` for the same purpose.
+/// shows up was put there after the check. macOS has no `openat2`, but
+/// `openat` takes `O_NOFOLLOW_ANY` for the same purpose.
 pub struct NoSymlinks {
     pub policy: Policy,
     pub dir: OwnedFd,
@@ -261,7 +261,27 @@ impl NoSymlinks {
         Ok(NoSymlinks { policy, dir })
     }
 
+    #[cfg(target_os = "macos")]
     fn open(dir: &OwnedFd, name: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+        // From <sys/fcntl.h>. rustix has no name for it.
+        const NOFOLLOW_ANY: OFlags = OFlags::from_bits_retain(0x2000_0000);
+        // `openat` ignores `dir` when the name is absolute, and `..` leaves it.
+        let plain = |c: std::path::Component| matches!(c, std::path::Component::Normal(_));
+        if !name.components().all(plain) {
+            return Err(deny("not a plain relative path"));
+        }
+        let mode = Mode::from_raw_mode(0o644);
+        Ok(rustix::fs::openat(
+            dir,
+            name,
+            flags | OFlags::CLOEXEC | NOFOLLOW_ANY,
+            mode,
+        )?)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn open(dir: &OwnedFd, name: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+        use rustix::fs::ResolveFlags;
         let resolve =
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
         // `openat2` refuses a mode when the call does not create a file.
@@ -280,9 +300,21 @@ impl NoSymlinks {
     }
 }
 
+impl NoSymlinks {
+    /// Opens a name under the working directory with no check before it, as if
+    /// the directory had been swapped right after the check.
+    pub fn open_unchecked(&self, name: &str) -> io::Result<()> {
+        Self::open(&self.dir, Path::new(name), OFlags::RDONLY).map(drop)
+    }
+}
+
 impl Confine for NoSymlinks {
     fn name(&self) -> &'static str {
-        "resolve, then openat2 without symlinks"
+        if cfg!(target_os = "macos") {
+            "resolve, then openat with O_NOFOLLOW_ANY"
+        } else {
+            "resolve, then openat2 without symlinks"
+        }
     }
 
     fn read(&self, path: &str) -> io::Result<String> {

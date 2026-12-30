@@ -167,6 +167,23 @@ fn commit_latency(dir: &Path) {
             spread(&mut samples)
         ));
     }
+    if cfg!(target_os = "macos") {
+        // `fsync` on macOS leaves the data in the cache of the drive.
+        // `F_FULLFSYNC` waits until the drive has written it.
+        let mut conn = store::open(&dir.join("latency-fullfsync.db"), Mode::WAL_FULL).unwrap();
+        conn.pragma_update(None, "fullfsync", true).unwrap();
+        let mut samples = Vec::new();
+        for i in 0..400 {
+            let events = batch(i, 2, 1024);
+            let start = Instant::now();
+            store::append(&mut conn, "s", &events).unwrap();
+            samples.push(start.elapsed());
+        }
+        note(format!(
+            "wal-full     the same with fullfsync: {}",
+            spread(&mut samples)
+        ));
+    }
     // The largest single event the spec allows is a 4 MB prompt.
     let mut conn = store::open(&dir.join("latency-big.db"), Mode::WAL_FULL).unwrap();
     let mut samples = Vec::new();
@@ -692,7 +709,10 @@ fn file_lock(dir: &Path) {
     let sleep_pid = line.split(' ').nth(2).unwrap().to_string();
     holder.kill().unwrap();
     holder.wait().unwrap();
-    let child_alive = Path::new(&format!("/proc/{sleep_pid}")).exists();
+    let child_alive = Command::new("kill")
+        .args(["-0", &sleep_pid])
+        .status()
+        .is_ok_and(|s| s.success());
     let got = lock::acquire(&path, "parent", Duration::ZERO).unwrap();
     check(
         "a command started by the holder does not keep the lock",
