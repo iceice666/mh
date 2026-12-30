@@ -11,15 +11,14 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+contract-auth.workspace = true
 contract-llm.workspace = true
 contract-session.workspace = true
-eventsource-stream.workspace = true
-futures-util.workspace = true
+llm-http.workspace = true
 mh-core.workspace = true
-reqwest.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-contract-auth.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+llm-testkit.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use contract_llm::{LlmError, LlmErrorKind, Protocol};
+use contract_auth::AuthKind;
+use contract_llm::{LlmError, LlmErrorKind, Protocol, Secret};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -20,6 +21,7 @@ pub struct Model {
     pub protocol: Protocol,
     pub base_url: String,
     pub context_window: Option<u64>,
+    pub max_output: Option<u64>,
 }
 
 /// The model list of one provider. Reads it when somebody needs it.
@@ -42,17 +44,28 @@ impl Catalog {
         if let Some(model) = named(provider).find(|model| model.name == name) {
             return Ok(model);
         }
-        let list = self.list(http, provider).await?;
-        if let Some(model) = list.iter().find(|model| model.name == name) {
+        // The plan of ChatGPT has a list too, but it says nothing that a call needs.
+        if provider.auth == AuthKind::ApiKey
+            && let Some(model) = self
+                .list(http, provider, None)
+                .await?
+                .iter()
+                .find(|model| model.name == name)
+        {
             return Ok(model.clone());
         }
         let settings = &provider.settings;
-        let other = settings.protocol.and_then(|protocol| {
+        let protocol = match provider.auth {
+            AuthKind::ApiKey => settings.protocol,
+            AuthKind::Siwc => Some(Protocol::OpenaiResponses),
+        };
+        let other = protocol.and_then(|protocol| {
             Some(Model {
                 name: name.to_string(),
                 protocol,
                 base_url: base_url(provider, protocol)?,
                 context_window: None,
+                max_output: None,
             })
         });
         other.ok_or_else(|| {
@@ -63,13 +76,15 @@ impl Catalog {
         })
     }
 
+    /// `token` is the access token of a provider with Sign in with ChatGPT.
     pub async fn all(
         &self,
         http: &reqwest::Client,
         provider: &Provider,
+        token: Option<&Secret>,
     ) -> Result<Vec<Model>, LlmError> {
         let mut all: Vec<Model> = named(provider).collect();
-        for model in self.list(http, provider).await?.iter() {
+        for model in self.list(http, provider, token).await?.iter() {
             if !all.iter().any(|other| other.name == model.name) {
                 all.push(model.clone());
             }
@@ -81,8 +96,15 @@ impl Catalog {
         &self,
         http: &reqwest::Client,
         provider: &Provider,
+        token: Option<&Secret>,
     ) -> Result<Arc<Vec<Model>>, LlmError> {
-        let Some(url) = &provider.settings.model_list else {
+        let url = match token {
+            Some(_) => {
+                base_url(provider, Protocol::OpenaiResponses).map(|base| format!("{base}/models"))
+            }
+            None => provider.settings.model_list.clone(),
+        };
+        let Some(url) = &url else {
             return Ok(Arc::default());
         };
         // Held during the request, so that two callers do not both ask.
@@ -97,6 +119,9 @@ impl Catalog {
             for (name, value) in list_headers(provider, url) {
                 request = request.header(name, value);
             }
+            if let Some(token) = token {
+                request = request.bearer_auth(token.expose());
+            }
             let response = request.send().await.map_err(|e| e.without_url())?;
             // Not `error_for_status`: it accepts a redirect.
             anyhow::ensure!(response.status().is_success(), "{}", response.status());
@@ -108,6 +133,7 @@ impl Catalog {
             )
         };
         let list = match read.await {
+            Ok(body) if token.is_some() => Arc::new(parse_plan(provider, &body)),
             Ok(body) => Arc::new(parse(provider, &body)),
             Err(error) => {
                 tracing::warn!(provider = %provider.id, %error, "cannot read the model list");
@@ -161,6 +187,7 @@ fn named(provider: &Provider) -> impl Iterator<Item = Model> + '_ {
             protocol: model.protocol,
             base_url: base_url(provider, model.protocol)?,
             context_window: model.context_window,
+            max_output: model.max_output,
         })
     })
 }
@@ -198,9 +225,26 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
                 }
             },
             context_window: entry["limit"]["context"].as_u64(),
+            max_output: entry["limit"]["output"].as_u64(),
         })
     })
     .collect()
+}
+
+/// Reads the models that a ChatGPT account can use.
+fn parse_plan(provider: &Provider, body: &Value) -> Vec<Model> {
+    let entries = body["models"].as_array().into_iter().flatten();
+    let listed = entries.filter(|entry| entry["visibility"] == "list");
+    let model = |entry: &Value| {
+        Some(Model {
+            name: entry["slug"].as_str()?.to_string(),
+            protocol: Protocol::OpenaiResponses,
+            base_url: base_url(provider, Protocol::OpenaiResponses)?,
+            context_window: entry["context_window"].as_u64(),
+            max_output: None,
+        })
+    };
+    listed.filter_map(model).collect()
 }
 
 #[cfg(test)]
@@ -221,7 +265,7 @@ mod tests {
         };
         let provider = &providers(&settings, Path::new("/")).unwrap()[0];
         let body = json!({"data": [
-            {"id": "a", "type": "chat", "limit": {"context": 10}, "recommended_api": "responses",
+            {"id": "a", "type": "chat", "limit": {"context": 10, "output": 3}, "recommended_api": "responses",
              "api": {"responses": {"base_url": "https://opencode.ai/new/v1/"}}},
             {"id": "b", "type": "chat", "recommended_api": "chat-completions",
              "api": {"chat-completions": {"base_url": "https://elsewhere/v1"}, "messages": {"base_url": "https://m"}}},
@@ -236,6 +280,7 @@ mod tests {
             protocol,
             base_url: base_url.into(),
             context_window,
+            max_output: context_window.map(|_| 3),
         };
         let go = "https://opencode.ai/inference/go/openai/v1";
         assert_eq!(

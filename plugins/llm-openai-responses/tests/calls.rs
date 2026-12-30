@@ -1,120 +1,18 @@
 //! Calls against a server in this process that sends recorded shapes.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use contract_auth::AuthKind;
 use contract_llm::{
-    Block, LlmError, LlmErrorKind, LlmEvent, LlmProtocols, LlmSink, Message, Protocol, ProtocolFn,
-    ProtocolReply, ProtocolRequest, RegisterError, Secret, StopReason, ToolSpec,
+    Block, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason, ToolSpec,
 };
 use contract_session::ToolCallId;
 use llm_openai_responses::LlmOpenaiResponses;
-use mh_core::{Context, Manifest, Plugin, Runtime, async_trait};
-use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
-
-#[derive(Clone, Default)]
-struct Registry(Arc<Mutex<Option<ProtocolFn>>>);
-
-impl LlmProtocols for Registry {
-    fn register(&self, _: &Context, p: Protocol, run: ProtocolFn) -> Result<(), RegisterError> {
-        assert_eq!(p, Protocol::OpenaiResponses);
-        *self.0.lock().unwrap() = Some(run);
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl Plugin for Registry {
-    fn manifest(&self) -> Manifest {
-        Manifest::new("registry").provides::<dyn LlmProtocols>()
-    }
-
-    async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
-        ctx.provide::<dyn LlmProtocols>(Arc::new(self.clone()))?;
-        Ok(())
-    }
-}
-
-/// Answers one request and returns it: the head and the JSON body. With `hang` the
-/// connection stays open after the answer until the client closes it.
-async fn serve(answer: String, hang: bool) -> (String, tokio::task::JoinHandle<(String, Value)>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut got = Vec::new();
-        let (head, body) = loop {
-            let mut chunk = [0; 4096];
-            let n = socket.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "the request ended early");
-            got.extend_from_slice(&chunk[..n]);
-            let text = String::from_utf8_lossy(&got).into_owned();
-            if let Some((head, body)) = text.split_once("\r\n\r\n")
-                && let Ok(body) = serde_json::from_str(body)
-            {
-                break (head.to_ascii_lowercase(), body);
-            }
-        };
-        socket.write_all(answer.as_bytes()).await.unwrap();
-        if hang {
-            let closed = async { while socket.read(&mut [0; 64]).await.is_ok_and(|n| n > 0) {} };
-            let closed = tokio::time::timeout(Duration::from_secs(10), closed).await;
-            closed.expect("the client closes the connection");
-        }
-        (head, body)
-    });
-    (url, task)
-}
-
-fn http(status: &str, headers: &str, body: &str) -> String {
-    format!("HTTP/1.1 {status}\r\nconnection: close\r\n{headers}\r\n{body}")
-}
-
-fn sse(events: &[Value]) -> String {
-    let data: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
-    http("200 OK", "", &format!(": keep-alive\n\n{data}"))
-}
-
-fn request(base_url: String) -> ProtocolRequest {
-    ProtocolRequest {
-        base_url,
-        auth: AuthKind::ApiKey,
-        secret: Secret::new("the-key"),
-        headers: vec![("x-extra".into(), "1".into())],
-        model: "m".into(),
-        system: "sys".into(),
-        messages: Vec::new(),
-        tools: Vec::new(),
-    }
-}
-
-async fn plugin() -> (Runtime, ProtocolFn) {
-    let registry = Registry::default();
-    let runtime = Runtime::new();
-    runtime.add(Arc::new(registry.clone())).unwrap();
-    runtime.add(Arc::new(LlmOpenaiResponses)).unwrap();
-    runtime.start().await.unwrap();
-    let run = registry.0.lock().unwrap().take().unwrap();
-    (runtime, run)
-}
+use llm_testkit::{http, request, serve, sse, start};
+use serde_json::json;
 
 async fn call(answer: String) -> (Result<ProtocolReply, LlmError>, String) {
-    let (runtime, run) = plugin().await;
-    let (url, server) = serve(answer, false).await;
-    let text = Arc::new(Mutex::new(String::new()));
-    let seen = text.clone();
-    let sink = LlmSink::new(move |event| match event {
-        LlmEvent::Text(text) => seen.lock().unwrap().push_str(&text),
-        LlmEvent::Retry { .. } => unreachable!("only llm-core retries"),
-    });
-    let result = run.call((request(url), sink)).await.unwrap();
-    server.await.unwrap();
-    runtime.shutdown().await;
-    let text = text.lock().unwrap().clone();
-    (result, text)
+    llm_testkit::call(LlmOpenaiResponses, Protocol::OpenaiResponses, answer).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -161,7 +59,7 @@ async fn a_reply_is_put_together() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_history_is_sent_back() {
-    let (runtime, run) = plugin().await;
+    let (runtime, run) = start(LlmOpenaiResponses, Protocol::OpenaiResponses).await;
     let done = json!({"type": "response.completed", "response": {}});
     let (url, server) = serve(sse(&[done]), false).await;
     let mut request = request(url);
@@ -170,6 +68,10 @@ async fn the_history_is_sent_back() {
         Message::Assistant {
             origin: None,
             content: vec![
+                // From another protocol.
+                Block::Reasoning {
+                    data: json!({"reasoning_content": "x"}),
+                },
                 Block::Reasoning {
                     data: json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "x"}),
                 },
@@ -220,9 +122,39 @@ async fn the_history_is_sent_back() {
     runtime.shutdown().await;
 }
 
+/// The limits are in `plans/llm-auth.md`, "方案額度的請求限制".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chatgpt_plan_gets_its_tools_in_the_input() {
+    let (runtime, run) = start(LlmOpenaiResponses, Protocol::OpenaiResponses).await;
+    let done = json!({"type": "response.completed", "response": {}});
+    let (url, server) = serve(sse(&[done]), false).await;
+    let mut request = request(url);
+    request.auth = AuthKind::Siwc;
+    request.messages = vec![Message::User { text: "hi".into() }];
+    request.tools = vec![ToolSpec {
+        name: "n".into(),
+        description: "d".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    let reply = run.call((request, LlmSink::new(|_| {}))).await.unwrap();
+    reply.unwrap();
+    let (_, body) = server.await.unwrap();
+    let expected = json!({
+        "model": "m", "stream": true, "store": false, "instructions": "sys",
+        "input": [
+            {"type": "additional_tools", "role": "developer", "tools": [
+                {"type": "function", "name": "n", "description": "d",
+                 "parameters": {"type": "object"}, "strict": false}]},
+            {"type": "message", "role": "user", "content": "hi"},
+        ],
+    });
+    assert_eq!(body, expected);
+    runtime.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failures_are_told_apart() {
-    use LlmErrorKind::{Auth, ContextOverflow, Refused, Temporary};
+    use LlmErrorKind::{Auth, ContextOverflow, Refused, Revoked, Temporary};
     let body = |code: &str| {
         json!({"error": {"message": "why", "type": "server_error", "code": code}}).to_string()
     };
@@ -253,12 +185,17 @@ async fn failures_are_told_apart() {
                 &body("subscription_sharing_usage_limit_exceeded"),
             ),
             Refused,
-            "429: why",
+            "429: why (The ChatGPT plan is used up for now. See Usage in the settings of ChatGPT.)",
         ),
         (
             http("307 Moved", "location: http://127.0.0.1:1/\r\n", "gone"),
             Refused,
             "307: gone",
+        ),
+        (
+            http("401 Unauthorized", "", &body("token_revoked")),
+            Revoked,
+            "401: why",
         ),
         (error("context_length_exceeded"), ContextOverflow, "why"),
         (error("validation_error"), Refused, "why"),
@@ -293,7 +230,7 @@ async fn a_cut_reply_says_so() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_call_closes_the_connection() {
-    let (runtime, run) = plugin().await;
+    let (runtime, run) = start(LlmOpenaiResponses, Protocol::OpenaiResponses).await;
     let delta = json!({"type": "response.output_text.delta", "delta": "x"});
     let (url, server) = serve(sse(&[delta]), true).await;
     let (started, wait) = tokio::sync::mpsc::unbounded_channel();

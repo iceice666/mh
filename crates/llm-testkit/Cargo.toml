@@ -1,0 +1,19 @@
+[package]
+name = "llm-testkit"
+description = "For the tests of the protocol plugins: a registry and a server that answers once."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+contract-auth.workspace = true
+contract-llm.workspace = true
+contract-session.workspace = true
+mh-core.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }

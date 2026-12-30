@@ -41,6 +41,8 @@ contract-llm = { path = "contracts/llm" }
 contract-session = { path = "contracts/session" }
 contract-tools = { path = "contracts/tools" }
 data-lock = { path = "crates/data-lock" }
+llm-http = { path = "crates/llm-http" }
+llm-testkit = { path = "crates/llm-testkit" }
 mh-core = { path = "crates/mh-core" }
 mh-profile = { path = "crates/mh-profile" }
 siwc = { path = "crates/siwc" }

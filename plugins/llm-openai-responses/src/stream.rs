@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use contract_llm::{
-    Block, LlmError, LlmErrorKind, LlmEvent, LlmSink, ProtocolReply, StopReason, Usage,
-};
+use contract_llm::{Block, LlmError, LlmEvent, LlmSink, ProtocolReply, StopReason, Usage};
 use contract_session::ToolCallId;
+use llm_http::error;
 use serde_json::Value;
 
 /// Puts a stream together.
@@ -91,37 +90,4 @@ fn usage(usage: &Value) -> Usage {
         cache_write: tokens(&details["cache_write_tokens"]),
         cost: None,
     }
-}
-
-/// The error in an event or a response.
-fn error(from: &Value) -> LlmError {
-    let code = from["error"]["code"].as_str().or(from["code"].as_str());
-    let kind = kind_of(code).unwrap_or(LlmErrorKind::Refused);
-    let message = message(from).or(code).unwrap_or("unknown error");
-    LlmError::new(kind, message)
-}
-
-/// What a code says about the error. The field `type` is of no use: gateways send
-/// `server_error` for a model that does not exist.
-pub fn kind_of(code: Option<&str>) -> Option<LlmErrorKind> {
-    Some(match code? {
-        "context_length_exceeded" => LlmErrorKind::ContextOverflow,
-        "rate_limit_exceeded" | "server_error" | "server_is_overloaded" | "slow_down" => {
-            LlmErrorKind::Temporary
-        }
-        // A limit that does not go away soon.
-        "insufficient_quota" | "subscription_sharing_usage_limit_exceeded" => LlmErrorKind::Refused,
-        _ => return None,
-    })
-}
-
-/// The message of an error body. There are several shapes.
-pub fn message(body: &Value) -> Option<&str> {
-    let places = [
-        &body["error"]["message"],
-        &body["message"],
-        &body["detail"],
-        &body["error"],
-    ];
-    places.into_iter().find_map(Value::as_str)
 }

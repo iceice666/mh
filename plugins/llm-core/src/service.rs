@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use contract_auth::{AuthError, AuthKind, Credentials};
 use contract_llm::{
     Block, Llm, LlmError, LlmErrorKind, LlmEvent, LlmProtocols, LlmRequest, LlmSink, Message,
     ModelId, ModelInfo, Origin, Protocol, ProtocolFn, ProtocolRequest, RegisterError, Reply,
+    Secret,
 };
 use mh_core::{Context, async_trait};
 
@@ -22,6 +24,8 @@ pub struct Service {
     http: reqwest::Client,
     providers: Vec<(Provider, Catalog)>,
     default_model: Option<ModelId>,
+    /// Only when a provider uses Sign in with ChatGPT.
+    credentials: Option<Arc<dyn Credentials>>,
     protocols: Arc<Mutex<BTreeMap<Protocol, ProtocolFn>>>,
 }
 
@@ -30,7 +34,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Service {
-    pub fn new(providers: Vec<Provider>, default_model: Option<ModelId>) -> reqwest::Result<Self> {
+    pub fn new(
+        providers: Vec<Provider>,
+        default_model: Option<ModelId>,
+        credentials: Option<Arc<dyn Credentials>>,
+    ) -> reqwest::Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             // Our own headers would go to the other server too.
@@ -44,8 +52,21 @@ impl Service {
                 .map(|provider| (provider, Catalog::default()))
                 .collect(),
             default_model,
+            credentials,
             protocols: Arc::default(),
         })
+    }
+
+    /// The key or the token for a request to this provider.
+    async fn secret(&self, provider: &Provider) -> Result<Secret, LlmError> {
+        match (provider.auth, &self.credentials) {
+            (AuthKind::ApiKey, _) => provider.key(),
+            (AuthKind::Siwc, Some(credentials)) => {
+                let token = credentials.access_token(provider.id.clone()).await;
+                token.map_err(no_token)
+            }
+            (AuthKind::Siwc, None) => unreachable!("the plugin requires `Credentials`"),
+        }
     }
 
     /// One attempt.
@@ -77,12 +98,15 @@ impl Service {
             model: id.clone(),
             auth: provider.auth,
         };
+        let secret = self.secret(provider).await?;
         let request = ProtocolRequest {
+            session: request.session.clone(),
             base_url: model.base_url,
             auth: provider.auth,
-            secret: provider.key()?,
+            secret: secret.clone(),
             headers,
             model: model.name,
+            max_output: model.max_output,
             system: request.system.clone(),
             messages: without_foreign_reasoning(&request.messages, &origin),
             tools: request.tools.clone(),
@@ -93,7 +117,20 @@ impl Service {
                 "the plugin for the protocol `{}` stopped during the call",
                 model.protocol
             ))
-        })??;
+        })?;
+        let reply = match reply {
+            Err(error) if error.kind == LlmErrorKind::Revoked => {
+                if let (AuthKind::Siwc, Some(credentials)) = (provider.auth, &self.credentials) {
+                    credentials.revoked(provider.id.clone(), &secret).await;
+                    return Err(no_token(AuthError::SignInAgain(provider.id.clone())));
+                }
+                return Err(LlmError {
+                    kind: LlmErrorKind::Auth,
+                    ..error
+                });
+            }
+            reply => reply?,
+        };
         Ok(Reply {
             origin,
             content: reply.content,
@@ -103,14 +140,42 @@ impl Service {
     }
 }
 
-/// Reasoning goes back only to the provider, model and account type that made it.
-/// Others drop it without a word, or refuse the whole request.
+fn no_token(error: AuthError) -> LlmError {
+    let kind = match error {
+        AuthError::Temporary(_) => LlmErrorKind::Temporary,
+        _ => LlmErrorKind::Auth,
+    };
+    LlmError::new(kind, error.to_string())
+}
+
+/// Whether a model can get the reasoning that another one made: only when the provider,
+/// the model and the kind of account are the same. Others drop it without a word, or
+/// refuse the whole request.
+///
+/// The Claude models of one provider are different. The API drops what a model cannot
+/// read, and a gap in the middle would make the reasoning after it useless.
+fn takes_reasoning(origin: &Origin, from: &Origin) -> bool {
+    let is_claude = |id: &ModelId| {
+        let name = id.model.rsplit('/').next().unwrap_or_default();
+        name.starts_with("claude-")
+    };
+    let (to, by) = (&origin.model, &from.model);
+    origin == from
+        || (origin.auth == from.auth
+            && to.provider == by.provider
+            && is_claude(to)
+            && is_claude(by))
+}
+
 fn without_foreign_reasoning(messages: &[Message], origin: &Origin) -> Vec<Message> {
     let clean = |message: &Message| match message {
         Message::Assistant {
             origin: from,
             content,
-        } if from.as_ref() != Some(origin) => {
+        } if !from
+            .as_ref()
+            .is_some_and(|from| takes_reasoning(origin, from)) =>
+        {
             let is_kept = |block: &&Block| !matches!(block, Block::Reasoning { .. });
             Message::Assistant {
                 origin: from.clone(),
@@ -149,8 +214,19 @@ impl Llm for Service {
     async fn models(&self) -> Vec<ModelInfo> {
         let mut all = Vec::new();
         for (provider, catalog) in &self.providers {
+            let token = match provider.auth {
+                AuthKind::ApiKey => None,
+                AuthKind::Siwc => match self.secret(provider).await {
+                    Ok(token) => Some(token),
+                    Err(error) => {
+                        tracing::warn!(provider = %provider.id, %error, "cannot list the models");
+                        continue;
+                    }
+                },
+            };
+            let models = catalog.all(&self.http, provider, token.as_ref()).await;
             // `list` has logged the error.
-            for model in catalog.all(&self.http, provider).await.unwrap_or_default() {
+            for model in models.unwrap_or_default() {
                 all.push(ModelInfo {
                     id: ModelId {
                         provider: provider.id.clone(),

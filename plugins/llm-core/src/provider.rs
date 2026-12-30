@@ -42,6 +42,8 @@ pub struct ProviderSettings {
 pub struct ModelSettings {
     pub protocol: Protocol,
     pub context_window: Option<u64>,
+    /// The most tokens that the model can write.
+    pub max_output: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,10 +152,20 @@ pub fn providers(settings: &Settings, config_dir: &Path) -> Result<Vec<Provider>
         }
         let auth = settings.auth.get(name).copied();
         let auth = auth.unwrap_or(AuthKind::ApiKey);
-        if auth != AuthKind::ApiKey {
-            return Err(format!(
-                "the provider `{name}` cannot use Sign in with ChatGPT yet"
-            ));
+        if auth == AuthKind::Siwc {
+            if name != "openai" {
+                return Err(format!(
+                    "the provider `{name}` has no Sign in with ChatGPT, only `openai` does"
+                ));
+            }
+            let mut models = settings_of.models.iter();
+            if let Some((model, _)) = models.find(|(_, m)| m.protocol != Protocol::OpenaiResponses)
+            {
+                return Err(format!(
+                    "the model `{name}/{model}` must use the protocol `openai-responses`: \
+                     Sign in with ChatGPT works with no other"
+                ));
+            }
         }
         out.push(Provider {
             id: ProviderId::new(name),
@@ -187,7 +199,7 @@ impl ProviderSettings {
 }
 
 impl Provider {
-    /// Reads the key each time, so a new one works without a restart.
+    /// The key of the API. Reads it each time, so a new one works without a restart.
     pub fn key(&self) -> Result<Secret, LlmError> {
         let variable = self.settings.api_key_env.as_deref();
         let from_env = variable.and_then(|name| std::env::var(name).ok());
@@ -237,6 +249,7 @@ session_header = "x-session"
 [provider.local.models.m]
 protocol = "openai-chat"
 context_window = 1000
+max_output = 100
 "#;
 
     fn table(text: &str) -> Result<Vec<Provider>, String> {
@@ -296,8 +309,13 @@ context_window = 1000
                 "has no `base_url` for `anthropic-messages`",
             ),
             (
-                "providers = [\"openai\"]\n[auth]\nopenai = \"siwc\"",
-                "cannot use Sign in with ChatGPT yet",
+                "providers = [\"anthropic\"]\n[auth]\nanthropic = \"siwc\"",
+                "only `openai` does",
+            ),
+            (
+                "providers = [\"openai\"]\n[auth]\nopenai = \"siwc\"\n[provider.openai.models]\n\
+                 m = { protocol = \"openai-chat\" }",
+                "works with no other",
             ),
         ] {
             let text = if text.starts_with('[') {

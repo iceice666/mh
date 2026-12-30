@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+pub use contract_auth::Secret;
 use contract_auth::{AuthKind, ProviderId};
 use contract_session::{SessionId, ToolCallId};
 use mh_core::{Callback, Context};
@@ -244,6 +245,9 @@ pub enum LlmErrorKind {
     Unavailable,
     /// There is no key, or the provider refused it.
     Auth,
+    /// The token was revoked. `llm-core` turns this into `Auth`, so only protocol
+    /// plugins return it.
+    Revoked,
     /// The history is longer than the model can take.
     ContextOverflow,
     /// The provider refused the request. The same request fails again.
@@ -286,30 +290,11 @@ impl fmt::Display for Protocol {
     }
 }
 
-/// The key or token of a request. `Debug` does not show it.
-#[derive(Clone)]
-pub struct Secret(String);
-
-impl Secret {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret")
-    }
-}
-
 /// One attempt of a call, for a protocol plugin. The reasoning that must not go to
 /// this model is already gone from `messages`.
 #[derive(Clone, Debug)]
 pub struct ProtocolRequest {
+    pub session: SessionId,
     /// Without a slash at the end.
     pub base_url: String,
     pub auth: AuthKind,
@@ -318,6 +303,8 @@ pub struct ProtocolRequest {
     pub headers: Vec<(String, String)>,
     /// The name of the model at the provider.
     pub model: String,
+    /// The most tokens that the model can write, when that is known.
+    pub max_output: Option<u64>,
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
