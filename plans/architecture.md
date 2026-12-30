@@ -93,8 +93,12 @@ mh/
 └── flake.lock                   # 釘住 Rust 版本
 ```
 
-- `mh-core` 的依賴清單裡不能出現 `contracts/` 或 `plugins/` 底下的任何 crate。CI 檢查這一條。
-- gpui 只能出現在 `ui-native-api` 和名稱以 `ui-` 開頭的插件的直接依賴裡；它的平台後端 `gpui_platform` 只能出現在 `ui-native-api`。CI 也檢查這一條。`mh-cli` 要在主執行緒啟動 gpui，所以在 `gui` feature 底下依賴 `ui-native-api`，自己不直接依賴 gpui，見[執行緒](ui.md#執行緒)。
+- `mh-core` 不依賴 workspace 裡的任何其他 crate。只禁止 `contracts/` 和 `plugins/` 不夠：`crates/` 底下的函式庫可以依賴 contract，核心依賴它們就間接依賴了 contract。
+- `crates/` 底下只有 `mh-cli` 可以依賴插件。
+- Contract 不依賴插件。`crates/` 底下它只能依賴 `mh-core`。
+- 每個 contract 能依賴哪些 contract，照上面的層次寫成 `ci/check-deps.jq` 裡的一張表。新的 contract 目錄要先加進那張表和這一節，沒加的話 CI 會失敗。
+- gpui 只能出現在 `ui-native-api` 和名稱以 `ui-` 開頭的插件的直接依賴裡；它的平台後端 `gpui_platform` 只能出現在 `ui-native-api`。`mh-cli` 要在主執行緒啟動 gpui，所以在 `gui` feature 底下依賴 `ui-native-api`，自己不直接依賴 gpui，見[執行緒](ui.md#執行緒)。
+- 這一節的依賴規則都由 CI 用 `ci/check-deps.sh` 檢查。它看直接依賴，dev 和 build 的依賴也算。
 - Rust toolchain 全部由 `flake.nix` 定義，版本由 `flake.lock` 釘住，不用 `rust-toolchain.toml`。要釘住是因為 gpui 不保證最低支援的 Rust 版本，而 oxc 要求的版本又緊跟最新的 stable。CI 也在同一個 dev shell 裡跑。
 - gpui 在 Linux 上需要的系統函式庫也放進同一個 dev shell。[實驗](milestones.md#gpui-加-tokio-的結果)的 binary 連結 `libxcb`、`libxkbcommon` 和 `freetype`，另外在執行期才載入 `wayland`、`vulkan-loader` 和 `libglvnd`，所以後面這三個要放進 `LD_LIBRARY_PATH`。少了 `wayland` 的函式庫，gpui 連不上 Wayland。
 - gpui、GPUI Kit 和 oxc 都還在頻繁發版，釘在確切的版號。升級其中一個，或升級 `flake.lock` 裡的 Rust，要當成同一次修改一起驗證。

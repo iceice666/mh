@@ -152,6 +152,19 @@ JS：
 | 還沒結束的 JS 執行緒 | Effect 等一小段時間就放手；執行緒上不放屬於 scope 的東西；`ptc-quickjs` 限制同時有幾條 | 建議 |
 | QuickJS 問 interrupt handler 的間隔 | 用原本的 10000，不改 `rquickjs-sys`。改成 100 的效果量過了，留作之後的選項 | 建議 |
 
+## 2026-12-30 做完步驟 1 之後
+
+[步驟 1](milestones.md#1-runtime-核心) 實作時定下來的選擇。Spec 原本把這些簽名標成草案，或是沒有寫到。
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 錯誤型別 | `apply` 和 handler 回傳 `anyhow::Result`；核心的方法回傳 `mh_core::Error` | 已定案 |
+| `effect` 的參數 | 一個 future，不是 closure | 已定案 |
+| Scope 結束後的 `emit` | 通知事件不送；攔截事件回傳 `Rejected`，原因是 `Disposed`，`by` 是發送者。原本寫每個方法都回傳錯誤 | 已定案 |
+| Handler 的寫法 | 維持 `ctx.on::<E>(handler)`；closure 要自己標參數的型別 | 已定案 |
+| 時限的設定 | `Runtime::with_limits(Limits)`；`Runtime::new` 用建議值 | 已定案 |
+| CI 的依賴規則 | 比原本多四條：`mh-core` 不依賴 workspace 裡的任何其他 crate；`crates/` 底下只有 `mh-cli` 能依賴插件；contract 在 `crates/` 底下只能依賴 `mh-core`；沒登記的 contract 目錄會失敗 | 已定案 |
+
 ## 未決問題
 
 原本列的四個問題都有了建議的答案，在上面的表裡：

@@ -8,7 +8,7 @@
 #[async_trait]
 pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> Manifest;
-    async fn apply(&self, ctx: Context) -> Result<()>;
+    async fn apply(&self, ctx: Context) -> anyhow::Result<()>;
 }
 
 pub struct Manifest {
@@ -35,6 +35,11 @@ Manifest 由 runtime 檢查：
 - `apply` 成功回傳時少了 `provides` 宣告的 Service，這次 `apply` 當成失敗。
 - 兩個已加入的插件宣告同一個 `provides`，`start` 直接報錯並指出是哪兩個。所以執行期不會出現第二個提供者。
 
+錯誤型別分兩種：
+
+- 插件自己的程式回傳 `anyhow::Result`，也就是 `apply` 和事件 handler。核心只需要把錯誤記成文字。
+- 核心的方法回傳 `mh_core::Result`，包括 `Context` 和 `Runtime` 的方法。它的錯誤是 `mh_core::Error` 這個 enum，呼叫者可以依種類處理。在 `apply` 和 handler 裡可以直接用 `?` 往外傳。
+
 ## Runtime 介面
 
 `Runtime` 給 host 用，也就是 `mh-cli` 和測試。插件拿不到它，`ctx` 上也沒有對應的方法。簽名是草案。
@@ -42,6 +47,8 @@ Manifest 由 runtime 檢查：
 ```rust
 impl Runtime {
     pub fn new() -> Self;
+    /// 跟 `new` 一樣，但是時限由呼叫者決定。
+    pub fn with_limits(limits: Limits) -> Self;
     /// 只能在 `start` 之前呼叫。
     pub fn add(&self, plugin: Arc<dyn Plugin>) -> Result<()>;
 
@@ -64,11 +71,20 @@ pub struct PluginStatus {
     pub waiting_for: Vec<ServiceKey>, // Pending 時還缺哪些 Service
     pub error: Option<String>,        // Failed 的原因
 }
+
+/// 預設是 decisions.md 的建議值。
+pub struct Limits {
+    pub dispose_timeout: Duration,      // 一個 scope 的 dispose
+    pub effect_timeout: Duration,       // 超時後每個 effect
+    pub task_grace: Duration,           // task 的寬限時間
+    pub notification_timeout: Duration, // 通知事件 handler 的預設時限
+}
 ```
 
 - `start`、`enable`、`disable` 都等 runtime 靜止才回傳，也就是沒有插件在 Applying 或 Disposing。測試和 `mh-cli` 不用另外輪詢。
 - 狀態的轉換由 runtime 自己的 task 執行。呼叫 `enable` 或 `disable` 的 future 中途被丟掉時，已經開始的轉換照樣做完。
 - 條件滿足的插件並行 `apply`。Handler 的順序不看啟動順序，見[事件](#事件)。
+- 四個時限用 `Runtime::with_limits` 設定，`Runtime::new` 用[建議值](decisions.md#建議值)。測試用它把時限縮短。
 - `Runtime` 沒有取得 Service 的方法。Host 要用 Service 時，自己也寫成插件加進來；`mh-cli` 的命令列前端就是這樣做的，見[命令列](profiles.md#命令列)。
 - 執行期停用和啟用插件的入口是 `host-admin` 插件，見 [Rust 插件](plugins.md#rust-插件)。它的建構函式從 `mh-cli` 拿到 `Runtime` 的 handle。它是 host 自己的一部分，其他插件仍然拿不到 `Runtime`。
 
@@ -90,14 +106,14 @@ Runtime 不會因為插件 panic 而結束。
 | --- | --- | --- |
 | provide | `ctx.provide::<dyn T>(Arc<dyn T>)` | 註冊一個 Service；`apply` 成功回傳後才對外可見；scope 結束時自動撤回 |
 | require | `ctx.require::<dyn T>() -> Result<Arc<dyn T>>` | 取得 manifest 宣告過的 Service；沒宣告就回傳錯誤 |
-| effect | `ctx.effect(undo)` | 登記一個撤銷動作；scope 結束時反向執行 |
+| effect | `ctx.effect(undo)` | 登記一個撤銷動作；`undo` 是一個 future，不是 closure；scope 結束時反向執行 |
 | spawn | `ctx.spawn(future)` | 啟動屬於這個 scope 的 task；scope 結束時取消，見 [Task 的取消](#task-的取消) |
 | on | `ctx.on::<E>(handler)`、`ctx.on_with::<E>(opts, handler)` | 監聽事件；handler 是 async；`apply` 成功回傳後才開始收事件；scope 結束時自動取消訂閱 |
 | emit | `ctx.emit(event).await` | 發送事件，並等所有 handler 跑完；回傳型別由事件的模式決定 |
 | child | `ctx.child(name) -> Context` | 開一個可以單獨 dispose 的子 scope；父 scope 結束時一併結束，見[子 scope](#子-scope) |
 | callback | `ctx.callback(f) -> Callback<A, R>` | 把一個 async closure 綁在這個 scope 上，交給別的插件呼叫；scope 結束時取消執行中的呼叫，見 [Callback](#callback) |
 
-`Context` 可以 clone，`apply` 回傳後仍然能用，例如在 task 裡 `emit`。Scope 結束後，它的每個方法都回傳錯誤。
+`Context` 可以 clone，`apply` 回傳後仍然能用，例如在 task 裡 `emit`。Scope 結束後，回傳 `Result` 的方法都回傳錯誤。`emit` 的回傳型別由事件的模式決定，沒有地方放這個錯誤：通知事件直接不送；攔截事件回傳 `Rejected`，原因是 `Disposed`，`by` 是發送者自己的 scope。
 
 `js-host` 用 `child` 替每個 JS 插件開一個能單獨 dispose 的 scope。載入另一個完整插件實例的 `mount` 延到有需要時再加。
 
@@ -211,7 +227,7 @@ impl Event for ToolBefore {
 | 通知 `Notification` | 依順序全部呼叫；handler 的錯誤和逾時只記 log | `Arc<E>`，所以 `E` 要是 `Sync` | `()` | `()` | 狀態變化、UI 更新 |
 | 攔截 `Interception` | 依順序逐一呼叫；每個 handler 可以改寫事件或拒絕；handler 出錯或逾時視為拒絕 | `E` | `Intercept<E>` | `Result<E, Rejected>` | Tool 執行前的檢查、改寫 context |
 
-Handler 回傳 `Result<HandlerOutput>`。
+Handler 回傳 `anyhow::Result<HandlerOutput>`。它可以是 `async fn`，也可以是 closure。Closure 要自己標參數的型別，因為編譯器在這裡推不出來：通知事件寫 `|event: Arc<E>|`，攔截事件寫 `|event: E|`。這樣 `ctx.on::<E>(handler)` 才能只帶一個型別參數。
 
 `emit` 是 async，會等 handler 跑完。Handler 裡可以 `await`，例如等使用者核准，或等 JS 插件回覆。
 
@@ -235,6 +251,7 @@ Handler 的順序由三層決定，所以跟插件的啟動順序無關：
 
 ```rust
 ctx.on::<ToolBefore>(handler); // 優先權 0，時限用模式的預設
+ctx.on::<ToolBefore>(|event: ToolBefore| async move { Ok(Intercept::Continue(event)) });
 
 let opts = HandlerOpts { priority: -10, ..Default::default() };
 ctx.on_with::<ToolBefore>(opts, handler); // 比預設早執行
@@ -253,7 +270,7 @@ pub enum Intercept<E> {
 
 /// `emit` 一個攔截事件被拒絕時得到的值。
 pub struct Rejected {
-    pub by: String, // handler 所在的 scope，例如 `js-host/word-count`
+    pub by: String, // handler 所在的 scope，例如 `js-host/word-count`；發送者的 scope 已經結束時是發送者
     pub cause: RejectCause,
 }
 
@@ -261,7 +278,7 @@ pub enum RejectCause {
     Handler(String), // handler 回傳 Reject
     Error(String),   // handler 回傳錯誤或 panic
     Timeout,
-    Disposed,        // handler 的 scope 在執行途中結束
+    Disposed,        // handler 的 scope 在執行途中結束，或發送者的 scope 已經結束
 }
 ```
 
