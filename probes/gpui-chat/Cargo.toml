@@ -1,0 +1,13 @@
+[package]
+name = "probe-gpui-chat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui-component = { version = "=1.2.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "test-support", "runtime_shaders"] }
