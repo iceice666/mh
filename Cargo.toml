@@ -40,6 +40,7 @@ contract-auth = { path = "contracts/auth" }
 contract-llm = { path = "contracts/llm" }
 contract-session = { path = "contracts/session" }
 contract-tools = { path = "contracts/tools" }
+data-lock = { path = "crates/data-lock" }
 mh-core = { path = "crates/mh-core" }
 mh-profile = { path = "crates/mh-profile" }
 

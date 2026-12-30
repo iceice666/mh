@@ -1,6 +1,6 @@
 //! The database file. Everything here blocks.
 
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
@@ -23,13 +23,6 @@ fn is_deeper_than(value: &Value, levels: usize) -> bool {
         Value::Object(fields) => fields.values().any(is_deeper),
         _ => false,
     }
-}
-
-pub fn create_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
 }
 
 /// The connection that writes and the one that reads.

@@ -12,6 +12,7 @@ workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 contract-session.workspace = true
+data-lock.workspace = true
 mh-core.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true

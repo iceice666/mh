@@ -4,7 +4,6 @@
 //! reasons are in `plans/milestones.md`, "SQLite 的事件 log 和檔案鎖的結果".
 
 mod db;
-mod lock;
 mod store;
 
 use std::path::PathBuf;
@@ -34,9 +33,9 @@ impl Plugin for SessionSqlite {
     }
 
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
-        db::create_dir(&self.dir)
-            .with_context(|| format!("cannot make the directory {}", self.dir.display()))?;
-        let lock = lock::acquire(&self.dir.join("sessions.lock")).await?;
+        data_lock::create_dir(&self.dir)?;
+        let lock =
+            data_lock::acquire(&self.dir.join("sessions.lock"), "the session database").await?;
         let path = self.dir.join("sessions.db");
         let shown = path.display().to_string();
         let opened = tokio::task::spawn_blocking(move || db::open(&path)).await?;
