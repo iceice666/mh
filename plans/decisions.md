@@ -125,7 +125,7 @@ Remote 和 UI：
 | JS 插件的信任 | 當成受信任的程式碼；上限是為了穩定 | 建議 |
 | 釘住版號的套件 | gpui、GPUI Kit、oxc；跟 `flake.lock` 一起升級 | 建議 |
 | 步驟 2 的切法 | 分成 2a 最小路徑和 2b 補齊；`mh-profile`、`mh-cli`、`tools-core` 在 2a | 建議 |
-| 開工前的實驗 | gpui 加 tokio、QuickJS 的上限在步驟 1 之前，已經做完；SIWC 在步驟 2b 一開始 | 建議 |
+| 開工前的實驗 | gpui 加 tokio、QuickJS 的上限在步驟 1 之前，已經做完；SQLite、路徑限制、profile、HTTP 四個在步驟 2a 之前，已經做完；Responses 的真實串流在寫 `contracts/llm` 之前；SIWC 在步驟 2b 一開始 | 建議 |
 
 ## 2026-12-29 的實驗之後
 
@@ -168,6 +168,50 @@ JS：
 | `disable` 的回傳值 | 插件沒有乾淨結束時回傳錯誤 | 已定案 |
 | CI 的依賴規則 | 比原本多四條：`mh-core` 不依賴 workspace 裡的任何其他 crate；`crates/` 底下只有 `mh-cli` 能依賴插件；contract 在 `crates/` 底下只能依賴 `mh-core`；沒登記的 contract 目錄會失敗 | 已定案 |
 
+## 2026-12-30 步驟 2 之前的實驗之後
+
+[步驟 2a 之前的四個實驗](milestones.md#開工前的實驗)做完之後加進 spec 的選擇，全部還沒確認。
+
+Session 和鎖：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| SQLite 的綁定和設定 | rusqlite 的 `bundled`；WAL 加 `synchronous=FULL` | 建議 |
+| `SessionStore` 的寫入 | Async，一次一批，一批一個交易；由一條專用的執行緒寫；呼叫者被取消時不撤回 | 建議 |
+| 訂閱怎麼接上 | `SessionStore` 照 commit 的順序發出通知；訂閱者先接通知再讀資料庫，通知滿了就從資料庫補讀 | 建議 |
+| 資料目錄的鎖的做法 | 一個獨立的鎖檔加 `flock`，檔案裡寫 pid；拿不到鎖的一方等一下再讀 pid；不用 SQLite 的 exclusive 模式 | 建議 |
+
+`tool-fs`：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 打開檔案的方式 | 解析、比對，再用路上不准有 symlink 的方式打開，Linux 上是 `openat2`；不用 cap-std | 建議 |
+| 檔案的種類 | 只收一般檔案；型別從開好的檔案讀 | 建議 |
+| `cwd` 的解析 | Session 建立時解析一次，之後都用解析過的 | 建議 |
+| Hardlink | 擋不住，寫進文件，不處理 | 建議 |
+
+Profile：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 插件拿到的設定 | `mh-profile` 的 `PluginConfig`，不是 `toml::Table`；錯誤帶檔案、行和欄 | 建議 |
+| 不認識的欄位怎麼把關 | 設定型別的每個 struct 寫 `deny_unknown_fields`，不用 `flatten`；`mh-profile` 提供一個測試，有設定的插件都要跑 | 建議 |
+| 疊加的細節 | Table 逐欄位合併，array 整個換掉；`extends` 不能跟 `plugins` 並用；`remove` 一個不在清單裡的插件、替沒啟用的插件寫區塊，都是錯誤 | 建議 |
+
+LLM：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| HTTP client | reqwest 和它預設的 rustls；SSE 用 eventsource-stream | 建議 |
+| 模型呼叫的逾時 | 不設整個請求的時限；設連線的時限和兩次讀取之間的時限 | 建議 |
+| 模型呼叫的取消 | 丟掉 response | 建議 |
+| 錯誤 body 的解析 | 找得到 `error.message` 就用，找不到就用整段文字 | 建議 |
+| 很長的 `retry-after` | 超過一個上限就不重試，turn 以失敗結束 | 建議 |
+| Provider 的 base URL | 每種協定一個，不是每個 provider 一個 | 建議 |
+| Gateway 的模型表 | Zen 和 Go 的模型、協定、base URL 和 context 上限從它們的模型清單取得，不內建 | 建議 |
+
+上表有三個數值還沒有依據，等有了 API key 再量：連線的時限、兩次讀取之間的時限、`retry-after` 的上限。
+
 ## 未決問題
 
 原本列的四個問題都有了建議的答案，在上面的表裡：
@@ -182,9 +226,13 @@ JS：
 還要實測才知道的事：
 
 - [SIWC 的三件事](llm-auth.md#要實測的事)：用 server 的 host id 登入、同一個 `client_id` 底下不同 host 的 session、方案額度能不能取回加密的推理內容。
-- [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。
-- [OpenCode Go](llm-auth.md#llm-provider) 每個模型走哪種協定。
+- [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。[模型清單](milestones.md#gateway-的模型清單)上 Gemini 只列了 Google 的協定，所以多半不行；要有 key 才能確定。
 - [gpui 加 tokio](milestones.md#gpui-加-tokio-的結果) 在 macOS 上的啟動、結束和切換 headless。實驗只在 Linux 的 Wayland 上做過。
+- Responses 的真實串流：事件的形狀、tool call、推理區塊、用量、串流中途的錯誤。要一把 OpenAI 的 API key，在寫 `contracts/llm` 之前做。
+- [`tool-fs`](milestones.md#路徑限制的結果) 在 macOS 上用 `O_NOFOLLOW_ANY` 打開檔案。實驗只在 Linux 上做過。
+- [事件 log](milestones.md#sqlite-的事件-log-和檔案鎖的結果) 在斷電之後的狀態。實驗只 kill 了 process。
+
+「OpenCode Go 每個模型走哪種協定」已經有答案，在[模型清單](milestones.md#gateway-的模型清單)裡。
 
 ## 建議值
 
@@ -204,6 +252,7 @@ JS：
 | 遠端單一訊息的上限 | 16 MB | [訊息格式](remote.md#訊息格式) |
 | `prompt` 輸入的上限 | 4 MB | [呼叫語意](agent.md#呼叫語意) |
 | RPC 的埠號 | 7400 | [profiles.md](profiles.md) |
+| 拿不到鎖時等多久再讀 pid | 20 毫秒 | [檔案位置](profiles.md#檔案位置) |
 | JS 插件的記憶體上限 | 64 MB | [profiles.md](profiles.md) |
 | JS 同步執行的時限 | 1 秒 | [profiles.md](profiles.md) |
 | JS 等一個 Promise 的時限 | 30 秒 | [profiles.md](profiles.md) |

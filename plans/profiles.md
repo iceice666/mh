@@ -90,9 +90,14 @@ allow_remote_credential_import = false
 
 - 啟動順序由 `requires` 決定，不由清單順序決定。
 - 列出的插件找不到、或設定區塊有不認識的欄位時，啟動失敗並指出是哪一行。
+- 錯誤訊息帶檔案、行和欄。疊在內建 profile 上面時，使用者檔案裡的錯指到使用者的檔案，內建 profile 裡的錯指到內建的檔案。
+- 型別不對、少了必填的欄位也一樣指出位置。少了必填的欄位時指到區塊的表頭；插件沒有區塊時，指到啟用它的那一行。
+- 使用者替一個沒啟用的插件寫了區塊時，啟動失敗。
 - 清單裡有兩個插件提供同一個 Service 時，啟動失敗並指出是哪兩個。
 - 啟動完成後仍有插件停在 Pending，`mh` 印出它在等哪個 Service。
 - 插件的設定型別由插件自己定義。`mh-cli` 把對應的區塊交給插件的建構函式，核心不經手設定。
+- 交給建構函式的是 `mh-profile` 的 `PluginConfig`，不是 `toml::Table`。插件用它把區塊轉成自己的型別，錯誤才帶得出位置，見[實驗](milestones.md#profile-的錯誤位置的結果)。
+- 設定型別的每個 struct 都要寫 `#[serde(deny_unknown_fields)]`，而且不用 `#[serde(flatten)]`，不然不認識的欄位會被默默接受。`mh-profile` 提供一個測試來檢查這件事，有設定的插件都要跑。
 - `export` 用的是 [Service 的名稱](contracts.md#service-的名稱)。
 
 上面的埠號和數值是示意，還沒定。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
@@ -102,6 +107,9 @@ allow_remote_credential_import = false
 Repo 裡的 `profiles/` 是內建的三份 profile，編進 binary。使用者在設定目錄放一份 `<name>.toml`，有兩種寫法：
 
 - 有 `extends`：疊在指定的內建 profile 上面。插件清單用 `add` 和 `remove` 調整，設定區塊逐欄位蓋過內建的值。內建清單之後新增的插件，這份 profile 會自動跟上。
+  - Table 逐欄位合併，巢狀的 table 也一樣。Array 整個換掉，不合併。
+  - `extends` 不能跟 `plugins` 並用。`remove` 一個不在內建清單裡的插件是錯誤。
+  - 內建 profile 替一個被 `remove` 的插件寫的區塊直接忽略。
 - 沒有 `extends`：是一份完整的 profile。同名的內建 profile 不再使用。
 
 ```toml
@@ -145,7 +153,11 @@ mh 照 XDG Base Directory 放檔案。有設環境變數就用環境變數，沒
 | Log | `XDG_STATE_HOME` | `~/.local/state/mh/` |
 | 轉譯後的 TS | `XDG_CACHE_HOME` | `~/.cache/mh/` |
 
-Session 資料庫和登入憑證同時只給一個 mh process 寫。`session-sqlite` 和 `auth-siwc` 各自在 `apply` 裡拿一把獨佔的檔案鎖，結束時用 effect 放掉。拿不到鎖時 `apply` 失敗，錯誤訊息指出持有鎖的 pid。這兩把鎖保證兩件事：
+Session 資料庫和登入憑證同時只給一個 mh process 寫。`session-sqlite` 和 `auth-siwc` 各自在 `apply` 裡拿一把獨佔的檔案鎖，結束時用 effect 放掉。拿不到鎖時 `apply` 失敗，錯誤訊息指出持有鎖的 pid。
+
+鎖是一個獨立的鎖檔上的 `flock`，持有者拿到之後把自己的 pid 寫進檔案。拿不到鎖的一方等 20 毫秒（建議值）再讀 pid，因為兩個 process 同時啟動時，馬上讀會讀到上一個持有者留下的 pid。Process 被 kill 之後鎖自動放掉，`tool-shell` 啟動的命令也不會繼承它，見[實驗](milestones.md#sqlite-的事件-log-和檔案鎖的結果)。
+
+這兩把鎖保證兩件事：
 
 - 啟動時的 [crash 補救](agent.md#log-的不變式)不會動到另一個 process 正在跑的 turn。
 - 同一份憑證不會被兩個 process 同時 refresh。

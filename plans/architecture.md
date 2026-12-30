@@ -100,6 +100,7 @@ mh/
 - gpui 只能出現在 `ui-native-api` 和名稱以 `ui-` 開頭的插件的直接依賴裡；它的平台後端 `gpui_platform` 只能出現在 `ui-native-api`。`mh-cli` 要在主執行緒啟動 gpui，所以在 `gui` feature 底下依賴 `ui-native-api`，自己不直接依賴 gpui，見[執行緒](ui.md#執行緒)。
 - 這一節的依賴規則都由 CI 用 `ci/check-deps.sh` 檢查。它看直接依賴，dev 和 build 的依賴也算。
 - Rust toolchain 全部由 `flake.nix` 定義，版本由 `flake.lock` 釘住，不用 `rust-toolchain.toml`。要釘住是因為 gpui 不保證最低支援的 Rust 版本，而 oxc 要求的版本又緊跟最新的 stable。CI 也在同一個 dev shell 裡跑。
+- rusqlite 的 `bundled` 和 reqwest 預設的 rustls 都只需要 dev shell 已經有的 C compiler，不用再加套件，見[實驗](milestones.md#開工前的實驗)。
 - gpui 在 Linux 上需要的系統函式庫也放進同一個 dev shell。[實驗](milestones.md#gpui-加-tokio-的結果)的 binary 連結 `libxcb`、`libxkbcommon` 和 `freetype`，另外在執行期才載入 `wayland`、`vulkan-loader` 和 `libglvnd`，所以後面這三個要放進 `LD_LIBRARY_PATH`。少了 `wayland` 的函式庫，gpui 連不上 Wayland。
 - gpui、GPUI Kit 和 oxc 都還在頻繁發版，釘在確切的版號。升級其中一個，或升級 `flake.lock` 裡的 Rust，要當成同一次修改一起驗證。
 - `siwc` 只依賴 `contracts/auth` 的資料型別，不依賴 `mh-core`，所以 `contracts/auth` 也不能依賴 `mh-core`。用它的有 `cli-auth`、`auth-siwc`、`ui-auth`。

@@ -12,6 +12,7 @@
 
 - `llm-core` 提供 `Llm` 和 `LlmProtocols`，並管理一份 provider 表。協定插件用 `LlmProtocols` 把自己註冊進去，照 [registry 的形狀](contracts.md#registry)。
 - Provider 是設定，不是插件：名稱、base URL、認證方式、額外的 header，以及每個模型走哪種協定。四個 provider 有內建的預設值。
+- Base URL 是每種協定一個。Zen 的 OpenAI 兩種協定和 Anthropic 的協定就在不同的路徑底下，見[模型清單](milestones.md#gateway-的模型清單)。
 - 模型用 `provider/model` 指定，`llm-core` 依 provider 表選協定。
 - `Llm` contract 用 mh 自己的訊息和串流型別，協定插件負責轉換。
 - 各協定特有的推理區塊原樣存進 log，並記下產生它的 provider、模型和認證方式。
@@ -21,8 +22,9 @@
 兩個 gateway 要注意的地方：
 
 - OpenCode 的文件現在把 Zen 叫做 Console models，舊的網址會轉過去。這份 spec 沿用 Zen 這個名稱。
-- Zen 上 Gemini 的原生協定是 Google 的格式，mh 沒有實作。[Zen 的文件](https://opencode.ai/docs/console/models/)說每個文字模型也能透過其他協定呼叫，由 gateway 轉換。第一版靠這個讓 Gemini 走 `llm-openai-chat`，實作時要實測；不行的話，第一版就不支援 Zen 上的 Gemini。
-- OpenCode Go 不在上面的表裡。它每個模型的原生協定列在 console 的頁面上，這份 spec 沒有查到，實作時確認。[Go 的文件](https://opencode.ai/docs/console/go/)說它的文字模型一樣能透過其他協定呼叫，模型清單可以用 `GET https://opencode.ai/inference/go/v1/models` 取得。
+- Zen 上 Gemini 的原生協定是 Google 的格式，mh 沒有實作。[Zen 的文件](https://opencode.ai/docs/console/models/)說每個文字模型也能透過其他協定呼叫，由 gateway 轉換。第一版靠這個讓 Gemini 走 `llm-openai-chat`，實作時要實測；不行的話，第一版就不支援 Zen 上的 Gemini。2026-12-30 的[模型清單](milestones.md#gateway-的模型清單)上，Gemini 只列了 Google 的兩種協定，所以多半不行。
+- OpenCode Go 不在上面的表裡，它三種協定的模型都有。[Go 的文件](https://opencode.ai/docs/console/go/)說它的文字模型一樣能透過其他協定呼叫。
+- 兩個 gateway 的模型清單不用 key 就拿得到：`GET https://opencode.ai/zen/v1/models` 和 `GET https://opencode.ai/inference/go/v1/models`。每個模型列出它支援的協定、各協定的 base URL、context 的上限和價格。`llm-core` 從這份清單建立這兩個 provider 的模型表，不內建。
 - Gateway 可能要求額外的 header，例如 OpenCode Go 的文件提到的 `x-opencode-session`。
 
 執行時的規則：
@@ -30,6 +32,16 @@
 - 推理區塊只有在 provider、模型和認證方式都跟產生它的那次相同時，才原樣送回去；有一項不同就不送。只看協定不夠，因為同一個協定的端點可能服務不同廠商的模型，例如 Zen 的 Responses 端點同時有 GPT 和 Grok。
 - 用方案額度時請求帶 `store: false`，所以多輪之間的推理要靠 log 裡存的推理區塊帶回去。方案額度拿不拿得到這些區塊還不知道，見[要實測的事](#要實測的事)。
 - 遇到 429 和 5xx 會退避重試，建議最多 3 次。之後 turn 以失敗結束。重試時 `AssistantDelta` 的嘗試次數加一，見 [Session 事件](agent.md#session-事件)。
+- `retry-after` 超過一個上限時不重試，turn 直接以失敗結束。Zen 的免費額度用完時回的 `retry-after` 超過一小時。
+
+HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果)：
+
+- 協定插件用 reqwest 和它預設的 rustls，SSE 用 eventsource-stream。
+- 不設整個請求的時限，那會切斷還在進行的串流。設連線的時限，以及兩次讀取之間的時限。
+- 取消一次模型呼叫就是丟掉 response，不用另外通知 server。
+- 收到協定的結束事件才算成功。Body 正常結束但少了結束事件時 reqwest 不會回報錯誤，協定插件要自己把它當成失敗。
+- 非 2xx 的回應要自己看 status，reqwest 不把它當成錯誤。錯誤的 body 各家形狀不同，也可能不是 JSON：找得到 `error.message` 就用，找不到就用整段文字。
+- 分辨失敗的種類時，逾時看 reqwest 的 `is_timeout()`，連不上看 `is_connect()`。連線中途斷掉落在 `is_decode()`，不是 `is_body()`。
 - 用量上限不重試。方案額度回傳 429 `subscription_sharing_usage_limit_exceeded` 時，turn 直接以失敗結束，訊息請使用者到 ChatGPT 設定的 Usage 頁查看。
 - API key 的讀取順序：環境變數優先，其次是設定目錄裡的檔案。
 

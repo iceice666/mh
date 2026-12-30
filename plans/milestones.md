@@ -4,12 +4,17 @@
 
 ## 開工前的實驗
 
-有三個未知會回頭影響前面步驟的介面。各做一個用完就丟的小實驗，把結果寫回對應的 spec。
+有幾個未知會回頭影響前面步驟的介面。各做一個用完就丟的小實驗，把結果寫回對應的 spec。程式在 `probes/`。
 
 | 實驗 | 要回答的問題 | 會影響 | 什麼時候做 | 狀態 |
 | --- | --- | --- | --- | --- |
 | gpui 加 tokio | 主執行緒跑 gpui、背景跑 tokio 能正常啟動和結束嗎？視窗關掉後能再打開嗎？ | `mh-cli` 怎麼啟動 `Runtime`，見[執行緒](ui.md#執行緒) | 步驟 1 之前 | 做完了，見[結果](#gpui-加-tokio-的結果) |
 | QuickJS 的上限 | 每個插件一條執行緒時，CPU 時限、記憶體上限和等待時限都擋得住嗎？中止之後執行緒收得乾淨嗎？ | `child` 和 `callback` 的語意，見[子 scope](runtime-core.md#子-scope) | 步驟 1 之前 | 做完了，見[結果](#quickjs-的上限的結果) |
+| SQLite 的事件 log 和檔案鎖 | 從 tokio 怎麼寫？Process 被 kill 之後批次還完整嗎？鎖說得出持有者的 pid 嗎？Crash 之後會放掉嗎？ | `SessionStore` 的形狀，見 [Log 的不變式](agent.md#log-的不變式)；[資料目錄的鎖](profiles.md#檔案位置) | 步驟 2a 之前 | 做完了，見[結果](#sqlite-的事件-log-和檔案鎖的結果) |
+| 路徑限制 | 「先解析 symlink 再比對」擋得住哪些離開 `cwd` 的方法？ | `tool-fs` 怎麼打開檔案，見[預設的 agent loop](agent.md#預設的-agent-loop) | 步驟 2a 之前 | 做完了，見[結果](#路徑限制的結果) |
+| Profile 的錯誤位置 | 設定型別由插件自己定義、又有 `extends` 時，錯誤還指得出檔案和行號嗎？ | `mh-profile` 交給插件建構函式的型別，見 [profiles.md](profiles.md) | 步驟 2a 之前 | 做完了，見[結果](#profile-的錯誤位置的結果) |
+| HTTP 和 SSE | reqwest 在 dev shell 裡編得起來嗎？丟掉回應就能取消嗎？逾時怎麼設？ | 三個協定插件，見 [LLM provider](llm-auth.md#llm-provider) | 步驟 2a 之前 | 做完了，見[結果](#http-和-sse-的結果)和 [gateway 的模型清單](#gateway-的模型清單) |
+| Responses 的真實串流 | 事件的形狀、tool call、推理區塊、用量、串流中途的錯誤 | `Llm` 的訊息和串流型別 | 寫 `contracts/llm` 之前 | 還沒做，要一把 OpenAI 的 API key |
 | SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 還沒做 |
 
 ### gpui 加 tokio 的結果
@@ -91,6 +96,134 @@ CPU 時限，純 JS 擋得住，內建函式擋不住：
 rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉，同樣守得住 CPU 時限和等待時限。
 
 `callback` 和 `child` 的語意都不用改。取消一個執行中的呼叫是 host 這邊丟掉等回覆的 future，不需要 JS 配合。要改的是 `js-host` 怎麼把關上限、怎麼收它的執行緒，寫進了 [JS 插件](plugins.md#js-插件)和[子 scope](runtime-core.md#子-scope)。
+
+### SQLite 的事件 log 和檔案鎖的結果
+
+2026-12-30 在 Linux 的 btrfs 和 NVMe 上做，用 rusqlite 0.44.0 的 `bundled`（SQLite 3.55.0），release build。只測了 kill process，沒有測斷電。
+
+做法：一個簡化的 `session-sqlite`。一張 append-only 的表，主鍵是 session 加 `seq`。一批事件在一個交易裡寫入，`seq` 在交易裡取。程式另外啟動自己的副本，當作第二個 process 和被 kill 的對象。19 項檢查全過。
+
+| 問題 | 結果 |
+| --- | --- |
+| 在 dev shell 裡編得起來嗎 | 能，不用加東西。`bundled` 用 dev shell 的 C compiler 編 SQLite |
+| 一次 commit 多久 | 兩筆 1 KB 的事件：WAL 加 `synchronous=FULL` 中位數 0.6 毫秒，`NORMAL` 0.04 毫秒，不用 WAL 2.2 毫秒。一筆 4 MB 的事件 20 毫秒 |
+| 從 tokio 怎麼寫 | 一條專用的寫入執行緒，或每次用 `spawn_blocking`，都不拖慢 async 執行緒。直接在 async 執行緒上寫 4 MB 的事件時，同一條執行緒上的 timer 最多晚 47 毫秒 |
+| 多個 session 同時寫 | 8 個 session、128 個 task，每秒 1500 次 commit，每個 session 的 `seq` 都是 1 到 n |
+| 呼叫者中途被取消 | 批次不是全在就是全不在，`seq` 沒有洞。但 400 次被取消的寫入裡有 58 次還是寫進去了，所以呼叫者被取消不代表沒寫 |
+| `kill -9` | 六種設定各 kill 25 次。回報過成功的批次都在，沒有寫到一半的批次，資料庫沒有壞。重新打開最久 0.2 秒 |
+| 從游標訂閱 | 先接上寫入端的通知、再讀資料庫：120 個訂閱者都沒有漏也沒有重複。順序反過來：66 個漏了事件。通知的 buffer 滿了時，從資料庫補讀就接得上 |
+
+檔案鎖用的是 `std::fs::File::try_lock`，也就是 `flock`，鎖在一個獨立的檔案上，檔案裡寫持有者的 pid：
+
+- 第二個 process 在 30 微秒內失敗，讀得到持有者的 pid。
+- 持有者被 `kill -9` 之後鎖立刻放掉。檔案裡還留著舊的 pid，但不影響下一個人拿鎖。
+- 持有者啟動的命令不會繼承這把鎖。持有者死了、它啟動的 `sleep` 還在跑時，鎖已經可以拿。`tool-shell` 就是這樣啟動命令的。
+- 兩個 process 同時啟動時，輸的那個讀到的 pid 常常是錯的。贏的那個拿到鎖之後才寫 pid，輸的馬上讀檔，400 次裡有 382 次讀到上一個持有者的 pid 或空的內容。等 20 毫秒再讀，400 次都對。
+- SQLite 自己的 `locking_mode=EXCLUSIVE` 不適合當這把鎖。第二個 process 連唯讀都打不開，說不出持有者是誰，而且 rusqlite 預設先等 5 秒才回報失敗。
+
+`SessionStore` 要有的形狀：寫入是 async 的，一次收一批；通知由寫入端照 commit 的順序發出。寫進了 [Log 的不變式](agent.md#log-的不變式)和[檔案位置](profiles.md#檔案位置)。
+
+### 路徑限制的結果
+
+2026-12-30 在 Linux 上做，release build。macOS 沒有測。
+
+做法：建一棵有各種連結的目錄樹，讓五種做法各處理 37 個讀寫請求，再檢查 `cwd` 外面和 mh 自己的目錄有沒有被碰到。另外讓一條執行緒不停把一個目錄換成 symlink 再換回來，看檢查和打開之間有沒有空隙，每種情況跑 2 秒。11 項檢查全過。
+
+| 做法 | 37 個請求 | 目錄被換成指到外面的 symlink | 換成指到 `cwd` 底下 mh 目錄的 symlink |
+| --- | --- | --- | --- |
+| A. 解析後比對，再打開原本的路徑 | 寫入一個指到外面、目標還不存在的 symlink 時，在外面建了檔；讀 FIFO 時卡住 | 116 萬次讀取漏了 262 次 | 漏 1469 次 |
+| B. 解析後比對，打開解析出來的路徑，最後一段不跟 symlink | 全對 | 讀取漏 71 次；13 萬次寫入漏 4627 次 | 漏 846 次 |
+| C. 只用 cap-std 4.0.3 | 拒絕了兩種該放行的：指回 `cwd` 裡面的絕對路徑 symlink、經過別名寫的絕對路徑 | 0 | 漏 15928 次 |
+| D. 解析後比對，再用 cap-std 打開 | 全對 | 0 | 漏 18607 次 |
+| E. 解析後比對，再用 `openat2` 打開，路上不准有 symlink | 全對 | 0 | 0 |
+
+- cap-std 只保證不離開 `cwd`。mh 自己的目錄在 `cwd` 底下時，它不知道那裡不能進去。
+- E 的道理：解析出來的路徑裡不該有 symlink，打開時看到一個，就是檢查之後才被放進去的。
+- `cwd` 要在一開始解析一次。照原樣留著的話，`cwd` 本身經過 symlink 時所有請求都被拒絕，例如 macOS 的 `/tmp`。
+- 比對要一段一段比，不能比字串。`proj-evil` 的字串開頭是 `proj`。
+- 寫新檔時路徑的尾巴還不存在。做法是解析存在的那一段，再接上剩下的名稱；剩下的部分有 `..`、或路上有一個指到不存在目標的 symlink，就拒絕。
+- 只收一般檔案。E 用 `O_NONBLOCK` 打開，再從開好的檔案讀型別，所以 FIFO 不會卡住，型別也不會在檢查之後被換掉。
+- Hardlink 五種做法都擋不住。`cwd` 裡一個指到外面檔案的 hardlink 讀得到也寫得到，從路徑看不出來。
+- 五種做法每讀一次檔都是 3 微秒左右。
+- `openat2` 要 Linux 5.6 以上。rustix 有包好的函式，不用寫 unsafe。macOS 對應的是 `O_NOFOLLOW_ANY`，沒有測。
+
+寫進了[預設的 agent loop](agent.md#預設的-agent-loop)。
+
+### Profile 的錯誤位置的結果
+
+2026-12-30 做，用 toml 1.2.3。
+
+做法：一個簡化的 `mh-profile`，加六個插件的設定型別。32 份 profile 裡有 30 份各寫錯一個地方，錯的那一行做了記號，看回報的檔案和行號是不是那一行。16 項檢查全過。
+
+- 把區塊當成 `toml::Table` 交給插件的話，錯誤沒有位置。
+- toml 的 `DeTable` 保留每個 key 和每個值的位置，內容可以改。`mh-profile` 把每個檔案的位置平移到同一條數線上，疊加之後光看位置就知道是哪個檔案。插件拿到的是一個 handle，用它把區塊轉成自己的型別。
+- 26 種一般的錯都指到對的檔案和行：
+  - 不認識的欄位，包括 dotted key、inline table、巢狀的 table、array of tables 這幾種寫法。
+  - 型別錯、enum 的值錯、型別自己 parse 失敗（例如位址）。
+  - 少了必填的欄位：指到區塊的表頭；沒有區塊時指到啟用這個插件的那一行。
+  - 清單裡不認識的插件、替沒啟用的插件寫的區塊、不認識的頂層 table、語法錯、重複的 key。
+  - `extends` 之後，使用者檔案裡的錯指到使用者的檔案，內建 profile 裡的錯指到內建的檔案。
+- 帶 tag 的 enum（`#[serde(tag = "...")]`）和 `#[serde(flatten)]` 會讓位置消失，因為 serde 先把內容存進暫存區。這時型別錯只指得到區塊的表頭。
+
+不認識的欄位有兩種把關方式，各有漏洞：
+
+| 情況 | 每個 struct 寫 `deny_unknown_fields` | `mh-profile` 用 serde_ignored 包住 |
+| --- | --- | --- |
+| 一個區塊裡有兩個不認識的欄位 | 只報第一個 | 兩個都報 |
+| 某個 struct 忘了寫 attribute | 默默接受 | 不受影響 |
+| 帶 tag 的 enum | 報得出來，位置退到區塊的表頭 | 默默接受 |
+| `flatten` | 默默接受 | 默默接受 |
+
+一個給插件作者用的測試抓得到上表每一種默默接受：拿一份合法的設定，在每一層 table 各加一個型別沒有的 key，確認每一份都被拒絕。
+
+疊加的行為也確認了：table 逐欄位合併，array 整個換掉，被 `remove` 的插件不會被建立，路徑開頭的 `~/` 在讀值的時候展開。
+
+寫進了 [profiles.md](profiles.md)。
+
+### HTTP 和 SSE 的結果
+
+2026-12-30 做，用 reqwest 0.13.6，debug build。對象是同一個 process 裡的 HTTP/1.1 和 HTTP/2 測試 server。23 項檢查全過。
+
+| 問題 | 結果 |
+| --- | --- |
+| 在 dev shell 裡編得起來嗎 | 能，不用加東西。reqwest 預設的 TLS 是 rustls 加 aws-lc-rs，只要 C compiler，不用 cmake 和 OpenSSL。連同相依共 133 個 crate，第一次編 23 秒 |
+| TLS 通嗎 | 通。憑證用系統的，NixOS 上不用另外設定。OpenAI、Anthropic、OpenCode 都走 HTTP/2 |
+| SSE 怎麼 parse | 自己寫的 parser（80 行）和 eventsource-stream 0.2.3 都對。一段包含各種寫法的串流，在每個 byte 切開共 384 種切法，兩者的結果都跟規則一致，包括被切開的多 byte 字元、`\r\n`、註解和多行的 `data` |
+| 丟掉回應就能取消嗎 | 能，server 在 1 毫秒內知道。HTTP/1.1 是關掉連線，下一個請求開新的；HTTP/2 只重設那一條 stream，連線繼續用。還在等回應開頭時丟掉請求，HTTP/1.1 也在 1 毫秒內關掉連線；HTTP/2 的測試 server 看不到這件事，沒有量到 |
+| 逾時怎麼設 | `read_timeout` 量的是兩次讀取之間的時間：server 沉默 300 毫秒後得到逾時，一直有資料的 1.5 秒串流不受影響。`timeout` 量的是整個請求，同一條串流在 500 毫秒被切斷，所以串流不能用它 |
+| Body 提早結束 | Server 正常結束 body 但少了最後的事件時，client 看不到任何錯誤。只有「沒收到結束事件」能說明回覆不完整 |
+| 連線中途斷掉 | 得到錯誤。reqwest 把它歸在 `is_decode()`，不是 `is_body()`；逾時另外是 `is_timeout()`；連不上是 `is_connect()` |
+| 429 和 5xx | `send()` 回傳 `Ok`，要自己看 status。`retry-after` 讀得到。502 的 body 可以是 HTML |
+
+另外用不帶 key 的請求看了各家怎麼拒絕：
+
+- 錯誤 body 的形狀有三種。OpenAI 是 `{"error": {"message", "type", "param", "code"}}`。Anthropic 是 `{"type": "error", "error": {"type", "message"}, "request_id"}`。OpenCode 的 gateway 自己產生的錯誤少了 `code` 和 `param`，而且在 Responses 的端點上兩種形狀都出現過。所以解析錯誤要寬鬆：找得到 `error.message` 就用，找不到就用整段文字。
+- Request id 的 header 各家不同：`x-request-id`、`request-id`、`x-opencode-log-id`。
+- Zen 的免費模型不帶 key 時回 429，`retry-after` 是 4383 秒，訊息說免費模型只給 OpenCode 自己的 client 用。`retry-after` 很長時不該照著等。
+
+真實的 Responses 串流沒有測，那要一把 API key。
+
+寫進了 [LLM provider](llm-auth.md#llm-provider)。
+
+### Gateway 的模型清單
+
+做 HTTP 的實驗時查到，OpenCode 兩個 gateway 的模型清單不用 key 就拿得到：`GET https://opencode.ai/zen/v1/models` 和 `GET https://opencode.ai/inference/go/v1/models`。下面是 2026-12-30 的內容。
+
+- 每個模型有一個 `api` 欄位，列出它支援的協定和各自的 base URL。另外有 `recommended_api`、context 的上限和價格。
+- Base URL 是每種協定一個，不是每個 provider 一個。Zen 的 Chat Completions 和 Responses 在 `https://opencode.ai/inference/openai/v1`，Messages 在 `https://opencode.ai/inference/anthropic/v1`。Go 的多一段 `/go`。
+- Zen 有 93 個文字模型，每個只列一種協定：
+
+  | 協定 | 模型數 | 廠商 |
+  | --- | --- | --- |
+  | Responses | 36 | OpenAI 26、Meta 6、xAI 4 |
+  | Chat Completions | 28 | DeepSeek、MiniMax、Moonshot、Zhipu、NVIDIA 等 |
+  | Messages | 19 | Anthropic 16、Alibaba 3 |
+  | Google 的 `generate-content` 和 `interactions` | 10 | Google |
+
+- Zen 上的 10 個 Gemini 都只列 Google 的兩種協定，沒有 Chat Completions。文件說每個文字模型也能透過其他協定呼叫，但清單上看不到這件事，要有 key 才能實測。
+- Go 有 34 個文字模型：Chat Completions 21 個、Messages 7 個、Responses 6 個、Google 的格式 1 個。其中一個同時列了 Chat Completions 和 Messages。
+
+這回答了[未決問題](decisions.md#未決問題)裡「OpenCode Go 每個模型走哪種協定」，也讓「Zen 上的 Gemini 能不能走 Chat Completions」看起來不樂觀。寫進了 [LLM provider](llm-auth.md#llm-provider)。
 
 ## 1. Runtime 核心
 
