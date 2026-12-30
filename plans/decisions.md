@@ -276,6 +276,23 @@ LLM：
 | 回覆裡的遠端圖片 | 不下載 | 建議 |
 | CI 的除錯資訊 | 只留行號，不然同時連結好幾個含 gpui 的測試時記憶體不夠 | 建議 |
 
+## 2026-12-30 做完步驟 5 之後
+
+寫 JS 插件時加進 spec 的選擇，全部還沒確認：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| QuickJS 的上限放在哪裡 | `crates/js-engine`，`js-host` 和 `ptc-quickjs` 共用 | 建議 |
+| 轉譯後的 TS | 不快取。量過了，500 行用不到 1 毫秒；原本寫的是存在 cache 目錄 | 建議 |
+| JS 插件的入口 | 目錄裡的 `index.ts` 或 `index.js` | 建議 |
+| `ctx` 上的 primitive | `require`、`on`、`effect`、`spawn`；原本寫的是 `provide` 以外全部 | 建議 |
+| JS handler 沒改到的部分 | 用 Rust 這邊原本的值，不用 JSON 來回之後的 | 建議 |
+| JS 這邊的欄位名稱 | camelCase，參數叫 `args`；`context.build` 的訊息保持 log 的格式 | 建議 |
+| JS 插件第一次載入的順序 | 照目錄名稱一個一個來 | 建議 |
+| `ctx.effect` 的時限 | 每個 1 秒；插件被中止時不跑 | 建議 |
+| `fetch` 回應的上限 | 16 MB，只有文字 | 建議 |
+| Tool 參數層數的檢查 | 從 agent loop 移到 `tools-core`，巢狀的呼叫也檢查 | 建議 |
+
 ## 未決問題
 
 原本列的四個問題都有了建議的答案，在上面的表裡：

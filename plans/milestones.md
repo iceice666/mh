@@ -504,13 +504,22 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 
 完成條件：
 
-- [ ] 一個 TS 插件註冊 tool、監聽 `tool.before`、加一個 Command，在 `desktop` 和「`server` 加 `remote`」兩種組合都能用。
-- [ ] 改檔案後插件自動重新載入，不用重啟 mh；新版有語法錯誤時舊版繼續跑。
-- [ ] 寫成無窮迴圈和超過記憶體上限的插件會被中止；`apply`、handler 或 tool 的 `run` 回傳永遠不完成的 Promise 時，那一次呼叫逾時。三種情況下 mh 都繼續運作。
-- [ ] 迴圈的每一輪都花在內建函式裡的插件（例如不停 `JSON.stringify` 一個大物件），它的呼叫在 CPU 時限加寬限時間內得到錯誤；它的執行緒還沒結束時，改過的檔案照樣能重新載入。
-- [ ] JS 插件卸載時，它正在執行的 tool `run` 被取消，agent loop 得到錯誤。
-- [ ] JS 寫的 tool 能用呼叫 context 去呼叫 `tool-shell`，而且會出現核准請求。
-- [ ] Manifest 的 `api` 是 `js-host` 不支援的版本時，載入失敗並指出兩邊的版本。
+- [x] 一個 TS 插件註冊 tool、監聽 `tool.before`、加一個 Command，在 `desktop` 和「`server` 加 `remote`」兩種組合都能用。
+- [x] 改檔案後插件自動重新載入，不用重啟 mh；新版有語法錯誤時舊版繼續跑。
+- [x] 寫成無窮迴圈和超過記憶體上限的插件會被中止；`apply`、handler 或 tool 的 `run` 回傳永遠不完成的 Promise 時，那一次呼叫逾時。三種情況下 mh 都繼續運作。
+- [x] 迴圈的每一輪都花在內建函式裡的插件（例如不停 `JSON.stringify` 一個大物件），它的呼叫在 CPU 時限加寬限時間內得到錯誤；它的執行緒還沒結束時，改過的檔案照樣能重新載入。
+- [x] JS 插件卸載時，它正在執行的 tool `run` 被取消，agent loop 得到錯誤。
+- [x] JS 寫的 tool 能用呼叫 context 去呼叫 `tool-shell`，而且會出現核准請求。
+- [x] Manifest 的 `api` 是 `js-host` 不支援的版本時，載入失敗並指出兩邊的版本。
+
+2026-12-30 的結果：
+
+- 每一項都由測試檢查，用的是真的 registry 和真的 `tool-shell`，模型是假的。JS 插件在 `crates/mh-cli/tests/js.rs`，`run_script` 在 `tests/script.rs`，上限本身在 `crates/js-engine/tests/limits.rs`。第一項在 `tests/gui.rs`，同一個 `js/examples/word-count` 在 `desktop` 和「`server` 加 `remote`」各跑一次。
+- [`ptc-quickjs` 的完成條件](plugins.md#programmatic-tool-calling)也都有測試。測試把上限調短，例如整段腳本 0.6 秒，沒有真的等 120 秒。
+- 在 macOS 上跑過真的 `mh`，換掉執行中的插件：API 版本不合、語法錯誤、無窮迴圈和重新載入，log 都寫對了原因。
+- `js/types` 用 TypeScript 5.9 檢查過，範例能通過，幾種寫錯的用法會被指出來。CI 沒有這一項，因為 dev shell 裡沒有 TypeScript。
+- 整個 `ci/check.sh` 在 Linux 容器的 dev shell 裡通過。
+- 還沒有用真的模型試過 `run_script`，所以不知道模型多常會用它、用得對不對。
 
 ## 之後
 
