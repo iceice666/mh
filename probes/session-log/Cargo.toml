@@ -1,0 +1,16 @@
+[package]
+name = "probe-session-log"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# `bundled` compiles SQLite from source with the C compiler of the dev shell,
+# so the probe does not depend on a system libsqlite3.
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.release]
+debug = 1
