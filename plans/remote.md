@@ -2,14 +2,16 @@
 
 遠端的主要邊界是 `AgentService`。Client 這邊的 `rpc-client` 插件提供一個代理實作，UI 插件分不出 agent 是在本機還是在另一台機器。
 
+標著步驟 6、7 的內容是 [2026-12-30 重新設計 GUI](decisions.md#2026-12-30-重新設計-gui-之後)之後的規格，還沒實作。
+
 ## 兩個插件
 
 | 插件 | 需要 | 提供 | 做什麼 |
 | --- | --- | --- | --- |
-| `rpc-server` | `export` 列出的 Service，最多是 `AgentService`、`AuthService`、`UiFeed` | — | 開一個 listener，把請求轉給本機的 Service |
-| `rpc-client` | — | `AgentService`、`AuthService`、`UiFeed` | 連到 server，把方法呼叫轉成請求；發出連線狀態的事件 |
+| `rpc-server` | `export` 列出的 Service，最多是 `AgentService`、`AuthService`、`UiFeed`；步驟 7 加 `WorkspaceService` 和 `TerminalService` | — | 開一個 listener，把請求轉給本機的 Service |
+| `rpc-client` | — | `AgentService`、`AuthService`、`UiFeed`；步驟 7 加 `WorkspaceService` 和 `TerminalService` | 連到 server，把方法呼叫轉成請求；發出連線狀態的事件；步驟 7 起管[連線的清單](#切換機器) |
 
-Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以沒有 `contrib-core` 的 profile 不匯出 `ui.feed` 就能啟動。
+Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。步驟 7 加上[檔案和終端機](#檔案和終端機)的兩個，最多五個。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以沒有 `contrib-core` 的 profile 不匯出 `ui.feed` 就能啟動。
 
 WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自己的協定版本，server 在回應的 `mh-protocol` 帶自己的版本，在 `mh-services` 列出匯出的 Service，用逗號分開。Client 呼叫沒有匯出的 Service 時，`rpc-client` 的代理直接回傳 `not_exported`，不送出請求。`ui-shell` 遇到 `UiFeed` 沒有匯出，就當成沒有任何遠端貢獻；`ui-auth` 的登入 Command 則顯示錯誤。
 
@@ -23,6 +25,7 @@ WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自�
 - Client 每 10 秒送一個 ping。任何一邊 30 秒沒有收到任何位元組就當成斷線，因為網路被切斷時 TCP 自己不會說。算位元組而不是算訊息，所以很慢的大訊息不會被誤判。
 - 重連的間隔從 0.5 秒開始加倍，最多 15 秒。連線和握手合起來最多 10 秒。
 - `rpc-server` 預設只綁 `127.0.0.1`。要綁其他位址，得在設定裡明確寫出來。
+- 協定版本現在是 `1`。步驟 6 改了 `prompt`、`set_model` 和 `respond` 的參數，版本變成 `2`。版本要完全相同才連得上，所以兩邊要一起升級。
 
 ## 訊息格式
 
@@ -80,6 +83,18 @@ WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自�
 | 呼叫沒有匯出的 Service | 回傳 `not_exported` |
 | 協定版本不符 | 握手階段就拒絕，兩邊都顯示對方的版本 |
 
+步驟 6 和 7 加的呼叫：
+
+| 情況 | 行為 |
+| --- | --- |
+| 排隊或插話的 `prompt` 沒送到 | 用同一個 `RequestKey` 重送，不會多排一則 |
+| `unqueue`、`rename_session`、`set_archived`、`set_mode`、`delete_session`、`remove_rule` 沒送到 | 重送。做第二次的結果跟做一次一樣 |
+| `set_api_key` 沒送到 | 重送同一把 key |
+| `create_worktree`、終端機的 `open` 沒送到 | 用同一個 `RequestKey` 重送，不會多開一個 |
+| `revert`、`commit`、`restore` 逾時或斷線 | 回傳傳輸錯誤，不自動重送。Client 重新要 `changes`，讓使用者看到結果再決定 |
+| 終端機的 `write` 逾時或斷線 | 回傳傳輸錯誤，不重送，因為同一段輸入送兩次就是打了兩次 |
+| 斷線時有開著的終端機 | 終端機留在 server 上。重連後重新訂閱，先收到一份快照 |
+
 `cli-run` 自己做到「可以重送」的部分：
 
 - `create_session`、`prompt` 和 `subscribe` 遇到傳輸錯誤時，用同一個 key 每秒重試一次，最多 60 秒。`respond` 重試到成功為止。
@@ -88,6 +103,46 @@ WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自�
 - `rpc-client` 送出 `Reset`，表示 server 失去了最新的事件，`mh run` 以失敗結束。
 - 遠端的 session 用 server 的預設工作目錄，也就是啟動 server 時所在的目錄。Client 這邊的目錄對 server 沒有意義。
 
-## 第一版不跨機器的東西
+## 檔案和終端機
 
-檔案瀏覽和終端機需要各自的可遠端 contract，第一版沒有。所以 remote client 有對話、session 清單和狀態列，沒有遠端機器的檔案樹和 shell。
+檔案瀏覽和終端機需要各自的可遠端 contract，第一版沒有。所以第一版的 remote client 有對話、session 清單和狀態列，沒有遠端機器的檔案樹和 shell。
+
+步驟 7 加上這兩個 contract：`WorkspaceService` 和 `TerminalService`，規格在 [workspace.md](workspace.md)。它們走同一條連線、同一種訊息格式：
+
+- `rpc-server` 的匯出清單多兩個可以寫的名稱：`workspace.service` 和 `terminal.service`。沒寫就不匯出，對應的面板顯示說明。
+- `WorkspaceService::watch` 和終端機的 `subscribe` 都是沒有 `seq` 的訂閱。前者只送訊號，後者每次訂閱先送一份快照。
+- 終端機的位元組在 JSON 裡是 base64。
+- 讀檔最多 1 MB，終端機的快照受回捲的行數限制，所以都放得進一則訊息。
+
+## 切換機器
+
+步驟 7。一個視窗一次看一台機器，可以在視窗裡換。Contract 不用改。
+
+```rust
+/// Local，在 contracts/remote。由 rpc-client 交出來。
+#[async_trait]
+pub trait Connections: Send + Sync {
+    fn list(&self) -> Vec<Connection>;
+    fn current(&self) -> watch::Receiver<ConnectionName>;
+    /// 斷開現在的連線，連到另一台。
+    async fn switch(&self, name: ConnectionName) -> Result<()>;
+    fn add(&self, connection: Connection) -> Result<()>;
+    fn remove(&self, name: &ConnectionName) -> Result<()>;
+}
+
+pub struct Connection {
+    pub name: ConnectionName,
+    pub url: String,
+    pub token_file: PathBuf,
+}
+```
+
+- 清單存在 client 設定目錄的 `connections.toml`，每一筆有自己的 token 檔案。Profile 裡 `[plugin.rpc-client]` 的 `url` 是其中名稱叫 `default` 的那一筆。
+- UI 插件不用 `require` 拿 `Connections`，不然它們在 `desktop` 會停在 Pending。`rpc-client` 用跟 [`remote.watch`](#連線狀態) 一樣的方式交出它：通知事件 `remote.connections` 帶著一個 channel，`rpc-client` 回一個 `Arc<dyn Connections>`。
+- `desktop` 的 agent 跟視窗在同一個 process，沒有 `rpc-client`，問題沒有人回答，視窗就不顯示切換。
+- 要在同一個視窗切本機和遠端，本機那一台跑成 [daemon](profiles.md#daemon)，視窗用 `remote`，本機是清單裡的一筆。
+- 對 UI 插件來說，切換像一次斷線再連上，只是連上的是另一台：`rpc-client` 不撤回 Service，進行中的呼叫回傳傳輸錯誤，`watch_sessions` 和 `UiFeed` 收到新的一份，原本那一台的 session 的訂閱以 `NotFound` 結束。
+- `ui-shell` 在切換時把正在看的 session 設回沒有。[視窗的狀態](ui.md#視窗的設定和狀態)裡的草稿和未讀照連線的名稱分開存。
+- 原本那一台上的 turn 繼續跑，跟斷線時一樣。切回去時從頭訂閱，對話沒有缺少。
+- `remote.link` 的事件多帶連線的名稱。新的那一台版本不符時，狀態列照常顯示，可以切回去。
+- 握手、token 和重連的規則都不變。

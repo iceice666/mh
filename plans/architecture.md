@@ -26,6 +26,8 @@ flowchart LR
 
 UI 和 agent 之間只有一條連線，上面走 `AgentService`、`AuthService`、`UiFeed` 三個 contract。
 
+圖是第一版的樣子。[步驟 7](milestones.md#7-工作區和終端機) 之後，同一條連線上多兩個 contract：`WorkspaceService` 和 `TerminalService`。Server 那一端多 `workspace-git` 和 `terminal-pty`，client 那一端多 `ui-review`、`ui-files` 和 `ui-terminal`。
+
 單機使用時，`desktop` profile 把兩邊的插件放進同一個 process，不載入 `rpc-client` 和 `rpc-server`，UI 插件直接拿到本機的 Service。UI 插件的程式碼在兩種情況下完全相同。
 
 ## Repository 結構
@@ -40,6 +42,7 @@ Contract 之間的依賴也只有一個方向：
 - `tools` 和 `llm` 在中間，互不依賴。`Llm` 用自己的型別描述 tool，由 `agent-default` 從 `ToolInfo` 轉過去。
 - `agent` 在最上面。
 - `ui` 只依賴 `session`，`remote` 不依賴其他 contract。
+- 步驟 7 的 `workspace` 和 `terminal` 只依賴 `session`。`RequestKey` 因此從 `agent` 搬到 `session`。
 - `SessionStore` 存的是事件的種類和 JSON，所以 `session` 不用認識 `agent` 裡的事件型別。
 
 ```text
@@ -51,6 +54,7 @@ mh/
 │   ├── llm-http/                # 協定插件共用的 HTTP、SSE 和錯誤分類；是函式庫，不是插件
 │   ├── llm-testkit/             # 協定插件的測試用的假 server
 │   ├── data-lock/               # 資料目錄的檔案鎖；session-sqlite 和 auth-siwc 共用
+│   ├── fs-confine/              # 步驟 7：路徑的限制，從 tool-fs 搬出來；workspace-git 也用
 │   ├── js-engine/               # 一條執行緒上的 QuickJS 和它的上限；js-host 和 ptc-quickjs 共用
 │   ├── rpc-protocol/            # rpc-server 和 rpc-client 共用的訊息、方法和 token 檔案
 │   ├── siwc/                    # Sign in with ChatGPT 的登入流程；是函式庫，不是插件
@@ -61,10 +65,13 @@ mh/
 │   ├── llm/                     # Llm、LlmProtocols、訊息和串流型別
 │   ├── tools/                   # ToolRegistry、ToolDef、ToolCx、tool.before、tool.after
 │   ├── session/                 # SessionStore、SessionId 這些 id
-│   ├── remote/                  # 連線狀態的事件
-│   └── ui/                      # UiShell、UiRegistry、UiFeed、slot、貢獻、Action
+│   ├── remote/                  # 連線狀態的事件；步驟 7 加 Connections
+│   ├── terminal/                # 步驟 7：TerminalService
+│   ├── ui/                      # UiShell、UiRegistry、UiFeed、slot、貢獻、Action
+│   └── workspace/               # 步驟 7：WorkspaceService
 ├── plugins/
 │   ├── agent-default/
+│   ├── agent-instructions/      # 步驟 8：把 AGENTS.md 放進 context
 │   ├── approval-default/
 │   ├── contrib-core/            # 提供 UiRegistry 和 UiFeed
 │   ├── host-admin/              # 停用和啟用插件的 Command；建構時拿到 Runtime
@@ -77,6 +84,11 @@ mh/
 │   ├── tools-core/              # ToolRegistry、tool 呼叫的流程、read_output
 │   ├── tool-fs/
 │   ├── tool-shell/
+│   ├── tool-ask/                # 步驟 8：ask_user
+│   ├── tool-plan/               # 步驟 8：update_plan、propose_plan
+│   ├── tool-task/               # 步驟 8：task 和 explore 這個 agent 定義
+│   ├── workspace-git/           # 步驟 7：提供 WorkspaceService；檔案、git、快照、worktree
+│   ├── terminal-pty/            # 步驟 7：提供 TerminalService
 │   ├── ptc-quickjs/             # run_script tool
 │   ├── js-host/                 # QuickJS、oxc 轉譯
 │   ├── rpc-server/
@@ -87,7 +99,11 @@ mh/
 │   ├── ui-chat/
 │   ├── ui-sessions/
 │   ├── ui-status/
-│   └── ui-auth/                 # 登入 Command
+│   ├── ui-auth/                 # 登入 Command
+│   ├── ui-review/               # 步驟 7
+│   ├── ui-files/                # 步驟 7
+│   ├── ui-terminal/             # 步驟 7
+│   └── ui-tasks/                # 步驟 8
 ├── profiles/
 │   ├── desktop.toml
 │   ├── server.toml
@@ -95,6 +111,7 @@ mh/
 ├── js/
 │   ├── types/                   # 給 JS 和 TS 插件用的 .d.ts 和 tsconfig.json
 │   └── examples/                # 範例插件
+├── plans/                       # 這份 spec；mockups/ 是視窗的 mockup
 ├── flake.nix                    # dev shell，包括 Rust toolchain
 └── flake.lock                   # 釘住 Rust 版本
 ```

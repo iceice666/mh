@@ -6,13 +6,15 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 
 這份 spec 描述重寫版，跟原本的 mh 程式碼無關。標成「建議」的內容還沒經過確認。
 
+前五個步驟是第一版，已經做完。步驟 6 到 8 是 2026-12-30 重新設計 GUI 之後加的，還沒開始；各檔裡標著這幾個步驟的內容都還沒實作。
+
 拆自 [Claude Doc 上的原稿](https://claude.ai/artifact/Hmhtt52q2v2KhyXxikJtFt)（rev 77）。之後的修改只寫在這裡，沒有同步回原稿。
 
 ## 檔案
 
 | 檔案 | 內容 |
 | --- | --- |
-| [milestones.md](milestones.md) | 開工前的實驗和結果、五個步驟和完成條件；實作進度記在這裡 |
+| [milestones.md](milestones.md) | 開工前的實驗和結果、八個步驟和完成條件；實作進度記在這裡 |
 | [decisions.md](decisions.md) | 每個決策的選擇和狀態、還沒確認的建議值 |
 | [architecture.md](architecture.md) | Process 之間的關係、Repository 結構、依賴規則 |
 | [runtime-core.md](runtime-core.md) | `mh-core`：Plugin、primitive、生命週期、事件 |
@@ -21,7 +23,9 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 | [agent.md](agent.md) | `AgentService`、session 事件、agent loop、tool、tool 核准 |
 | [llm-auth.md](llm-auth.md) | LLM provider、Sign in with ChatGPT、在 server 上登入 |
 | [remote.md](remote.md) | `rpc-server`、`rpc-client`、訊息格式、連線狀態、失敗語意 |
-| [ui.md](ui.md) | Slot、貢獻、執行緒、gpui |
+| [ui.md](ui.md) | Slot、貢獻、執行緒、gpui；步驟 6 到 8 的版面、設定、通知和 UI 插件 |
+| [workspace.md](workspace.md) | 步驟 7：`WorkspaceService`、快照、worktree、`TerminalService` |
+| [mockups/](mockups/) | 視窗的 mockup：HTML 和截圖 |
 | [profiles.md](profiles.md) | 三份 profile、設定規則、命令列、檔案位置 |
 | [references.md](references.md) | 外部資料 |
 
@@ -34,6 +38,7 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 - 插件可以用 Rust（靜態連結）或 JavaScript 或 TypeScript（QuickJS）寫。
 - UI 和 agent 可以跑在不同機器上，斷線重連不掉事件。
 - 每個註冊、task、資源都有明確的擁有者，插件卸載後不留東西。
+- 視窗至少對齊主流的 coding agent 桌面 app。這是步驟 6 到 8 的目標，第一版只有骨架。
 
 第一版不做：
 
@@ -41,6 +46,6 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 - WASM 插件。
 - 描述式 UI，也就是讓 JS 插件畫介面。
 - TUI、Web、Discord 這些其他前端。
-- 任意 Service 的遠端代理；遠端只開 agent、登入、agent 端插件的 UI 貢獻這三條。
-- 遠端的檔案瀏覽和終端機。
-- 產生 RPC stub 和 JS binding 的 proc macro。
+- 任意 Service 的遠端代理；遠端只開 agent、登入、agent 端插件的 UI 貢獻這三條。步驟 7 再開檔案和終端機兩條。
+- 遠端的檔案瀏覽和終端機。排在步驟 7。
+- 產生 RPC stub 和 JS binding 的 proc macro。RPC 的排在步驟 7。

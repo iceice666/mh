@@ -8,6 +8,7 @@ Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料�
 | 錯誤 | 由 contract 自己決定 | 每個方法回傳 `Result`，錯誤型別要能表示傳輸失敗 |
 | 串流 | 可以回傳 `Stream` | 用訂閱：有 `seq` 的用游標接續，沒有的每次先送一份快照。不把單次呼叫的結果做成串流 |
 | 第一版的例子 | `Llm`、`LlmProtocols`、`ToolRegistry`、`SessionStore`、`AgentRegistry`、`Approvals`、`Credentials`、`UiShell`、`UiRegistry` | `AgentService`、`AuthService`、`UiFeed` |
+| 步驟 7 和 8 加的 | `Connections`、`Questions` | `WorkspaceService`、`TerminalService` |
 
 ## Service 的名稱
 
@@ -27,8 +28,11 @@ Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料�
 | `ui.shell` | `UiShell` |
 | `ui.registry` | `UiRegistry` |
 | `ui.feed` | `UiFeed` |
+| `workspace.service` | `WorkspaceService`，步驟 7 |
+| `terminal.service` | `TerminalService`，步驟 7 |
+| `agent.questions` | `Questions`，步驟 8 |
 
-Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [`ServiceKey`](runtime-core.md#plugin-介面)。`ui-native-api` 的 [`ViewHost`](ui.md#slot) 只有 Rust 的畫面插件會用，所以沒有字串名稱。
+Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [`ServiceKey`](runtime-core.md#plugin-介面)。`ui-native-api` 的 [`ViewHost`](ui.md#slot) 只有 Rust 的畫面插件會用，所以沒有字串名稱。步驟 7 的 [`Connections`](remote.md#切換機器) 是用事件交出來的，不是 Service，也沒有名稱。
 
 ## Registry
 
@@ -38,9 +42,11 @@ Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [
 - 項目裡會被呼叫的程式是 [`Callback`](runtime-core.md#callback)。註冊者卸載時，正在執行的呼叫被取消。
 - 要提早移除某一項，就在一個子 scope 裡註冊，再 dispose 那個子 scope。UI 貢獻另外有 `remove`，因為狀態列的項目常常要單獨拿掉。
 
-## 第一版不寫 proc macro
+## RPC 的巨集
 
-可遠端的 contract 有三個，其中 `AuthService` 和 `UiFeed` 很小，所以 client stub 和 server dispatcher 先手寫。等第四個可遠端的 contract 出現，再把重複的部分抽成 `#[service(remote)]`。巨集的形狀可以參考 remoc 的 `#[rtc::remote]`。
+第一版不寫 proc macro。可遠端的 contract 有三個，其中 `AuthService` 和 `UiFeed` 很小，所以 client stub 和 server dispatcher 先手寫。等第四個可遠端的 contract 出現，再把重複的部分抽成 `#[service(remote)]`。巨集的形狀可以參考 remoc 的 `#[rtc::remote]`。
+
+步驟 7 的 [`WorkspaceService`](workspace.md#workspaceservice) 就是第四個。所以步驟 7 開工先寫這個巨集，用它寫兩個新的 contract，原本手寫的三個之後再換過去。產生的程式放在哪個 crate 還沒定，見[未決問題](decisions.md#未決問題)。
 
 ## 版本
 
@@ -73,3 +79,4 @@ JS 插件拿到的是 `ctx` 物件，上面有 `require`、`on`、`effect` 和 `
 - Tool 的 `run` 和事件 handler 是 Rust 呼叫 JS。`js-host` 替每個 JS 函式建立一個綁在子 scope 上的 `Callback`；Rust 這邊呼叫它時，請求透過插件的 channel 送到 JS，JS 回傳的 Promise 完成後把結果送回來。
 - 跨過邊界的參數和回傳值都是 JSON。欄位在 JS 這邊用 camelCase，呼叫的參數叫 `args`。`context.build` 的 `messages` 例外，它就是事件 log 的格式。確切的形狀在 `js/types/index.d.ts`。
 - 每多開放一個 contract 或事件給 JS，就在 `js-host` 裡多寫一份包裝。包裝多了再考慮自動產生。
+- 步驟 6 之後 tool 的 `sideEffect` 多一個值 `"files"`，`tool.before` 的事件多了 `mode` 和 `rules`，見[模式和記住的規則](agent.md#模式和記住的規則)。這些都是相容的新增，API 版本不變。

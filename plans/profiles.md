@@ -100,7 +100,35 @@ allow_remote_credential_import = false
 - 設定型別的每個 struct 都要寫 `#[serde(deny_unknown_fields)]`，而且不用 `#[serde(flatten)]`，不然不認識的欄位會被默默接受。`mh-profile` 提供一個測試來檢查這件事，有設定的插件都要跑。
 - `export` 用的是 [Service 的名稱](contracts.md#service-的名稱)。
 
-上面的埠號和數值是示意，還沒定。內建的 `server` 和 `remote` 只列已經做好的插件，也不寫 `token_file`，用設定目錄下的 `token`。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
+上面的埠號和數值是示意，還沒定。內建的 profile 只列已經做好的插件，所以上面沒有[步驟 6 到 8 的插件](#步驟-6-到-8-加的插件和檔案)。內建的 `server` 和 `remote` 也不寫 `token_file`，用設定目錄下的 `token`。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
+
+## 步驟 6 到 8 加的插件和檔案
+
+這一節還沒實作。插件做好之後才加進內建的 profile。
+
+| 插件 | `desktop` | `server` | `remote` | 步驟 |
+| --- | --- | --- | --- | --- |
+| `workspace-git` | 有 | 有 | — | 7 |
+| `terminal-pty` | 有 | 有 | — | 7 |
+| `ui-review`、`ui-files`、`ui-terminal` | 有 | — | 有 | 7 |
+| `tool-ask`、`tool-plan`、`tool-task`、`agent-instructions` | 有 | 有 | — | 8 |
+| `ui-tasks` | 有 | — | 有 | 8 |
+
+- `server` 的 `export` 在步驟 7 多兩個可以寫的名稱：`workspace.service` 和 `terminal.service`。內建的 `server` 兩個都列。不想讓連上來的人拿到 shell，就在自己的 profile 把 `terminal.service` 拿掉。
+- `agent-default` 在步驟 8 多一個設定 `small_model`，給[壓縮](agent.md#壓縮)和[標題](agent.md#標題)用。沒寫就不產生標題，壓縮用 session 的模型。
+- 視窗能改的設定不在 profile 裡，見[視窗的設定和狀態](ui.md#視窗的設定和狀態)。Profile 還是只在啟動時讀一次。
+
+多出來的檔案：
+
+| 檔案 | 在哪一端 | 位置 | 步驟 |
+| --- | --- | --- | --- |
+| `window.toml`：視窗的設定 | Client | 設定目錄 | 6 |
+| `window.json`：視窗的狀態 | Client | State 目錄 | 6 |
+| `rules.json`：[記住的核准規則](agent.md#模式和記住的規則) | Agent | 資料目錄 | 6 |
+| `connections.toml`：[存下來的 server](remote.md#切換機器) | Client | 設定目錄 | 7 |
+| `snapshots/`：[每個 turn 的快照](workspace.md#快照) | Agent | 資料目錄 | 7 |
+| mh 開的 [worktree](workspace.md#worktree) | Agent | `$XDG_DATA_HOME/mh-worktrees/`，不在 mh 自己的目錄裡 | 7 |
+| `AGENTS.md`：每個 session 都讀的[指示檔](agent.md#指示檔) | Agent | 設定目錄 | 8 |
 
 ## 覆寫內建的 profile
 

@@ -1,6 +1,8 @@
 # 里程碑
 
-五個步驟依序做，每一步結束時都有一個能跑的東西。步驟 2 分成兩半。
+步驟依序做，每一步結束時都有一個能跑的東西。步驟 2 分成兩半。
+
+前五步是第一版，都做完了，只剩步驟 4 的一項還沒打勾。步驟 6 到 8 把視窗補到跟主流的 coding agent 桌面 app 對齊，是 [2026-12-30 重新設計 GUI](decisions.md#2026-12-30-重新設計-gui-之後)之後排的，還沒開始。
 
 ## 開工前的實驗
 
@@ -17,6 +19,11 @@
 | Responses 的真實串流 | 事件的形狀、tool call、推理區塊、用量、串流中途的錯誤 | `Llm` 的訊息和串流型別 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 和方案額度做完了，見[結果](#responses-的真實串流的結果)；用 OpenAI 的 API key 還沒測 |
 | Chat Completions 和 Messages 的真實串流 | 推理要怎麼送回去？歷史被改過時會怎樣？各種錯誤長什麼樣子？模型會沉默多久？ | `Llm` 的訊息和串流型別；`context.build` 能改什麼 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 做完了，見[結果](#chat-completions-和-messages-的真實串流的結果)；直接連廠商還沒測 |
 | SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 三件事都成立，見[結果](#siwc-的結果)；真的換機器還沒測 |
+| 系統通知 | 沒有打包成 app 的 binary 在 macOS 上發得出通知嗎？Linux 上沒有通知服務時會怎樣？點了通知能把視窗帶到前面嗎？ | `UiShell::alert`，見[系統通知](ui.md#系統通知) | 步驟 6 之前 | 還沒做 |
+| 推理的強度和摘要 | 三種協定各用什麼參數設強度？摘要在串流裡是哪些事件？方案額度收不收這些參數？清單說不能中途改強度的模型，改了會怎樣？ | `LlmRequest` 和 `LlmEvent`，見[推理的強度和顯示](llm-auth.md#推理的強度和顯示) | 步驟 6 之前 | 還沒做 |
+| 終端機的元件 | `alacritty_terminal` 解析、gpui 畫，全螢幕的程式畫得對嗎？大量輸出時 frame time 多少？輸入法和滑鼠能用嗎？ | `ui-terminal` 和 `TerminalService` 的串流，見 [TerminalService](workspace.md#terminalservice) | 步驟 7 之前 | 還沒做 |
+| 影子 git 目錄的快照 | 大的 repo 第一次要多久，之後每次要多久？`.gitignore` 和全域的排除規則有沒有照做？使用者的 `.git` 和 index 真的沒被動到嗎？不是 repo 的目錄能用嗎？ | 「上一個 turn」的 diff 和步驟 8 的還原，見[快照](workspace.md#快照) | 步驟 7 之前 | 還沒做 |
+| 圖片輸入 | 三種協定各怎麼送圖片？經過 gateway 轉換的模型收得到嗎？方案額度收嗎？ | `UserInput` 和 `Message` 的形狀，見[圖片](agent.md#圖片) | 步驟 8 之前 | 還沒做 |
 
 ### gpui 加 tokio 的結果
 
@@ -523,6 +530,89 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 - 整個 `ci/check.sh` 在 Linux 容器的 dev shell 裡通過。
 - 用真的 `gpt-6-luna` 在遠端的 server 上試過 `run_script` 三次。一次沒有提到它，模型自己選了它，用一段腳本讀完 `plugins/` 每個目錄的 `Cargo.toml`，算出來的數字是對的。一次要求它呼叫 `shell`，被拒絕時腳本接住例外，照樣回傳其餘的結果。只試了這三次，不能說明模型多常會用它。
 
+## 6. 視窗和對話
+
+把視窗的版面、session 清單、對話和輸入框補到主流的樣子，再加上核准的模式、設定頁和系統通知。大多是 UI 插件的工作。Agent 這一端要補的是清單和對話用得到的欄位、佇列，以及核准的範圍。
+
+規格：[ui.md](ui.md)、[agent.md](agent.md)、[llm-auth.md](llm-auth.md)
+
+開工先做[系統通知、推理的強度和摘要](#開工前的實驗)兩個實驗。
+
+範圍：`contracts/agent`、`contracts/llm`、`contracts/tools`、`contracts/ui`、`agent-default`、`approval-default`、`tools-core`、`llm-core` 和三個協定插件、`session-sqlite`、`rpc-protocol`、`cli-run`、`ui-native-api` 和五個 UI 插件。[遠端協定的版本](remote.md#連線)改成 `2`。
+
+完成條件：
+
+- [ ] 左側欄可以收合和拖寬，重開視窗後寬度和收合的狀態還在。右側欄和底部面板沒有 view 時不佔位置。
+- [ ] Session 清單照目錄分組，分得出執行中、等你回答、失敗和未讀。另一個 client 讓 session 開始等核准時，這一邊的清單不用重新整理就會變。
+- [ ] 改名、封存和刪除在 `desktop` 和 `remote` 都能用，另一個 client 的清單跟著變。訂閱刪掉的 session 回傳 `NotFound`；重送同一個刪除請求回傳成功。
+- [ ] Turn 進行中送出的訊息排進佇列，turn 完成後依序開始。改成插話的訊息在下一次模型呼叫之前進到對話裡。排著的訊息可以拿掉。
+- [ ] Turn 被取消或失敗時，排著的訊息全部退回，文字回到輸入框，沒有自動開始下一個 turn。
+- [ ] 排隊的請求用同一個 key 重送，不會多排一則；它已經變成 turn 時，重送回傳那個 turn。
+- [ ] 核准卡片的四種答案各有測試：這一次、這個 session、這個目錄、拒絕並附說明。記住之後，同一個 session 裡相符的呼叫不再詢問；範圍是目錄時，同一個目錄的新 session 也不再詢問。拒絕的說明出現在模型收到的 `ToolResult` 裡。
+- [ ] 命令裡有 `;`、`|` 或 `$(` 時，開頭相符的規則不生效，照常詢問。
+- [ ] `Ask` 每次都問；`AcceptEdits` 下 `write_file` 和 `edit_file` 不問，`shell` 照問；`Full` 都不問。Turn 進行中改模式，下一個呼叫就生效。
+- [ ] 沒有載入核准插件時，不管模式是什麼，有副作用的呼叫仍然全部被拒絕。
+- [ ] 對話顯示推理的摘要和花的時間；連續的唯讀呼叫收成一行；`edit_file` 顯示 diff；`shell` 顯示執行中的輸出和結束的狀態；turn 的結尾顯示時間、token 和金額。
+- [ ] 改了推理強度之後，三種協定送出的請求各帶著對應的參數；清單說不支援的模型不帶。
+- [ ] 模型清單有價格的模型，`Usage` 的 `cost` 有值；沒有價格的仍然是 `None`。
+- [ ] 視窗不在前景時，turn 結束和核准請求各發一則系統通知；點了之後視窗回到前面，顯示那個 session。
+- [ ] 設定頁能新增和移除 API key，新的 key 下一個請求就生效。不是從 loopback 來的 `set_api_key` 被拒絕。
+- [ ] 設定頁改的快捷鍵和外觀馬上生效，重開之後還在。
+- [ ] 對話有 5,000 則訊息時，[frame time 的門檻](ui.md#gui-框架gpui)仍然成立。
+
+## 7. 工作區和終端機
+
+Review、Files 和終端機三塊面板，以及它們需要的兩個可遠端 contract：`WorkspaceService` 和 `TerminalService`。另外讓 `remote` 的視窗能切換要看的機器。
+
+規格：[workspace.md](workspace.md)、[remote.md](remote.md)、[ui.md](ui.md)
+
+開工先做[終端機的元件、影子 git 目錄的快照](#開工前的實驗)兩個實驗，再照 [contracts.md](contracts.md#rpc-的巨集) 的規則寫 `#[service(remote)]`。
+
+範圍：`contracts/workspace`、`contracts/terminal`、`contracts/remote`、`contracts/session`、`contracts/agent`、`crates/fs-confine`、`tool-fs`、`agent-default`、`workspace-git`、`terminal-pty`、`rpc-server`、`rpc-client`、`ui-review`、`ui-files`、`ui-terminal`、`ui-chat`、`ui-sessions`、`ui-status`。
+
+完成條件：
+
+- [ ] Review 面板列出未提交的修改和整個分支的修改，內容跟 `git diff` 一致。工作目錄不是 git repo 時顯示說明，不出錯。
+- [ ] 「上一個 turn」的範圍包含 `shell` 改的檔案。記快照之後，使用者的 `.git` 裡沒有多出 ref、物件，index 也沒有變。
+- [ ] 還原一個檔案和還原一段 hunk 之後，內容跟修改之前一致。Commit 只包含選的檔案。
+- [ ] Review 裡的行內留言跟下一則訊息一起送出，模型收到檔案、行號和留言。
+- [ ] Files 面板能瀏覽目錄和讀檔。`cwd` 以外的路徑、經過 symlink 離開 `cwd` 的路徑和 mh 自己的目錄被拒絕，跟 `tool-fs` 用的是同一套檢查。
+- [ ] 在輸入框打 `@` 列出名稱相符的檔案，照 `.gitignore` 略過。
+- [ ] 新 session 選了新的 worktree 時，agent 開出一個 worktree 和新的分支，session 在那裡跑，清單把它歸在原本的 repo 底下。
+- [ ] 終端機在 `desktop` 和 `remote` 都能用：打字、改大小、跑全螢幕的程式。斷線重連後畫面接得上，shell 沒有被關掉。
+- [ ] Server 沒有匯出 `workspace.service` 或 `terminal.service` 時，對應的面板顯示說明，其他功能照常。
+- [ ] 在 `remote` 的視窗切到另一台 server：清單換成那一台的，原本那一台上的 turn 繼續跑；切回來時對話沒有缺少也沒有重複。
+- [ ] Mac 上的 client 對 Linux 上的 server 用過檔案、Review 和終端機。
+
+## 8. Agent 的能力
+
+對話裡還缺的能力：圖片、問使用者、計畫、子 agent、搜尋的 tool 和指示檔，以及歷史這一邊的壓縮、fork、還原檔案、搜尋內容和標題。
+
+規格：[agent.md](agent.md)、[llm-auth.md](llm-auth.md)、[workspace.md](workspace.md)、[ui.md](ui.md)
+
+開工先做[圖片輸入](#開工前的實驗)的實驗。
+
+範圍：`contracts/agent`、`contracts/llm`、`contracts/tools`、`contracts/session`、`agent-default`、`approval-default`、`tools-core`、`llm-core` 和三個協定插件、`session-sqlite`、`tool-fs`、`tool-ask`、`tool-plan`、`tool-task`、`agent-instructions`、`workspace-git`、`cli-run`、`ui-chat`、`ui-sessions`、`ui-tasks`。
+
+完成條件：
+
+- [ ] 貼上的圖片送到三種協定的模型，模型說得出圖片的內容。模型不收圖片時，`prompt` 回傳錯誤，不寫任何事件。
+- [ ] `ask_user` 的問題顯示成卡片，答案回到模型。Turn 在等答案時被取消，log 仍然符合[不變式](agent.md#log-的不變式)。
+- [ ] `Plan` 模式下有副作用的呼叫全部被拒絕。模型提出計畫之後，使用者選的模式生效，同一個 session 接著做。
+- [ ] 模型更新 todo 清單時，面板上的清單跟著變。
+- [ ] `task` 開出子 session；子 session 的核准請求在視窗裡看得到、答得了；父 turn 取消時子 session 一起結束。同一則回覆裡的兩個 `task` 同時跑。
+- [ ] `grep` 和 `glob` 受到跟 `read_file` 一樣的路徑限制。
+- [ ] 工作目錄和它上層的 `AGENTS.md` 會送給模型。檔案沒變時，第二個 turn 讀得到 prompt cache。
+- [ ] Context 超過門檻時自動壓縮：之後的請求從摘要開始，使用者仍然看得到完整的歷史。手動壓縮也一樣。
+- [ ] Fork 出來的 session 有分叉點之前的全部事件，兩邊之後互不影響。重送同一個 fork 請求不會多出一個 session。
+- [ ] 把檔案還原到某個 turn 之前，工作目錄跟當時的快照一致，包括 `shell` 改的檔案。還原本身可以復原。
+- [ ] 搜尋找得到舊 session 裡的一句話，點了結果會到那一則訊息。
+- [ ] 模型產生的標題取代第一則訊息的開頭；改過名的 session 不會被蓋掉。
+
 ## 之後
 
-這五步之後才考慮：描述式 UI、TUI、WASM 插件、遠端的檔案和終端機、`#[service(remote)]` 巨集、插件自己宣告的 slot、父 turn 結束後還能繼續對話的子 agent。
+這八步之後才考慮：描述式 UI、TUI、WASM 插件、JS binding 的巨集、插件自己宣告的 slot、父 turn 結束後還能繼續對話的子 agent。
+
+主流有、但[決定先不做](decisions.md#2026-12-30-重新設計-gui-之後)的：內建瀏覽器、排程、分割檢視和多視窗、語音、手機遙控、PR 和 CI 的整合。
+
+對照時看到、還沒排進去的：MCP、web fetch、`shell` 的 sandbox、agent 留在背景的命令、釘選、把好幾台機器的 session 列在同一個清單、逐個 hunk 的 stage、通用的設定寫回。

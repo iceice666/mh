@@ -2,6 +2,8 @@
 
 Session 的唯一真相是一份 append-only 的事件 log。Agent loop、UI 和遠端 client 的狀態都從這份 log 推導出來。
 
+標著步驟 6、7、8 的內容是 [2026-12-30 重新設計 GUI](decisions.md#2026-12-30-重新設計-gui-之後)之後的規格，還沒實作；沒標的是第一版，已經做好。
+
 ## AgentService
 
 UI 和遠端 client 的對話、session、核准都只靠這個 contract。登入走 `AuthService`，agent 端插件的 UI 貢獻走 `UiFeed`。
@@ -118,12 +120,96 @@ pub enum SessionListItem {
 
 - 模型的優先順序：session 的 `model`、agent 定義的 `model`、`llm-core` 的 `default_model`。
 - `title` 取第一則 `UserMessage` 的前 60 個字（建議值），所以也是從 log 推導出來的。
-- 第一版沒有刪除和改名 session 的入口。
+- 第一版沒有刪除和改名 session 的入口，步驟 6 加上。
 - 哪裡都沒有指定模型時，`prompt` 回傳 `NoModel`，不寫任何事件。
 - `cwd` 要是存在的目錄的絕對路徑，不是就回傳 `InvalidCwd`。開頭可以是 `~`，由 agent 這一端換成自己的家目錄，因為遠端的 client 不知道它在哪裡。沒有指定 `cwd`、agent 也沒有預設值時回傳 `NoDirectory`；[daemon](profiles.md#daemon) 就沒有預設值。`SessionCreated` 另外記下這次請求有沒有指定 `cwd`，重送時才比對得出來。
 - `list_directories` 可以列出 agent 那台機器上使用者讀得到的任何目錄，不限於某個 `cwd`。這沒有多給 client 權限，因為它本來就能用任何目錄開 session。它只給名稱，不給檔案，模型也呼叫不到它。
 - 開子 session 時先在父 session 寫 `ChildSessionStarted`，再寫 `SessionCreated`。中間斷掉的話，父 turn 結束時把它記成 `Unused`。
 - 請求一旦開始就會做完，呼叫者中途放棄也一樣。
+
+### 步驟 6 到 8 加的呼叫
+
+```rust
+// 步驟 6
+/// 多了 `busy`，說 session 正在跑 turn 時怎麼辦。回傳值也變了。見「排隊和插話」。
+async fn prompt(&self, session: SessionId, input: UserInput, key: RequestKey, busy: WhenBusy)
+    -> Result<Prompted>;
+/// 拿掉一則還排著的輸入。
+async fn unqueue(&self, session: SessionId, queued: QueuedId) -> Result<()>;
+
+/// `None` 表示改回第一則訊息的開頭。
+async fn rename_session(&self, session: SessionId, title: Option<String>) -> Result<()>;
+async fn set_archived(&self, session: SessionId, archived: bool) -> Result<()>;
+/// 連同子 session 和截斷的 tool 輸出一起刪掉，不能復原。
+async fn delete_session(&self, session: SessionId) -> Result<()>;
+
+/// 多了推理強度，跟模型一起改。
+async fn set_model(&self, session: SessionId, model: Option<ModelId>, effort: Option<Effort>)
+    -> Result<()>;
+/// 見「模式和記住的規則」。
+async fn set_mode(&self, session: SessionId, mode: Mode) -> Result<()>;
+/// `dir` 是 `None` 時列出每個目錄的。
+async fn list_rules(&self, dir: Option<PathBuf>) -> Result<Vec<StoredRule>>;
+async fn remove_rule(&self, rule: RuleId) -> Result<()>;
+
+/// 見「Provider 和 API key」。
+async fn list_providers(&self) -> Result<Vec<ProviderInfo>>;
+async fn set_api_key(&self, provider: ProviderId, key: Option<Secret>) -> Result<()>;
+
+// 步驟 8
+/// 回答一個等待中的問題。
+async fn answer(&self, session: SessionId, question: QuestionId, reply: Reply) -> Result<()>;
+async fn compact(&self, session: SessionId) -> Result<()>;
+/// `at` 是一筆 `TurnEnded` 的 `seq`；`None` 表示最後一個完成的 turn。
+async fn fork_session(&self, session: SessionId, at: Option<Seq>, key: RequestKey)
+    -> Result<SessionId>;
+async fn search(&self, query: String, after: Option<SearchCursor>, limit: u32)
+    -> Result<SearchPage>;
+```
+
+型別多出來的欄位：
+
+```rust
+pub struct SessionOpts {
+    // 原本的四個欄位，再加上：
+    pub effort: Option<Effort>,   // 步驟 6
+    pub mode: Mode,               // 步驟 6；預設是 Ask
+    pub project: Option<PathBuf>, // 步驟 7：清單分組用的目錄；None 表示就是 cwd
+}
+
+pub struct SessionInfo {
+    // 原本的欄位，再加上：
+    pub archived: bool,           // 步驟 6
+    pub effort: Option<Effort>,   // 步驟 6
+    pub mode: Mode,               // 步驟 6
+    pub outcome: Option<Outcome>, // 步驟 6：最後一個 turn 怎麼結束的
+    pub active_at: Timestamp,     // 步驟 6：最後一個 turn 的事件的時間；清單照它排
+    pub project: PathBuf,         // 步驟 7
+    pub forked_from: Option<(SessionId, Seq)>, // 步驟 8
+}
+
+pub struct ModelInfo {
+    // 原本的欄位，再加上：
+    pub efforts: Vec<Effort>, // 步驟 6：可以選的推理強度；空的表示不能調
+    pub images: bool,         // 步驟 8：收不收圖片
+}
+
+pub struct UserInput {
+    pub text: String,
+    pub images: Vec<Image>, // 步驟 8
+}
+
+/// 步驟 6。等級是模型清單給的字串，例如 `low`、`high`、`max`。每個模型的等級不同，所以不是 enum。
+pub struct Effort(pub String);
+```
+
+- `SessionState` 在步驟 8 多一個 `WaitingAnswer`。
+- `SessionItem::Durable` 多帶事件的時間 `at`，UI 用它算推理和 turn 花了多久。`SessionStore` 本來就存著。
+- `SessionListItem` 多一個 `Removed(SessionId)`，給刪除用。
+- `title` 是使用者改的名字；沒改過就是第一則訊息的開頭。改名最多 200 個字（建議值）。
+- 封存的 session 照樣出現在 `list_sessions` 和 `watch_sessions` 裡，由 client 依 `archived` 決定要不要顯示。
+- `updated_at` 跟著每一筆事件變，改名和封存也算。清單要照活動排，所以另外有 `active_at`。
+- 這些修改讓遠端協定的版本變成 `2`。
 
 ## 呼叫語意
 
@@ -143,6 +229,50 @@ pub enum SessionListItem {
 | `list_sessions` | 一頁最多 200 筆（建議值），用回傳的游標取下一頁 |
 | `subscribe` 的 `after` 大於目前最大的 `seq` | 回傳 `CursorAhead`。Client 丟掉本地狀態，從頭訂閱 |
 
+步驟 6 加的：
+
+| 情況 | 行為 |
+| --- | --- |
+| `prompt` 的 `busy` 是 `Reject`，session 正在跑 turn | 回傳 `SessionBusy`，跟第一版一樣。`cli-run` 用這一種 |
+| `prompt` 的 `busy` 是 `Queue` 或 `Steer`，session 沒有在跑 turn | 馬上開始一個 turn，回傳 `Turn` |
+| 排隊的 `prompt` 重送同一個 `RequestKey` | 還排著就回傳同一個 `QueuedId`；已經變成 turn 就回傳那個 `TurnId`；已經被退回就回傳 `Unqueued` |
+| 佇列滿了，建議 32 則 | 回傳 `QueueFull`，不寫任何事件 |
+| `unqueue` 時那一則已經不在佇列裡 | 回傳成功 |
+| `rename_session`、`set_archived`、`set_mode` 時 session 正在跑 turn | 照常執行。這三個事件不影響送給模型的內容 |
+| `delete_session` 時它或它的子 session 正在跑 turn | 回傳 `SessionBusy` |
+| `delete_session` 的對象不存在 | 回傳成功，所以可以重送 |
+| 對子 session 用 `delete_session` 或 `set_archived` | 回傳 `SessionClosed`。子 session 跟著父 session |
+| 訂閱一個刪掉的 session | 回傳 `NotFound`。已經開著的訂閱以 `Reset` 結束 |
+| `set_model` 帶了模型沒有的強度 | 回傳 `InvalidEffort` |
+| `respond` 要記住的規則不在請求的 `offers` 裡 | 回傳 `InvalidAnswer` |
+
+## 排隊和插話
+
+步驟 6。Turn 進行中送出的訊息不再只能被拒絕。佇列在 agent 這一端，存在 log 裡，所以視窗關掉或斷線時它照樣往下走。
+
+```rust
+pub enum WhenBusy {
+    Reject, // 回傳 `SessionBusy`，跟第一版一樣
+    Queue,  // 等這個 turn 完成，再用它開下一個 turn
+    Steer,  // 在這個 turn 裡，下一次呼叫模型之前放進對話
+}
+
+pub enum Prompted {
+    Turn(TurnId),
+    Queued(QueuedId),
+}
+```
+
+- Session 沒有在跑 turn 時，三種都馬上開始一個 turn。
+- `Queue` 寫入 `InputQueued`。Turn 完成之後，agent 拿最早的一則開下一個 turn：`UserMessage` 帶著它的 `QueuedId`，`TurnStarted` 帶著它原本的 `RequestKey`。
+- `Steer` 也寫入 `InputQueued`。Loop 寫完一輪 `ToolResult`、下一次呼叫模型之前，把插話的輸入依序寫成 `UserMessage`，turn 繼續。模型這一輪沒有 tool call、turn 就要完成時，還沒用掉的插話當成排隊的處理。
+- 插話不打斷正在執行的 tool，也不打斷正在產生的回覆。要馬上停下來用 `cancel`。
+- `unqueue` 寫入 `InputUnqueued`。改一則排著的訊息就是拿掉再送一次，把排隊改成插話也一樣。
+- Turn 以取消或失敗結束時，排著的輸入全部退回：每一則一筆 `InputUnqueued`，原因是 turn 停了，跟 `TurnEnded` 在同一批裡寫入。Agent 不自動開下一個 turn，由使用者決定要不要再送。
+- 這是 [log 的不變式](#log-的不變式)多出來的一條：turn 取消或失敗之後，沒有還排著的輸入。Process 中途死掉時由啟動時的補救補上。
+- 佇列的狀態從 log 推導：有 `InputQueued`、還沒有對應的 `UserMessage` 或 `InputUnqueued` 的，就是還排著。
+- 每一則的大小上限跟 `prompt` 一樣。
+
 ## 多 agent
 
 第一版的 contract 就帶著多 agent 需要的欄位和事件，之後加「呼叫另一個 agent」的 tool 不用改協定。
@@ -156,7 +286,7 @@ pub enum SessionListItem {
 - 在已經結束的 turn 底下開子 session，回傳 `SessionClosed`。
 - 取消一個 turn 會一併取消它開出來的子 session，也就是 `parent.turn` 是這個 turn 的所有 session。
 
-第一版實作到這裡：contract 有這些欄位和事件，`agent-default` 支援多個 session 同時跑。把「呼叫另一個 agent」包成 tool 的插件，以及 agent 樹的畫面，不在第一版。父 turn 結束後還能繼續對話的子 agent 也不在這個範圍，到時候要改協定。
+第一版實作到這裡：contract 有這些欄位和事件，`agent-default` 支援多個 session 同時跑。把「呼叫另一個 agent」包成 tool 的插件，以及 agent 樹的畫面，不在第一版；它們排在步驟 8，見[子 agent](#子-agent)。父 turn 結束後還能繼續對話的子 agent 不在這八步裡，到時候要改協定。
 
 ## Agent 定義
 
@@ -208,6 +338,27 @@ pub struct AgentDef {
 | `TurnEnded` | Durable | 完成、取消或失敗，原因，以及整個 turn 加總的 `Usage` |
 | `Compacted` | Durable | 預留。第一版不壓縮歷史，也不會產生這個事件 |
 
+步驟 6 到 8 加的事件，以及原本的事件多帶的東西：
+
+| 事件 | 類別 | 內容 | 步驟 |
+| --- | --- | --- | --- |
+| `SessionRenamed` | Durable | 新的標題，或改回第一則訊息的開頭；另外記下是使用者還是模型改的 | 6 |
+| `SessionArchived` | Durable | 封存，或從封存還原 | 6 |
+| `ModeChanged` | Durable | `set_mode` 之後的模式 | 6 |
+| `InputQueued` | Durable | 排著的輸入、它的 `QueuedId` 和 `RequestKey`，以及是排隊還是插話 | 6 |
+| `InputUnqueued` | Durable | 哪一則被退回，以及原因：使用者拿掉，或 turn 停了 | 6 |
+| `ReasoningDelta` | Live | 推理摘要的片段，識別的方式跟 `AssistantDelta` 一樣 | 6 |
+| `Retrying` | Live | 模型呼叫失敗、正要重試：原因和要等多久 | 6 |
+| `QuestionAsked` | Durable | 問題、選項，以及發起它的 tool call | 8 |
+| `QuestionAnswered` | Durable | 使用者的回答，或跳過 | 8 |
+| `SessionCreated` | Durable | 多了推理強度、模式；步驟 7 多了 `project`；步驟 8 多了從哪裡 fork 來 | 6 到 8 |
+| `UserMessage` | Durable | 從佇列來的多帶 `QueuedId`；步驟 8 多了圖片 | 6、8 |
+| `ModelChanged` | Durable | 多了推理強度 | 6 |
+| `AssistantMessage` | Durable | 推理區塊多帶一份看得懂的摘要 | 6 |
+| `ApprovalRequested` | Durable | 多了 `offers`：這次可以記住哪些規則 | 6 |
+| `ApprovalResolved` | Durable | 記下整個答案，包括要記住的規則和拒絕的說明 | 6 |
+| `Compacted` | Durable | 摘要，以及它涵蓋到哪一個 `seq` | 8 |
+
 `seq` 從 1 開始。`after: None` 表示從頭，`after: Some(n)` 表示從 n+1 開始。
 
 一個 turn 可能呼叫模型好幾次，每次產生一則回覆；一則回覆又可能因為重試而重來。所以 `AssistantDelta` 帶三個值：第幾則回覆、第幾次嘗試、這次嘗試裡的位移。重試時嘗試次數加一，位移從 0 重來；client 收到較新的嘗試，就丟掉這則回覆已經顯示的文字。
@@ -257,6 +408,7 @@ Loop 用到的事件：
 | `context.build` | 攔截 | `agent-default` | Session、agent、turn，以及要送給模型的訊息 |
 | `tool.before` | 攔截 | `tools-core` | 見 [Tool 核准](#tool-核准)的 `ToolBefore` |
 | `tool.after` | 通知 | `tools-core` | Session、agent、turn、呼叫和結果 |
+| `turn.end` | 通知 | `agent-default` | 步驟 7：session、agent、turn 和結果。[快照](workspace.md#快照)用它 |
 
 攔截事件被拒絕時，loop 依[拒絕的原因](runtime-core.md#事件)決定怎麼做：
 
@@ -278,7 +430,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
   - Turn 之間有插件載入或卸載時，新的 tool 清單照常生效，接受之前的推理失效。
 - Tool 的參數最多 64 層，超過就回錯誤的 `ToolResult`。由 `tools-core` 檢查，所以 tool 裡的呼叫也算。`session-sqlite` 拒絕超過 100 層的事件，因為 `serde_json` 寫得出來卻讀不回來。
 - 每個 turn 有自己的 cancellation token，tool 的 task 都掛在它底下。`cancel` 之後一定會寫入 `TurnEnded`。卸載 `agent-default` 時，turn 的 task 在[寬限時間](runtime-core.md#task-的取消)內寫入 `TurnEnded`；來不及寫的，由下次啟動時補上。
-- 一則回覆裡有多個 tool call 時，第一版依序執行，不並發。
+- 一則回覆裡有多個 tool call 時，第一版依序執行，不並發。步驟 8 起，宣告自己能並發的 tool 例外，見[子 agent](#子-agent)。
 - Tool 的輸出有大小上限，建議 64 KB。超過的部分截斷，完整輸出存成資料目錄下的檔案，`ToolResult` 裡留下輸出的 id。模型用 `tools-core` 內建的 `read_output` 讀回其餘的部分；它沒有副作用，只讀得到同一個 session 的輸出。
 - `tool-fs` 只能碰 session 的 `cwd` 底下的路徑，比對前先解析 symlink。mh 自己的設定、資料、state、cache 四個目錄一律拒絕，即使它們在 `cwd` 底下，因為裡面有登入憑證和遠端連線的 token。`tool-shell` 不受這些限制，所以它永遠要核准。
 - `tool-shell` 的 `shell` 用 `/bin/sh -c` 執行，stdin 是空的，stdout 和 stderr 走同一個 pipe。預設最多跑 120 秒，模型可以用 `timeout` 改，上限 3600 秒；時間到時已經有的輸出照樣回傳。
@@ -304,6 +456,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 | `SessionStore` | 寫入和讀取事件 log | `session-sqlite` |
 | `AgentRegistry` | 註冊和列出 agent 定義 | 由 `agent-default` 提供 |
 | `Approvals` | 寫入核准請求，等使用者回答 | 由 `agent-default` 提供 |
+| `Questions` | 步驟 8：寫入問題，等使用者回答，見[問使用者](#問使用者) | 由 `agent-default` 提供 |
 
 ## Tool
 
@@ -321,7 +474,7 @@ pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub parameters: serde_json::Value, // JSON Schema
-    pub side_effect: bool,
+    pub side_effect: bool, // 步驟 6 改成 `effect: Effect`，見「模式和記住的規則」
     pub run: Callback<(ToolCall, ToolCx), ToolOutput>,
 }
 
@@ -388,8 +541,217 @@ pub const APPROVAL_PRIORITY: i32 = 1000;
 - `approval-default` 用 `APPROVAL_PRIORITY` 監聽 `tool.before`，排在所有用預設優先權的 handler 後面。所以使用者看到的是其他 handler 改寫之後、真正會執行的呼叫。
 - 事件有副作用而且還沒核准時，`approval-default` 呼叫 `agent-default` 提供的 `Approvals::request` 並等結果。
 - `Approvals::request` 寫入 `ApprovalRequested`，等使用者透過 `respond` 回答，再寫入 `ApprovalResolved`。使用者核准就呼叫 `approve` 並回傳 `Continue`；拒絕就回傳 `Reject`。Turn 在有答案之前結束時，`request` 回傳錯誤，不是拒絕。
-- Auto mode 不內建。使用者寫一個插件，用預設的優先權監聽 `tool.before`，對自己放行的呼叫呼叫 `approve`，然後回傳 `Continue`。
+- 第一版的 auto mode 不內建。使用者寫一個插件，用預設的優先權監聽 `tool.before`，對自己放行的呼叫呼叫 `approve`，然後回傳 `Continue`。步驟 6 起 `approval-default` 自己有[模式和記住的規則](#模式和記住的規則)，這種插件照樣可以並存。
 - 其他 handler 照常執行。`approval-default` 看到已經核准、而且雜湊跟目前的呼叫相符，就不再詢問；雜湊對不上就當成還沒核准。
 - 整條 handler 跑完後，`tools-core` 檢查有副作用的呼叫：`approval` 必須是 `Approved`，而且雜湊跟最後的呼叫內容相符。對不上表示核准之後又有 handler 改寫了呼叫，這時拒絕執行。
 - 沒有載入任何核准插件時，結果是全部拒絕，不是全部放行。
 - Auto mode 插件可以用 Rust 或 TypeScript 寫，跟 `approval-default` 並存。
+
+### 模式和記住的規則
+
+步驟 6。主流的 app 讓使用者選一個模式，並且在核准時說「以後都可以」。mh 把這兩樣做成資料，判斷還是留給核准插件：
+
+- 模式和記住的規則由 `agent-default` 保存，帶在 `tool.before` 上。
+- 怎麼用它們由 `approval-default` 決定。換掉這個插件，就換掉了判斷的方式。
+
+```rust
+pub enum Mode {
+    Ask,         // 有副作用的呼叫都問；跟第一版一樣
+    AcceptEdits, // 只改 cwd 底下檔案的呼叫不問
+    Full,        // 都不問
+    Plan,        // 步驟 8：有副作用的呼叫全部拒絕
+}
+
+/// 取代 `ToolDef` 和 `ToolBefore` 的 `side_effect: bool`。
+pub enum Effect {
+    None,
+    Files, // 只改 session 的 cwd 底下的檔案，例如 write_file 和 edit_file
+    Any,   // 其他的，例如 shell
+}
+
+pub struct Rule {
+    pub tool: String,
+    /// 只有 `shell` 用：命令的開頭，例如 `cargo test`。
+    pub prefix: Option<String>,
+}
+
+pub enum Answer {
+    Approve { remember: Option<Remember> },
+    /// `note` 會交給模型，當成拒絕的理由。
+    Reject { note: Option<String> },
+}
+
+pub struct Remember {
+    pub rule: Rule,       // 要是請求的 `offers` 裡的一條
+    pub scope: RuleScope, // Session | Directory
+}
+
+pub struct ToolBefore {
+    // 原本的欄位，`side_effect` 換成 `effect`，再加上：
+    pub mode: Mode,
+    pub rules: Arc<[Rule]>, // 這個 session 和它的目錄記住的規則
+}
+```
+
+- 模式是 session 的狀態。`SessionOpts` 帶初始值，`set_mode` 寫入 `ModeChanged`。Turn 進行中也能改，下一個 `tool.before` 就用新的。
+- `Approvals::request` 多一個參數 `offers`：這次可以記住哪些規則。它由發問的插件決定，寫進 `ApprovalRequested`，UI 替每一條顯示一顆按鈕。
+- `approval-default` 給的 `offers`：`shell` 是命令的前兩個詞，其他的 tool 是 tool 本身，沒有 `prefix`。命令裡有 shell 的控制字元時不給。
+- 使用者回答時可以選一條規則和它的範圍，`ApprovalResolved` 記下整個答案。
+  - `Session`：只在這個 session 有效。它從 log 推導，不另外存。
+  - `Directory`：這個目錄之後的 session 也有效。它存在 agent 那台機器資料目錄的 `rules.json`，鍵是 session 的 `project`，步驟 7 之前就是 `cwd`。
+- `approval-default` 遇到有副作用、還沒核准的呼叫時，依序看：
+  1. 模式是 `Full`：核准。
+  2. 模式是 `AcceptEdits`，而且 `effect` 是 `Files`：核准。
+  3. 有一條規則相符：核准。
+  4. 其餘的照原本的流程詢問。
+- 規則相符的條件：tool 的名稱相同；有 `prefix` 時，命令要以它開頭，而且下一個字元是空白或命令的結尾。
+- 命令裡有 `;`、`&`、`|`、`` ` ``、`$(`、`<`、`>` 或換行時，規則一律不相符。不然 `cargo test; rm -rf ~` 會被 `cargo test` 放行。
+- 規則只看呼叫的內容，所以巢狀的呼叫也適用。核准之後又被改寫的呼叫，照樣由[雜湊](#tool-核准)擋下來。
+- `Reject` 的 `note` 寫進錯誤的 `ToolResult`，模型看得到使用者要它改成怎麼做。
+- `list_rules` 列出 `Directory` 範圍的規則，`remove_rule` 拿掉一條。視窗的 Permissions 那一頁用它們。
+- 沒有載入核准插件時仍然全部拒絕，模式是 `Full` 也一樣：核准的是插件，不是模式。
+- `Full` 模式下 `shell` 不再詢問，而它的環境變數裡可能有 API key，見[未決問題](decisions.md#未決問題)。
+- `cli-run` 的 y 和 n 對應到沒有 `remember` 的 `Approve` 和沒有 `note` 的 `Reject`。
+- JS 插件的 `sideEffect` 可以是 `true`、`false` 或 `"files"`，沒寫還是當成 `true`。`tool.before` 的事件多了 `mode` 和 `rules`。
+
+## Provider 和 API key
+
+步驟 6。視窗的 Models and accounts 那一頁要知道每個 provider 的狀態，也要能放進一把 key。
+
+```rust
+pub struct ProviderInfo {
+    pub id: ProviderId,
+    pub auth: AuthKind, // ApiKey | Siwc
+    pub key: KeySource, // Env | File | None；用 siwc 的 provider 是 None
+}
+```
+
+- `list_providers` 回傳 `llm-core` 的 provider 表裡的每一個。登入的狀態還是問 [`AuthService::status`](llm-auth.md#在-server-上登入)。
+- `set_api_key` 把 key 寫進那台機器設定目錄的 `keys/<provider>`，權限 `0600`；`None` 是刪掉這個檔案。Key 每次請求都重讀，所以不用重啟。
+- 環境變數裡有 key 時它優先，檔案裡的用不到。`list_providers` 說得出現在用的是哪一個。
+- 這兩個呼叫由 `agent-default` 轉給 `Llm`，跟 `list_models` 一樣，`Llm` 多兩個對應的方法。
+- Key 會經過遠端連線，所以 `rpc-server` 預設只接受從 loopback 來的 `set_api_key`，規則跟 [`import`](llm-auth.md#在-server-上登入) 一樣。
+- Key 不寫進 log，也不出現在任何回傳值裡。
+
+## 步驟 8 的能力
+
+這一節都排在步驟 8，還沒實作。
+
+### 圖片
+
+```rust
+pub struct Image {
+    pub media_type: String, // image/png、image/jpeg、image/gif、image/webp
+    pub data: String,       // base64
+}
+```
+
+- `UserInput` 多一個 `images`。圖片跟文字一起寫進 `UserMessage`，所以它也算在 `prompt` 的 4 MB 上限裡。
+- 只收圖片。其他的檔案用 `@` 給路徑，讓模型自己用 tool 讀。
+- `ModelInfo` 的 `images` 說模型收不收圖片，從模型清單的 `modalities.input` 來。不收時 `prompt` 回傳 `NoImages`，不寫任何事件。
+- Session 中途換到不收圖片的模型時，歷史裡的圖片換成一行說明再送出。
+- 排隊和插話的輸入也可以帶圖片。
+- 三種協定各怎麼送，見[圖片輸入的實驗](milestones.md#開工前的實驗)。
+
+### 問使用者
+
+```rust
+/// Local，由 agent-default 提供。形狀跟 Approvals 一樣。
+#[async_trait]
+pub trait Questions: Send + Sync {
+    /// 寫入 `QuestionAsked`，等使用者用 `answer` 回答，再寫入 `QuestionAnswered`。
+    async fn ask(&self, cx: &ToolCx, question: Question) -> Result<Reply>;
+}
+
+pub struct Question {
+    pub text: String,
+    pub options: Vec<QuestionOption>, // 可以是空的，那就只能打字回答
+    pub multiple: bool,
+}
+
+pub enum Reply {
+    Options(Vec<usize>),
+    Text(String),
+    Skipped, // 使用者讓 agent 自己決定
+}
+```
+
+- `tool-ask` 註冊 `ask_user`，沒有副作用。它呼叫 `Questions::ask`，把回答當成結果交給模型。
+- 等回答時 session 的狀態是 `WaitingAnswer`。
+- [不變式](#log-的不變式)多一條：每個 `QuestionAsked` 都有 `QuestionAnswered`。Turn 在有回答之前結束時補上 `Skipped`，`ask` 回傳錯誤。
+- `answer` 重送的規則跟 `respond` 一樣：回答相同就回傳成功，不同就回傳 `AlreadyResolved`。
+- `cli-run` 在 stdin 是 TTY 時印出問題和選項，再讀一行；不是 TTY 就回答 `Skipped`。
+
+### 計畫
+
+`tool-plan` 註冊兩個 tool，都沒有副作用：
+
+- `update_plan`：參數是整份清單，每一項有文字和狀態（待辦、進行中、完成）。UI 從最後一次呼叫的參數畫出目前的計畫，不需要新的事件。
+- `propose_plan`：參數是計畫的文字。它用 `Questions::ask` 問使用者接下來怎麼做，選項固定是三個：開始並且每次都問、開始並且不問檔案的修改、繼續計畫。
+
+計畫模式是第四種[模式](#模式和記住的規則) `Plan`：
+
+- 這個模式下 `approval-default` 拒絕所有有副作用的呼叫，理由寫明現在是計畫模式，模型才知道原因。
+- `tool-plan` 監聽 `context.build`，模式是 `Plan` 時在尾端加一段說明：先讀、先問，最後用 `propose_plan` 提出計畫。
+- 使用者選了開始，`tool-plan` 用 `set_mode` 把模式改成 `Ask` 或 `AcceptEdits`，再回傳結果。同一個 turn 接著做。
+- 計畫模式不是另一個 agent 定義。Session 屬於一個定義，換定義就要開新的 session，計畫讀到的東西帶不過去。
+
+### 子 agent
+
+- `tool-task` 註冊 `task`，參數是 agent 定義的 id 和交給它的文字。它照[多 agent](#多-agent) 的做法開一個子 session、`prompt`、等它的 `TurnEnded`，把最後一則回覆的文字當成結果。
+- `task` 的 `effect` 是 `None`。它自己不改東西，子 session 裡的呼叫各自走核准。
+- 它另外註冊一個 agent 定義 `explore`，只能用唯讀的 tool，給「找出某個東西在哪裡」這種工作。
+- 子 session 用父 session 的 `cwd` 和當時的模式。定義沒有指定模型時，也用父 session 的模型。
+- 子 session 裡呼叫 `task` 回傳錯誤，所以只有一層。
+- 子 session 的核准請求和問題寫在它自己的 log 裡。父 session 的 `state` 還是 `Running`，視窗要從子 session 看出有東西在等使用者。
+- Tool 可以宣告自己能並發：`ToolDef` 多一個 `concurrent`。一則回覆裡相鄰的、能並發的呼叫同時執行，其餘的還是照順序。`ToolResult` 照完成的順序寫入。第一個這樣宣告的是 `task`。
+
+### 搜尋的 tool
+
+- `tool-fs` 加 `grep`（用 regex 找內容）和 `glob`（用樣式找檔名）。兩個都沒有副作用，受到跟 `read_file` 一樣的[路徑限制](#預設的-agent-loop)。
+- 照 `.gitignore` 略過。結果太多時照 tool 輸出的上限截斷。
+
+### 指示檔
+
+- `agent-instructions` 監聽 `context.build`，把指示檔的內容放在訊息的最前面，是一則使用者訊息，不是 system prompt。
+- 讀的是 `AGENTS.md`：mh 設定目錄裡的一份，以及從 repo 的根目錄到 session 的 `cwd` 每一層的。不在 repo 裡時只讀 `cwd` 那一層。順序由外到內。
+- 每次 `context.build` 都重讀。檔案沒變時前綴一樣，prompt cache 照樣有效；檔案變了就失效一次。這是[改前面的代價](#預設的-agent-loop)，這裡接受。
+- 合計最多 64 KB（建議值），超過就截斷，並在尾端說明。
+- 它直接讀檔，不經過 `tool-fs`，因為設定目錄和 `cwd` 上層的目錄都在 `tool-fs` 的範圍之外。
+- 子 session 拿到同一份。
+
+### 壓縮
+
+- `Compacted` 帶兩樣東西：摘要，以及它涵蓋到哪一個 `seq`。Log 不刪也不改。
+- `agent-default` 從最後一筆 `Compacted` 開始組訊息：先是摘要，再是它之後的事件。更早的事件不送給模型，但訂閱的 client 照樣收得到，所以畫面上的歷史是完整的。
+- 涵蓋的範圍停在一筆 `ToolResult` 或 `TurnEnded` 之後，不會切在一則回覆和它的 tool 結果中間。
+- 摘要由一次模型呼叫產生，用 `agent-default` 設定的 `small_model`；沒有設就用 session 的模型。
+- 一次模型呼叫回報的 input 超過 context 上限的 80%（建議值）時，在下一次呼叫之前自動壓縮。
+- `compact` 是手動的入口。Session 正在跑 turn 時回傳 `SessionBusy`。
+- 壓縮之後，之前的推理區塊都不再送出。
+- 產生摘要的呼叫失敗時不寫 `Compacted`，turn 照常繼續。真的超過上限時，turn 因為 provider 的錯誤而失敗。
+
+### Fork
+
+- `fork_session` 開一個新的 session，把 `at` 之前的事件複製過去，包括 `at` 那一筆。`at` 不是 `TurnEnded` 時回傳錯誤。
+- 新 session 的 `SessionCreated` 記下它從哪個 session 的哪個 `seq` 來。複製的事件內容不變，`seq` 重新編。
+- 兩邊之後互不影響。還排著的輸入不複製。子 session 也不複製，複製過來的 `ChildSessionStarted` 指的還是原本那個。
+- `key` 讓重送的請求不會多出一個 session，跟 `create_session` 一樣。
+- 「改了再送」就是 fork：分叉在那一則訊息前面的 `TurnEnded`，再對新的 session `prompt`。mh 不截斷 log，原本的對話還在。
+- Fork 不動檔案。要連檔案一起回到那個時候，另外用[還原檔案](workspace.md#還原檔案)。
+- 複製過去的推理區塊照[原本的規則](llm-auth.md#llm-provider)送回。換了 session 之後 provider 還收不收，要實測。
+
+### 搜尋
+
+- `search` 在所有 session 的 `UserMessage` 和 `AssistantMessage` 的文字裡找，回傳 session、`seq` 和前後的一小段文字。結果由新到舊，一頁最多 50 筆（建議值）。
+- 索引是 `session-sqlite` 裡的全文索引，跟事件在同一個交易裡寫入。`SessionStore` 不認識事件的型別，所以 `NewEvent` 多一個欄位，由寫入的人交代哪一段文字要進索引。
+- 斷詞用 trigram（建議），因為預設的斷詞找不到中文句子中間的詞。
+- 舊的資料庫在升級時補建索引，照[版本](contracts.md#版本)的規則是一次 migration。
+- 刪掉的 session 從索引拿掉，封存的還找得到。
+
+### 標題
+
+- 第一個 turn 完成之後，`agent-default` 用 `small_model` 產生一個標題，寫入 `SessionRenamed`，來源記成模型。
+- 沒有設 `small_model` 時不做，標題還是第一則訊息的開頭。
+- 使用者改過名的 session 不再自動改。
+- 這次呼叫失敗就算了，不重試。

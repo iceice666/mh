@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mh settings, models and accounts</title>
+<!-- A mockup for plans/ui.md. Drawn for a window of 1440 by 900. -->
+<style>
+body{margin:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+input{font:inherit;color:inherit}
+::placeholder{color:#666666;opacity:1}
+svg{display:block;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+a{color:#0a0a0a}a:hover{color:#525252}
+</style>
+</head>
+<body>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: #ffffff; color: #0a0a0a; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; font-size: 13px; line-height: 1.5">
+
+<div style="min-height: 40px; flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 0 12px; background: #f8f8f8; border-bottom: 1px solid #e5e5e5">
+<div aria-hidden="true" style="display: flex; gap: 8px; width: 60px">
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #d4d4d4"></span>
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #d4d4d4"></span>
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #d4d4d4"></span>
+</div>
+<button style="display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: 6px; color: #525252"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"></path></svg>Back to sessions</button>
+<span style="flex: 1; font-weight: 600">Settings</span>
+<label style="display: flex; align-items: center; gap: 8px; width: 240px; height: 28px; padding: 0 10px; box-sizing: border-box; border: 1px solid #d4d4d4; border-radius: 6px; background: #ffffff; color: #666666"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg><input aria-label="Search settings" placeholder="Search settings" style="flex: 1; min-width: 0; border: 0; outline: 0; background: transparent"></label>
+</div>
+
+<div style="flex: 1; min-height: 0; display: flex; flex-wrap: wrap">
+<nav aria-label="Settings sections" style="flex: 0 0 240px; box-sizing: border-box; display: flex; flex-direction: column; gap: 16px; padding: 16px 8px; background: #fafafa; border-right: 1px solid #e5e5e5">
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="padding: 0 10px 4px; font-size: 11px; font-weight: 600; color: #666666">This window</div>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px">General</button>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px">Appearance</button>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px">Keyboard shortcuts</button>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px">Notifications</button>
+</div>
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="padding: 0 10px 4px; font-size: 11px; font-weight: 600; color: #666666">The agent</div>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px; background: #e5e5e5; font-weight: 600">Models and accounts</button>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px">Permissions</button>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px">Worktrees</button>
+<button style="height: 30px; padding: 0 10px; border-radius: 6px">Archived sessions</button>
+</div>
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="padding: 0 10px 4px; font-size: 11px; font-weight: 600; color: #666666">Machines</div>
+<button style="display: flex; align-items: center; height: 30px; padding: 0 10px; border-radius: 6px"><span style="flex: 1">Connections</span><span style="font-size: 11px; color: #666666">2 servers</span></button>
+</div>
+<span style="flex: 1"></span>
+<div style="padding: 0 10px 4px; font-size: 12px; color: #525252">Plugins and providers are set in the profile, <span style="font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace">desktop.toml</span>.</div>
+</nav>
+
+<main style="flex: 999 1 560px; min-width: 0; padding: 28px 40px 36px">
+<div style="max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px">
+<h1 style="flex: 1 1 240px; margin: 0; font-size: 22px; line-height: 1.3; font-weight: 600">Models and accounts</h1>
+<span style="font-size: 12px; color: #525252">On This Mac</span>
+</div>
+<div style="margin-top: -16px; color: #525252">Keys and sign-ins stay on the machine that runs the agent. This page shows the machine that the window is connected to.</div>
+
+<section style="display: flex; flex-direction: column; border: 1px solid #e5e5e5; border-radius: 10px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 48px; padding: 6px 16px; border-bottom: 1px solid #e5e5e5"><span style="flex: 1 1 260px; display: flex; flex-direction: column"><span style="font-weight: 500">Default model</span><span style="font-size: 12px; color: #525252">New sessions start with it. The window keeps your last choice.</span></span><button style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12px">openai/gpt-6-luna<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 48px; padding: 6px 16px"><span style="flex: 1 1 260px; display: flex; flex-direction: column"><span style="font-weight: 500">Reasoning effort</span><span style="font-size: 12px; color: #525252">Models without this setting ignore it.</span></span><div style="display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: #f0f0f0; font-size: 12px"><button style="height: 24px; padding: 0 10px; border-radius: 5px; color: #525252">Low</button><button style="height: 24px; padding: 0 10px; border-radius: 5px; background: #ffffff; font-weight: 600">Medium</button><button style="height: 24px; padding: 0 10px; border-radius: 5px; color: #525252">High</button></div></div>
+</section>
+
+<section style="display: flex; flex-direction: column; gap: 8px">
+<h2 style="margin: 0; font-size: 13px; font-weight: 600">Providers</h2>
+<div style="display: flex; flex-direction: column; border: 1px solid #e5e5e5; border-radius: 10px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 56px; padding: 8px 16px; border-bottom: 1px solid #e5e5e5"><span style="flex: 1 1 280px; display: flex; flex-direction: column"><span style="font-weight: 600">OpenAI</span><span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #525252"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" style="color: #166534"><path d="M20 6 9 17l-5-5"></path></svg>Signed in with ChatGPT · uses the allowance of the plan</span></span><button style="height: 28px; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px">Add an API key</button><button style="height: 28px; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px">Sign out</button></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 56px; padding: 8px 16px; border-bottom: 1px solid #e5e5e5"><span style="flex: 1 1 280px; display: flex; flex-direction: column"><span style="font-weight: 600">Anthropic</span><span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #525252"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" style="color: #166534"><path d="M20 6 9 17l-5-5"></path></svg>API key from the variable ANTHROPIC_API_KEY</span></span></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 56px; padding: 8px 16px; border-bottom: 1px solid #e5e5e5"><span style="flex: 1 1 280px; display: flex; flex-direction: column"><span style="font-weight: 600">OpenCode Go</span><span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #525252"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" style="color: #166534"><path d="M20 6 9 17l-5-5"></path></svg>API key in the file keys/opencode-go · model list from 09:12</span></span><button style="height: 28px; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px">Replace the key</button><button style="height: 28px; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px">Remove the key</button></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 56px; padding: 8px 16px"><span style="flex: 1 1 280px; display: flex; flex-direction: column"><span style="font-weight: 600">OpenCode Zen</span><span style="font-size: 12px; color: #92400e">No key. Its models are hidden in the picker.</span></span><button style="height: 28px; padding: 0 10px; border-radius: 6px; background: #0a0a0a; color: #fafafa; font-weight: 500">Add an API key</button></div>
+</div>
+</section>
+
+<section style="display: flex; flex-direction: column; gap: 8px">
+<div style="display: flex; align-items: center; gap: 12px"><h2 style="flex: 1; margin: 0; font-size: 13px; font-weight: 600">Models in the picker</h2><button style="font-size: 12px; color: #525252">Show all 58</button></div>
+<div style="display: flex; flex-direction: column; border: 1px solid #e5e5e5; border-radius: 10px; font-size: 12px">
+<label style="display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 0 16px; border-bottom: 1px solid #e5e5e5; cursor: pointer"><input type="checkbox" checked style="margin: 0; accent-color: #0a0a0a"><span style="flex: 1; min-width: 0; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace">openai/gpt-6-luna</span><span style="color: #525252">ChatGPT plan · Responses · effort</span></label>
+<label style="display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 0 16px; border-bottom: 1px solid #e5e5e5; cursor: pointer"><input type="checkbox" checked style="margin: 0; accent-color: #0a0a0a"><span style="flex: 1; min-width: 0; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace">anthropic/claude-haiku-5-5</span><span style="color: #525252">API key · Messages · images</span></label>
+<label style="display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 0 16px; border-bottom: 1px solid #e5e5e5; cursor: pointer"><input type="checkbox" checked style="margin: 0; accent-color: #0a0a0a"><span style="flex: 1; min-width: 0; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace">opencode-go/glm-5.3-flash</span><span style="color: #525252">API key · Chat Completions</span></label>
+<label style="display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 0 16px; cursor: pointer"><input type="checkbox" style="margin: 0; accent-color: #0a0a0a"><span style="flex: 1; min-width: 0; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace">opencode-go/qwen3.8-flash</span><span style="color: #525252">API key · Messages</span></label>
+</div>
+</section>
+</div>
+</main>
+</div>
+</div>
+</body>
+</html>

@@ -11,7 +11,7 @@
 | Rust 插件的載入方式 | 靜態連結，由 profile 選擇啟用 | 已定案 |
 | Runtime 的來源 | 自己寫 Cordis 模型的小子集，不依賴 cordis-rs | 已定案 |
 | 第一版的 primitive | provide、require、effect、spawn、on、emit、child | 已定案 |
-| 遠端邊界 | `AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed` | 已定案 |
+| 遠端邊界 | `AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`；步驟 7 再加兩個，見[重新設計 GUI 之後](#2026-12-30-重新設計-gui-之後) | 已定案 |
 | Session 儲存 | Append-only 事件 log，存 SQLite | 已定案 |
 | UI contract | 不露出任何 GUI 框架的型別 | 已定案 |
 | 第一版的畫面插件 | 只收 in-tree 的 Rust 插件 | 已定案 |
@@ -19,7 +19,7 @@
 | 遠端的 transport、編碼、認證 | WebSocket、JSON、bearer token | 已定案 |
 | LLM provider | OpenAI、Anthropic、OpenCode Zen、OpenCode Go；三種 API 協定 | 已定案 |
 | OpenAI 的認證 | API key 和 Sign in with ChatGPT 都支援 | 已定案 |
-| Tool 核准 | 預設只問有副作用的 tool；auto mode 由使用者自己的插件提供 | 已定案 |
+| Tool 核准 | 預設只問有副作用的 tool；步驟 6 起內建模式和記住的規則，見[重新設計 GUI 之後](#2026-12-30-重新設計-gui-之後) | 已定案 |
 | Agent 定義 | 由插件註冊 | 已定案 |
 | JS 插件的語言 | JavaScript 和 TypeScript | 已定案 |
 | TypeScript 轉譯器 | oxc | 已定案 |
@@ -87,7 +87,7 @@ Agent 這一層：
 | `AssistantDelta` 的識別 | 第幾則回覆、第幾次嘗試、位移 | 建議 |
 | Session 的建立和清單 | `create_session` 帶 `RequestKey`；`list_sessions` 分頁；`watch_sessions` 訂閱變更 | 建議 |
 | Session 的模型 | `SessionOpts.model` 和 `set_model`，優先於 agent 定義的模型 | 建議 |
-| Session 的標題 | 第一則 `UserMessage` 的開頭；第一版不能改名和刪除 | 建議 |
+| Session 的標題 | 第一則 `UserMessage` 的開頭；第一版不能改名和刪除，步驟 6 起可以 | 建議 |
 | 子 session 的範圍 | 屬於開出它的那個 turn；父 turn 結束後不能再 `prompt` | 建議 |
 | Agent 定義不在時的 `prompt` | 回傳 `AgentUnavailable`，不寫事件 | 建議 |
 | 推理區塊的重用 | Provider、模型、認證方式都相同才送回 | 建議 |
@@ -232,7 +232,7 @@ LLM：
 | 結束的順序 | `mh-cli` 先停用 `agent-default` 再 `shutdown`。協定和 tool 的插件不提供 Service，runtime 不知道要讓它們等 agent，進行中的 turn 會變成失敗而不是取消 | 建議 |
 | `tool-fs` 的 tool | `read_file`、`list_dir`、`write_file`、`edit_file`；`edit_file` 要換掉的文字必須剛好出現一次 | 建議 |
 | API key 的檔案 | 設定目錄下的 `keys/<provider>`，一個檔案一把 key | 建議 |
-| 用量的金額 | 還沒算，`cost` 是 `None` | 建議 |
+| 用量的金額 | 還沒算，`cost` 是 `None`；步驟 6 起用模型清單的價格算 | 建議 |
 | 內建的 `desktop` | 只列已經做好的插件；`anthropic` 等 `llm-anthropic-messages` 做好再加 | 建議 |
 
 ## 2026-12-30 做完步驟 2b 之後
@@ -304,6 +304,83 @@ LLM：
 | 挑工作目錄的方法 | `AgentService::list_directories`，由 agent 列出它那台機器的目錄 | 建議 |
 | `mh daemon` 帶進服務的環境變數 | 固定的幾個，不含 API key | 建議 |
 
+## 2026-12-30 重新設計 GUI 之後
+
+五個步驟做完之後，拿視窗跟主流的 coding agent 桌面 app 對照，把差距排成[步驟 6 到 8](milestones.md#6-視窗和對話)。對照的對象列在 [references.md](references.md)，畫面的 mockup 見 [ui.md](ui.md#視窗的版面)。
+
+下面這張表確認過了。其中兩列改掉了最上面那張表的選擇，改之前的內容在 git 歷史裡。
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| GUI 的標準 | 至少對齊主流的 coding agent 桌面 app | 已定案 |
+| 範圍 | 步驟 6 是視窗和對話，大多只動 UI 插件；步驟 7 是檔案、git 和終端機的 contract；步驟 8 是 agent 的能力 | 已定案 |
+| 遠端邊界 | 步驟 7 加兩個可遠端的 contract：`WorkspaceService` 和 `TerminalService`。原本是只開三條，而且不做遠端的檔案和終端機 | 已定案 |
+| 核准的模式和規則 | 仍然是插件，但內建：模式和記住的規則由 `approval-default` 判斷，`Answer` 多帶範圍和拒絕的說明。原本是 auto mode 由使用者自己的插件提供 | 已定案 |
+| Review 的資料來源 | 以 git 為主，不靠 `tool-fs` 在寫入前自己留的快照，因為 `shell` 改的檔案那樣抓不到 | 已定案 |
+| 一個視窗多台機器 | 一次看一台，在視窗裡切換；contract 不改 | 已定案 |
+| 主流有、但先不做的 | 內建瀏覽器、排程、分割檢視和多視窗、語音、手機遙控、PR 和 CI 的整合 | 已定案 |
+
+其餘是把上面的選擇寫進 spec 時加的，全部還沒確認。
+
+步驟 6，視窗和對話：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| Slot | 多一個 `settings`，放設定頁；`add_view` 多帶標題和圖示，分頁不再顯示插件名稱 | 建議 |
+| 視窗自己的設定和狀態 | 設定在設定目錄的 `window.toml`，狀態在 state 目錄的 `window.json`；都在 client 這一端 | 建議 |
+| 預設的模型、強度和模式 | 視窗記住上次選的，開新 session 時明確帶上；不寫回 agent 那一端的 profile | 建議 |
+| 改 agent 那一端的設定 | 不做通用的設定寫回。視窗能改的只有 API key 和記住的規則，各有自己的呼叫；其餘還是改 profile 再重啟 | 建議 |
+| Session 的改名、封存、刪除 | `rename_session`、`set_archived`、`delete_session`；前兩個寫事件，刪除把整份 log 拿掉 | 建議 |
+| 未讀 | Client 自己記每個 session 看到哪裡，不進 log | 建議 |
+| 排隊和插話 | 佇列在 agent 這一端，存在 log 裡；`prompt` 多一個參數，說 session 正在忙的時候怎麼辦 | 建議 |
+| Turn 取消或失敗時的佇列 | 排著的全部退回，不自動開下一個 turn | 建議 |
+| 模式 | `Ask`、`AcceptEdits`、`Full` 三種；是 session 的狀態，寫進 log，turn 進行中也能改 | 建議 |
+| 記住的規則 | Tool 的名稱，`shell` 另外可以有命令的開頭；範圍是這個 session 或這個目錄 | 建議 |
+| 規則存在哪裡 | `agent-default` 保存，帶在 `tool.before` 上；怎麼判斷留給核准插件 | 建議 |
+| `shell` 規則的比對 | 命令裡有 shell 的控制字元就不比對，照常詢問 | 建議 |
+| 副作用的種類 | `ToolDef` 的 `side_effect` 從 bool 改成三種：沒有、只改 `cwd` 底下的檔案、其他 | 建議 |
+| 推理強度 | Session 的選項，跟模型一起改；可選的等級從模型清單來 | 建議 |
+| 推理的顯示 | 協定插件另外交出一份看得懂的摘要；UI 不解讀原本的推理區塊 | 建議 |
+| API key 的管理 | `AgentService` 的 `list_providers` 和 `set_api_key`；預設只收 loopback 來的 | 建議 |
+| 系統通知 | `UiShell::alert`；視窗不在前景，或那個 session 不在畫面上才發 | 建議 |
+| 遠端協定的版本 | 改成 `2`，因為 `prompt` 和 `respond` 的參數變了 | 建議 |
+
+步驟 7，工作區和終端機：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| Contract 的切法 | 檔案和 git 合成 `WorkspaceService`，終端機是 `TerminalService` | 建議 |
+| 路徑的範圍 | 跟 `tool-fs` 一樣限制在 session 的 `cwd` 底下；檢查的程式搬到共用的 `crates/fs-confine` | 建議 |
+| git 的用法 | 呼叫那台機器上的 `git`，不連結函式庫 | 建議 |
+| 每個 turn 的快照 | 存在 mh 資料目錄裡的另一個 git 目錄，不動使用者的 `.git`；turn 裡第一個有副作用的呼叫之前才做 | 建議 |
+| Worktree 的位置 | `$XDG_DATA_HOME/mh-worktrees/`，在 mh 自己的四個目錄之外，所以 `tool-fs` 不用開例外 | 建議 |
+| 清單的分組 | `SessionOpts` 多一個 `project`；worktree 的 session 歸在原本的 repo 底下 | 建議 |
+| 終端機的串流 | 輸出沒有 `seq`；重新訂閱時先送一份畫面的快照 | 建議 |
+| 終端機的元件 | `alacritty_terminal` 解析，自己用 gpui 畫；PTY 用 `portable-pty` | 建議 |
+| 切換機器 | `rpc-client` 用 `remote.connections` 事件交出 local 的 `Connections`；清單存在 client。`desktop` 的 agent 在同一個 process，沒有切換 | 建議 |
+| RPC 的巨集 | 第四個可遠端的 contract 出現了，照[原本的規則](contracts.md#rpc-的巨集)寫 `#[service(remote)]` | 建議 |
+| 內建的 `server` 匯出什麼 | 兩個新的都列。能連上的人本來就能叫 agent 跑命令再自己核准，所以終端機沒有多給權限 | 建議 |
+
+步驟 8，agent 的能力：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 圖片 | `UserInput` 多帶圖片，存在 log 裡；只收圖片，不收其他種類的檔案 | 建議 |
+| `@` 檔案 | 只是文字裡的路徑，模型自己用 tool 讀；contract 不用改 | 建議 |
+| 問使用者 | Local contract `Questions`，形狀跟 `Approvals` 一樣；`ask_user` 由 `tool-ask` 提供 | 建議 |
+| 計畫模式 | 第四種模式 `Plan`，不是另一個 agent 定義，所以同一個 session 可以從計畫接著做 | 建議 |
+| 子 agent | `tool-task` 的 `task`；同一則回覆裡的 `task` 同時執行，其他 tool 維持依序 | 建議 |
+| 指示檔 | `agent-instructions` 監聽 `context.build`，把 `AGENTS.md` 放在訊息的最前面 | 建議 |
+| 壓縮 | `Compacted` 帶摘要；log 不刪，只改送給模型的範圍 | 建議 |
+| Fork | 把分叉點之前的事件複製到新的 session | 建議 |
+| 改掉之前的訊息 | 一律是 fork，不截斷 log | 建議 |
+| 還原檔案 | 用步驟 7 的快照；還原之前先記一個快照，所以還原本身可以復原 | 建議 |
+| 搜尋內容 | `session-sqlite` 的全文索引，`AgentService::search` | 建議 |
+| 標題 | 第一個 turn 結束後由 `small_model` 產生；改過名的不動 | 建議 |
+| 搜尋的 tool | `tool-fs` 加 `grep` 和 `glob` | 建議 |
+
+對照時看到、但沒有排進這三步的：MCP、web fetch、`shell` 的 sandbox、agent 留在背景的命令、釘選、把好幾台機器的 session 列在同一個清單。它們在[之後](milestones.md#之後)。
+
 ## 未決問題
 
 原本列的四個問題都有了建議的答案，在上面的表裡：
@@ -326,6 +403,15 @@ LLM：
 - [事件 log](milestones.md#sqlite-的事件-log-和檔案鎖的結果) 在斷電之後的狀態。實驗只 kill 了 process。
 
 「OpenCode Go 每個模型走哪種協定」已經有答案，在[模型清單](milestones.md#gateway-的模型清單)裡。
+
+步驟 6 到 8 還沒有答案的事：
+
+- `#[service(remote)]` 產生的程式放在哪個 crate。Contract 在 `crates/` 底下只能依賴 `mh-core`，而 stub 和 dispatcher 要用 `rpc-protocol` 的型別。
+- 模型清單的 `capabilities.effort_updates` 是 `false` 時，對話中途改強度會怎樣。
+- 直接連 OpenAI 和 Anthropic 時，推理強度的等級和價格從哪裡來。兩個 gateway 的清單有，這兩家沒有清單可讀。
+- `Full` 模式下 `shell` 不再詢問，而它的環境變數裡可能有 API key。上面「`shell` 的環境變數」那一列還是未定。
+- 同一台機器上開兩個視窗時，`window.toml` 和 `window.json` 是後寫的贏。夠不夠用還不知道。
+- 其餘的未知排成了[實驗](milestones.md#開工前的實驗)：系統通知、推理的強度和摘要、終端機的元件、影子 git 目錄的快照、圖片輸入。
 
 ## 建議值
 
@@ -363,3 +449,12 @@ LLM：
 | `ptc-quickjs` 的五個上限 | 見表 | [Programmatic tool calling](plugins.md#programmatic-tool-calling) |
 | `ptc-quickjs` 還沒結束的執行緒 | 最多 4 條 | [Programmatic tool calling](plugins.md#programmatic-tool-calling) |
 | 對話捲動和串流的 frame time | 第 95 百分位 16 毫秒 | [GUI 框架：gpui](ui.md#gui-框架gpui) |
+| 側欄和面板的大小 | 左 264、右 440、底部 280 像素；可以拖到 200 到 640 | [視窗的版面](ui.md#視窗的版面) |
+| 佇列的長度 | 最多 32 則 | [排隊和插話](agent.md#排隊和插話) |
+| 改名的長度 | 最多 200 個字 | [AgentService](agent.md#agentservice) |
+| `WorkspaceService` 讀一個檔案的上限 | 1 MB | [WorkspaceService](workspace.md#workspaceservice) |
+| `WorkspaceService` 一次列出的項目 | 2000 個 | [WorkspaceService](workspace.md#workspaceservice) |
+| `@` 找檔案的結果 | 最多 50 個 | [WorkspaceService](workspace.md#workspaceservice) |
+| 終端機留下的輸出 | 10,000 行 | [TerminalService](workspace.md#terminalservice) |
+| 自動壓縮的門檻 | Context 上限的 80% | [壓縮](agent.md#壓縮) |
+| 搜尋內容的結果 | 一頁 50 筆 | [搜尋](agent.md#搜尋) |

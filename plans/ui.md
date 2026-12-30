@@ -2,6 +2,8 @@
 
 GUI 也是插件：`ui-shell` 開視窗並管理 slot，其他 UI 插件把自己的貢獻放進 slot。Agent 端的插件碰不到 `ui-shell`，它們的 Command 和 StatusItem 透過 `UiRegistry` 送過來。UI contract 不含任何 GUI 框架的型別，gpui 的型別只出現在 `ui-native-api` 和名稱以 ui- 開頭的插件裡。
 
+步驟 4 做的是三個 slot 的骨架。[視窗的版面](#視窗的版面)到[步驟 6 到 8 的 UI 插件](#步驟-6-到-8-的-ui-插件)這四節是 [2026-12-30 重新設計](decisions.md#2026-12-30-重新設計-gui-之後)之後的規格，還沒實作；其餘各節裡標了步驟的句子也一樣。
+
 ## Slot
 
 ```text
@@ -11,10 +13,11 @@ window
 ├── workspace.tabs
 ├── sidebar.right
 ├── panel.bottom
-└── statusbar
+├── statusbar
+└── settings        （步驟 6）
 ```
 
-Slot 是一個 enum，第一版只有上面六個，插件不能宣告新的 slot。
+Slot 是一個 enum，第一版只有前六個，步驟 6 加上放設定頁的 `settings`。插件不能宣告新的 slot。
 
 ```rust
 /// 在 contracts/ui。給 client 端的插件加 Command 和 StatusItem。
@@ -149,9 +152,220 @@ pub enum DataContribution {
 - 核准請求顯示整份參數，按鈕是 Approve 和 Reject。
 - 回覆用 markdown 顯示。mh 沒有給 gpui HTTP client，所以回覆裡的遠端圖片不會被下載。這是故意的：模型可以把對話的內容放進圖片的網址。
 
-第一版只用到 `workspace.tabs`、`sidebar.left`、`statusbar` 三個 slot。其餘三個有定義，但沒有插件往裡面放東西。終端機和檔案樹的插件不在第一版，本機和遠端都一樣。
+第一版只用到 `workspace.tabs`、`sidebar.left`、`statusbar` 三個 slot。其餘三個有定義，但沒有插件往裡面放東西。終端機和檔案樹的插件不在第一版，本機和遠端都一樣；它們排在步驟 7。
 
 串流對話、markdown、diff 和終端機一律是原生元件。之後即使有描述式 UI，這四樣也不改。
+
+## 視窗的版面
+
+步驟 6 把視窗排成主流的樣子：三欄加一條底部面板，用的就是原本的六個 slot。
+
+Mockup 在 [`mockups/`](mockups/)，每張有一個可以直接用瀏覽器打開的 HTML 和一張截圖。上面的文字和數字只是示意；跟這份 spec 不一樣的地方以 spec 為準。
+
+| Mockup | 截圖 | 畫的是什麼 |
+| --- | --- | --- |
+| [main.html](mockups/main.html) | [main.png](mockups/main.png) | 主視窗：一個正在等核准的 session，右邊開著 Review |
+| [new-session.html](mockups/new-session.html) | [new-session.png](mockups/new-session.png) | 新的 session：選機器、目錄、分支和 worktree |
+| [transcript-states.html](mockups/transcript-states.html) | [transcript-states.png](mockups/transcript-states.png) | 對話裡的各種列：tool、核准、問題、計畫、子 session、失敗、turn 的結尾 |
+| [settings.html](mockups/settings.html) | [settings.png](mockups/settings.png) | 設定的 Models and accounts 那一頁 |
+
+![主視窗](mockups/main.png)
+
+| Slot | 內容 | 插件 | 步驟 |
+| --- | --- | --- | --- |
+| `titlebar` | 側欄和面板的開關 | `ui-shell` | 6 |
+| `titlebar` | Session 的標題，點了改名 | `ui-sessions` | 6 |
+| `titlebar` | 分支和 worktree | `ui-review` | 7 |
+| `sidebar.left` | Session 清單、搜尋、設定的入口 | `ui-sessions` | 6 |
+| `workspace.tabs` | 對話和輸入框 | `ui-chat` | 6 |
+| `sidebar.right` | Review：修改過的檔案和 diff | `ui-review` | 7 |
+| `sidebar.right` | Files：檔案樹和檔案的內容 | `ui-files` | 7 |
+| `sidebar.right` | Tasks：計畫和子 agent | `ui-tasks` | 8 |
+| `panel.bottom` | 終端機 | `ui-terminal` | 7 |
+| `statusbar` | 連線、session 的狀態、模型、context、花費，以及插件的 StatusItem | `ui-status` | 6 |
+| `settings` | 設定頁，見[視窗的設定和狀態](#視窗的設定和狀態) | 好幾個 | 6 |
+
+- `sidebar.left`、`sidebar.right` 和 `panel.bottom` 可以收合，也可以拖邊界改大小。預設是左 264、右 440、底部 280 像素，可以拖到 200 到 640（建議值）。
+- 一個 slot 有好幾個 view 時顯示成分頁，`workspace.tabs`、`sidebar.right` 和 `panel.bottom` 都一樣。沒有 view 的 slot 不佔位置，它的開關也不顯示。
+- 收合的狀態、大小和選中的分頁存在[視窗的狀態](#視窗的設定和狀態)裡。
+- `ui-shell` 替每個可以收合的 slot 註冊一個 Command，預設的快捷鍵是 `secondary-b`（左）、`secondary-alt-b`（右）和 `secondary-j`（底部）。
+- 視窗太窄時先收右側欄，再收左側欄。
+- 版面用 GPUI Kit 的 `resizable` 和分頁元件，不自己寫。
+
+分頁要有標題，所以 `add_view` 多一個參數。原本分頁上顯示的是插件的名稱。
+
+```rust
+/// 在 ui-native-api。
+pub struct ViewInfo {
+    /// 穩定的名稱，例如 `review`。別的插件用它叫出這個 view。
+    pub name: String,
+    /// 分頁上和設定頁的導覽裡顯示的文字。
+    pub title: String,
+    pub icon: Option<IconName>,
+    /// 只有 `settings` 用：這一頁歸在哪一組。
+    pub group: Option<String>,
+}
+
+fn add_view(&self, ctx: &Context, slot: Slot, info: ViewInfo, view: ViewFactory)
+    -> Result<ContributionId>;
+```
+
+UI 插件互相不認識，要配合時透過 `UiShell`：
+
+```rust
+/// 加在 UiShell 上。
+/// 把 `name` 這個 view 所在的側欄或面板打開，切到它那一頁。沒有這個 view 時什麼都不做。
+fn reveal(&self, name: &str);
+/// 把一段內容交給輸入框，附在 `session` 的下一則訊息上。
+fn insert(&self, session: Option<SessionId>, item: Insert);
+fn inserts(&self) -> broadcast::Receiver<(Option<SessionId>, Insert)>;
+
+pub enum Insert {
+    Text(String),
+    /// 步驟 7：一個檔案的路徑。
+    File(PathBuf),
+    /// 步驟 7：Review 裡對某幾行的留言。
+    Comment { path: PathBuf, lines: (u32, u32), text: String },
+}
+```
+
+- `ui-chat` 的「Review changes」呼叫 `reveal("review")`，不用知道 `ui-review` 有沒有載入。
+- `ui-review` 的留言、`ui-files` 的「加到對話」和 `ui-terminal` 選取的文字都走 `insert`。`ui-chat` 把它們顯示成輸入框上的小卡片，送出時轉成文字。
+
+## 視窗的設定和狀態
+
+視窗自己的東西放在兩個檔案裡。它們都在 client 這一端，跟 agent 在哪一台機器無關。
+
+| 檔案 | 內容 | 誰寫 |
+| --- | --- | --- |
+| 設定目錄的 `window.toml` | 外觀、快捷鍵、通知、模型選單要列哪些模型 | 設定頁；也可以用手改 |
+| State 目錄的 `window.json` | 版面、每個 session 的草稿和看到哪裡、上次選的模型、強度和模式、最近用過的目錄 | `ui-shell` |
+
+```rust
+/// 加在 UiShell 上。
+/// `window.toml` 的內容。設定頁改了之後會收到新的值。
+fn prefs(&self) -> watch::Receiver<Prefs>;
+/// `window.json` 裡 `key` 這一塊。一個插件用一個 key。
+fn state(&self, key: &str) -> Option<serde_json::Value>;
+fn set_state(&self, key: &str, value: serde_json::Value);
+```
+
+- `window.toml` 裡不認識的欄位是錯誤，跟 [profile](profiles.md) 一樣。但它讀不了時視窗照常打開，用預設值，並顯示錯在哪一行，因為這個檔案是設定頁寫的。
+- `window.json` 讀不了就當成沒有。寫入是原子性的，內容變了之後等 1 秒才寫（建議值）。
+- 同一台機器開兩個視窗時，兩個檔案都是後寫的贏。
+- 預設的模型、推理強度和模式不是 agent 那一端的設定。視窗記住上次選的，開新 session 時明確帶在 `SessionOpts` 上。`mh run` 還是用 profile 的 `default_model`。
+- 外觀有跟著系統、淺色和深色三種，預設跟著系統。
+- 改快捷鍵要一個穩定的名稱，所以 `Command` 多一個 `name`。`window.toml` 的 `[shortcuts]` 用它當 key；沒有 `name` 的 Command 不能改鍵。使用者設的快捷鍵優先於[衝突的規則](#slot)。
+- Agent 那一端的設定，視窗能改的只有兩樣：[API key](agent.md#provider-和-api-key) 和[記住的核准規則](agent.md#模式和記住的規則)，各有自己的呼叫。其餘的，例如插件清單、provider 和各種上限，還是改 profile 再重啟。mh 不做通用的設定寫回，因為插件的設定是[建構時拿到的](profiles.md)。
+
+設定頁是 `settings` 這個 slot 裡的 view，一頁一個。`ui-shell` 畫外框：返回、搜尋，以及照 `group` 分組的導覽。打開設定時它蓋住其他六個 slot，快捷鍵是 `secondary-,`。
+
+| 頁 | 插件 | 內容 | 步驟 |
+| --- | --- | --- | --- |
+| General | `ui-shell` | 啟動時要不要回到上次的 session；turn 進行中 Enter 是排隊還是插話 | 6 |
+| Appearance | `ui-shell` | 主題、字的大小 | 6 |
+| Keyboard shortcuts | `ui-shell` | 列出有 `name` 的 Command，可以搜尋和改鍵，標出衝突 | 6 |
+| Notifications | `ui-shell` | 哪幾種事件要發[系統通知](#系統通知) | 6 |
+| Models and accounts | `ui-auth` | 新 session 的模型和強度、每個 provider 的狀態、登入和登出、API key，以及模型選單要列哪些模型 | 6 |
+| Permissions | `ui-chat` | 新 session 的模式、記住的規則 | 6 |
+| Archived sessions | `ui-sessions` | 列出、還原、刪除 | 6 |
+| Connections | `ui-status` | 存下來的 server：新增、移除、切換 | 7 |
+| Worktrees | `ui-review` | 列出 mh 開的 worktree，移除用不到的 | 7 |
+
+- 設定頁用 GPUI Kit 的 `setting` 元件。搜尋比對頁的標題和每一項的標籤。
+- 頁是哪個插件的，就跟著那個插件。Profile 拿掉 `ui-auth` 時沒有 Models and accounts 這一頁，API key 就只能放進檔案。
+- 停用和啟用插件還是 [`host-admin`](plugins.md#rust-插件) 的 Command，沒有自己的一頁。
+
+## 系統通知
+
+```rust
+/// 加在 UiShell 上。
+fn alert(&self, alert: Alert);
+
+pub struct Alert {
+    pub kind: AlertKind, // NeedsYou | Done | Failed
+    pub session: SessionId,
+    pub title: String,
+    pub body: String,
+}
+```
+
+- `ui-shell` 看情況處理一則 `Alert`：視窗不在前景時發系統通知；視窗在前景、但 `session` 不是正在看的那一個時，用視窗裡的通知；正在看那個 session 時什麼都不做。
+- 點了系統通知，視窗回到前面並顯示那個 session。
+- 發出 `Alert` 的是 `ui-sessions`。它用 `watch_sessions` 看得到每個 session 的狀態：開始等核准、turn 完成、turn 失敗。子 session 完成時不通知。
+- 標題是 session 的標題，內文只說發生了什麼事，不帶對話的內容，因為通知會出現在鎖定畫面上。
+- 每一種都可以在設定頁關掉。
+- 沒有打包成 app 的 binary 在 macOS 上發不發得出通知還不知道，見[實驗](milestones.md#開工前的實驗)。發不出來時退回視窗裡的通知，不是錯誤。
+
+## 步驟 6 到 8 的 UI 插件
+
+| 插件 | Slot | 內容 | 步驟 |
+| --- | --- | --- | --- |
+| `ui-sessions` | `sidebar.left`、`titlebar` | 分組的 session 清單、搜尋、改名、封存、刪除、系統通知 | 6 |
+| `ui-chat` | `workspace.tabs` | 對話的各種列、核准卡片、輸入框和佇列 | 6 |
+| `ui-status` | `statusbar` | 多了 session 的狀態和花費 | 6 |
+| `ui-auth` | `settings` | Models and accounts 那一頁 | 6 |
+| `ui-review` | `sidebar.right`、`titlebar` | 修改過的檔案、diff、留言、還原、commit | 7 |
+| `ui-files` | `sidebar.right` | 檔案樹和唯讀的檔案內容 | 7 |
+| `ui-terminal` | `panel.bottom` | Agent 那台機器上的終端機 | 7 |
+| `ui-tasks` | `sidebar.right` | 目前的計畫、子 session | 8 |
+
+`ui-sessions`：
+
+- 清單照 `cwd` 分組，步驟 7 起照 [`project`](agent.md#agentservice)。組的標題是目錄的名稱，可以收合；組照裡面最新的 session 排。
+- 每一列有標題、狀態和時間。狀態只顯示最要緊的一個，順序是：等你回答、執行中、上一個 turn 失敗、未讀。
+- 清單上面有三個篩選：全部、等你回答、執行中。
+- 清單照最後一個 turn 的時間排。改名和封存不會讓 session 跳到最上面。
+- 未讀是視窗自己記的：每個 session 看到的最後一個 `seq` 存在[視窗的狀態](#視窗的設定和狀態)裡。Session 不在畫面上時 turn 結束了，就是未讀。
+- 子 session 縮排在父 session 底下，父 turn 結束後收起來。
+- 搜尋比對標題和目錄，快捷鍵是 `secondary-k`。步驟 8 加上[對話的內容](agent.md#搜尋)。
+- 右鍵選單有改名、封存、刪除和複製 id。刪除要再確認一次。
+- 封存的 session 不在清單裡。清單最底下有一列說封存了幾個，點了打開設定的 Archived sessions 那一頁。
+- 新的 session 的快捷鍵是 `secondary-n`。
+- 步驟 7 起，清單底下顯示[現在連的是哪一台機器](remote.md#切換機器)，點了可以切換。
+
+`ui-chat` 的對話：
+
+- 使用者的訊息是一個泡泡，滑過去有複製。步驟 8 加上「改了再送」、「從這裡 fork」和「把檔案還原到這裡」，見 [Fork](agent.md#fork) 和[還原檔案](workspace.md#還原檔案)。
+- 推理顯示成一列「Thought for 6s」，點開是[摘要](llm-auth.md#推理的強度和顯示)。沒有摘要的只顯示時間。時間從事件的 [`at`](agent.md#session-事件) 算。
+- 內建的 tool 各有自己的畫法，其餘的用通用的卡片：名稱、參數、輸出。
+  - `read_file`、`list_dir` 和 `read_output` 是一行。
+  - 連續的、沒有副作用的呼叫收成一行摘要，例如「讀了 5 個檔案」，點開才列出每一個。
+  - `write_file` 和 `edit_file` 顯示檔名和增減的行數，展開是 diff。Diff 從呼叫的參數算，所以沒有行號。
+  - `shell` 顯示命令、執行中輸出的最後幾行、結束的狀態和花的時間。
+  - `run_script` 顯示腳本和結果，裡面的核准請求照樣顯示成卡片。
+- 核准卡片照 tool 問不同的問題，例如「Run this command?」和「Edit this file?」，內容是命令或 diff，其他的 tool 顯示整份參數。按鈕是 Allow once、請求裡[每一條可以記住的規則](agent.md#模式和記住的規則)各一顆、Deny。記住的那一顆可以選範圍是這個 session 還是這個目錄。另有一個欄位寫「改成怎麼做」，送出就是附說明的拒絕。Enter 是 Allow once，Esc 是 Deny。巢狀的呼叫標出是哪個 tool 發起的。
+- 模型呼叫重試時顯示原因和要等多久，重試成功後這一列消失。
+- Turn 的結尾有一列：花的時間、token、金額、複製回覆。失敗的 turn 顯示原因。步驟 7 加上改了幾個檔案和打開 Review 的按鈕，步驟 8 加上復原這個 turn 改的檔案。
+- 模型改了、歷史被壓縮了（步驟 8），各是一條分隔線。
+- 子 session 是一張卡片：標題、狀態，以及打開它的按鈕。
+- Diff 用 GPUI Kit 的 `diff` 元件。
+
+`ui-chat` 的輸入框：
+
+- 沒有 turn 在跑時，Enter 送出。Turn 進行中，Enter 是[排隊](agent.md#排隊和插話)，`secondary-enter` 是插話；哪一個是 Enter 可以在設定頁對調。
+- 排著的訊息列在輸入框上面。每一則可以移除、拿回輸入框修改，或改成插話。
+- Turn 被取消或失敗時，退回的訊息回到輸入框，接在草稿後面。
+- 輸入框是空的時，上下鍵叫出這個 session 送過的訊息。
+- 打 `/` 列出 Command，跟 `secondary-shift-p` 是同一份清單。
+- 輸入框底下有一排：agent 定義、模型和推理強度、[模式](agent.md#模式和記住的規則)、context 用了多少、Stop 或 Send。Agent 定義只有新的 session 可以改。
+- 模型選單可以搜尋，照 provider 分組，最近用過的排在最上面。設定頁可以隱藏用不到的模型。不能調強度的模型不顯示強度。
+- 新的 session 是一個置中的大輸入框，底下選目錄，選法跟[第一版](#第一版的-ui-插件)一樣。步驟 7 加上機器、分支和「開一個新的 worktree」。
+- 步驟 7：打 `@` 列出[名稱相符的檔案](workspace.md#workspaceservice)，選了之後在文字裡留下路徑。
+- 步驟 8：可以貼上或拖進[圖片](agent.md#圖片)。模型不收圖片時，送出之前就說明。
+- 步驟 8：`ask_user` 的[問題](agent.md#問使用者)顯示成卡片，用 GPUI Kit 的 `questionnaire`；計畫提出來時的卡片讓使用者選接下來的模式。
+
+`ui-status`：
+
+- 多了目前這個 session 的狀態，例如「等核准 0:42」，以及這個 session 到目前為止的花費。金額算不出來時不顯示。
+- 步驟 7 起，[連線的清單](remote.md#切換機器)也是它管，因為它本來就只依賴 `contracts/remote`。
+
+`ui-review`、`ui-files` 和 `ui-terminal` 的行為跟著它們的 contract，寫在 [workspace.md](workspace.md)。
+
+`ui-tasks`：
+
+- 上半是目前的[計畫](agent.md#計畫)：每一項和它的狀態，跟著模型的更新變。
+- 下半是這個 session 開過的子 session：標題、狀態、花的時間，點了打開。
 
 ## GUI 框架：gpui
 
@@ -184,3 +398,5 @@ GUI 用 gpui，從 crates.io 上的 0.3.0 開始。
 - 描述式 UI：一份固定的元件 catalog，JS 插件只能用 catalog 裡的元件組畫面。
 - TUI 和 Web 前端。
 - 讓插件宣告自己的 slot，例如檔案樹的右鍵選單。
+- 主流有、但[決定先不做](decisions.md#2026-12-30-重新設計-gui-之後)的：內建瀏覽器、分割檢視和多視窗、語音輸入、手機遙控、PR 和 CI 的畫面。
+- 釘選 session、把好幾台機器的 session 列在同一個清單、分 session 的 StatusItem。

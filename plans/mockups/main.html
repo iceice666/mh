@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mh main window with a running session</title>
+<!-- A mockup for plans/ui.md. Drawn for a window of 1440 by 940. -->
+<style>
+body{margin:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+input,textarea{font:inherit;color:inherit}
+::placeholder{color:#666666;opacity:1}
+svg{display:block;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+a{color:#0a0a0a}a:hover{color:#525252}
+</style>
+</head>
+<body>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: #ffffff; color: #0a0a0a; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; font-size: 13px; line-height: 1.5">
+
+<div style="min-height: 40px; flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 0 12px; background: #f8f8f8; border-bottom: 1px solid #e5e5e5">
+<div aria-hidden="true" style="display: flex; gap: 8px; width: 60px">
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #d4d4d4"></span>
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #d4d4d4"></span>
+<span style="width: 12px; height: 12px; border-radius: 50%; background: #d4d4d4"></span>
+</div>
+<button aria-label="Hide sidebar" style="display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 6px; color: #525252"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path></svg></button>
+<div style="display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0">
+<span style="color: #666666">mh</span>
+<span aria-hidden="true" style="color: #a3a3a3">/</span>
+<button style="display: flex; align-items: center; gap: 4px; font-weight: 600">Add session rename and delete<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+</div>
+<button style="display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border: 1px solid #e5e5e5; border-radius: 6px; background: #ffffff; font-size: 12px"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v12"></path><circle cx="18" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><path d="M18 9a9 9 0 0 1-9 9"></path></svg>mh/rename-sessions<span style="color: #666666">worktree</span></button>
+<div style="display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: #ececec">
+<button style="display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 5px; background: #ffffff; font-size: 12px; font-weight: 500">Review<span style="color: #166534">+86</span><span style="color: #b91c1c">−12</span></button>
+<button style="display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 5px; font-size: 12px; color: #525252">Terminal</button>
+<button style="display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 5px; font-size: 12px; color: #525252">Files</button>
+</div>
+</div>
+
+<div style="flex: 1; min-height: 0; display: flex; flex-wrap: wrap">
+
+<nav aria-label="Sessions" style="flex: 0 0 264px; box-sizing: border-box; display: flex; flex-direction: column; background: #fafafa; border-right: 1px solid #e5e5e5">
+<div style="display: flex; flex-direction: column; gap: 8px; padding: 12px">
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px; background: #ffffff; font-weight: 500"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg><span style="flex: 1">New session</span><span style="font-size: 11px; color: #666666">⌘N</span></button>
+<label style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-radius: 6px; background: #efefef; color: #666666"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg><input aria-label="Search sessions" placeholder="Search sessions" style="flex: 1; min-width: 0; border: 0; outline: 0; background: transparent"><span style="font-size: 11px">⌘K</span></label>
+<div style="display: flex; gap: 4px; font-size: 12px">
+<button style="height: 24px; padding: 0 8px; border-radius: 12px; background: #0a0a0a; color: #fafafa">All</button>
+<button style="height: 24px; padding: 0 8px; border-radius: 12px; border: 1px solid #d4d4d4; color: #404040">Needs you · 1</button>
+<button style="height: 24px; padding: 0 8px; border-radius: 12px; border: 1px solid #d4d4d4; color: #404040">Running · 1</button>
+</div>
+</div>
+
+<div style="flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 4px 8px">
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 6px; font-size: 12px; color: #666666">
+<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+<span style="flex: 1; font-weight: 600">mh</span>
+<span>~/code/mh</span>
+<button aria-label="New session in mh" style="display: flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 4px"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></button>
+</div>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px; background: #e5e5e5">
+<span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 50%; background: #d97706; flex: none"></span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500">Add session rename and delete</span>
+<span style="font-size: 11px; color: #92400e; font-weight: 600">Approve</span>
+</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px">
+<svg width="10" height="10" viewBox="0 0 24 24" aria-hidden="true" style="color: #2563eb; stroke-width: 3; margin: 0 -1px"><path d="M12 3a9 9 0 1 0 9 9"></path></svg>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Port tool-fs tests to Linux CI</span>
+<span style="font-size: 11px; color: #666666">2m</span>
+</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px 0 26px; border-radius: 6px; color: #404040">
+<svg width="10" height="10" viewBox="0 0 24 24" aria-hidden="true" style="color: #2563eb; stroke-width: 3; margin: 0 -1px"><path d="M12 3a9 9 0 1 0 9 9"></path></svg>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px">explore · find openat2 call sites</span>
+</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px">
+<span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 50%; background: #2563eb; flex: none"></span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600">Explain the approval digest check</span>
+<span style="font-size: 11px; color: #666666">14m</span>
+</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px">
+<span aria-hidden="true" style="width: 8px; flex: none"></span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Profile errors for nested tables</span>
+<span style="font-size: 11px; color: #666666">3h</span>
+</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px">
+<svg width="10" height="10" viewBox="0 0 24 24" aria-hidden="true" style="color: #b91c1c; stroke-width: 3; margin: 0 -1px"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Bump gpui to the next release</span>
+<span style="font-size: 11px; color: #b91c1c">Failed</span>
+</button>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 1px">
+<div style="display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 6px; font-size: 12px; color: #666666">
+<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+<span style="flex: 1; font-weight: 600">dotfiles</span>
+<span>~/dotfiles</span>
+<button aria-label="New session in dotfiles" style="display: flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 4px"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></button>
+</div>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px">
+<span aria-hidden="true" style="width: 8px; flex: none"></span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Show the stash count in the prompt</span>
+<span style="font-size: 11px; color: #666666">2d</span>
+</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px">
+<span aria-hidden="true" style="width: 8px; flex: none"></span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Update the flake inputs</span>
+<span style="font-size: 11px; color: #666666">5d</span>
+</button>
+</div>
+<button style="height: 26px; padding: 0 8px; font-size: 12px; color: #666666">Archived · 23</button>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 2px; padding: 8px; border-top: 1px solid #e5e5e5">
+<button style="display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 8px; border-radius: 6px">
+<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>
+<span style="flex: 1; display: flex; flex-direction: column; line-height: 1.25"><span style="font-weight: 500">This Mac</span><span style="font-size: 11px; color: #666666">Local agent · 2 servers saved</span></span>
+<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" style="color: #666666"><path d="m8 9 4-4 4 4M8 15l4 4 4-4"></path></svg>
+</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px">
+<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h12M19 6h2M3 12h4M11 12h10M3 18h10M17 18h4"></path><circle cx="17" cy="6" r="2"></circle><circle cx="9" cy="12" r="2"></circle><circle cx="15" cy="18" r="2"></circle></svg>
+<span style="flex: 1">Settings</span>
+<span style="font-size: 11px; color: #666666">⌘,</span>
+</button>
+</div>
+</nav>
+
+<main style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column">
+<div style="flex: 1; width: 100%; max-width: 720px; margin: 0 auto; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; padding: 20px 28px 12px; font-size: 14px">
+
+<div style="display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; border-radius: 10px; background: #f5f5f5">
+<div>Sessions can't be renamed or deleted yet. Add both to AgentService, keep the log append-only, and wire them into the session list.</div>
+<div style="display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px">
+<span style="display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 1px solid #d4d4d4; border-radius: 6px; background: #ffffff"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"></path></svg>contracts/agent/src/lib.rs</span>
+<span style="display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 1px solid #d4d4d4; border-radius: 6px; background: #ffffff"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="m3 16 5-5 4 4 3-3 6 6"></path></svg>sidebar-sketch.png</span>
+</div>
+</div>
+
+<button style="display: flex; align-items: center; gap: 6px; font-size: 13px; color: #666666"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>Thought for 6s · read 5 files · searched twice</button>
+
+<div>The title comes from the first user message, so a rename needs its own durable event. I'll add <code style="font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12.5px; padding: 1px 4px; border-radius: 4px; background: #f0f0f0">SessionRenamed</code> and <code style="font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12.5px; padding: 1px 4px; border-radius: 4px; background: #f0f0f0">SessionDeleted</code>, then expose both calls on the service.</div>
+
+<div style="display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid #e5e5e5; border-radius: 8px; font-size: 13px">
+<div style="display: flex; align-items: center; gap: 8px; font-weight: 600"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 2 2 4-4M3 17l2 2 4-4M13 7h8M13 17h8"></path></svg><span style="flex: 1">Plan</span><span style="font-weight: 400; color: #666666">2 of 4</span></div>
+<div style="display: flex; align-items: center; gap: 8px; color: #666666"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" style="color: #166534"><path d="M20 6 9 17l-5-5"></path></svg>Add the two events to the session log</div>
+<div style="display: flex; align-items: center; gap: 8px; color: #666666"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" style="color: #166534"><path d="M20 6 9 17l-5-5"></path></svg>Add rename_session and delete_session to AgentService</div>
+<div style="display: flex; align-items: center; gap: 8px; font-weight: 500"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" style="color: #2563eb"><path d="M12 3a9 9 0 1 0 9 9"></path></svg>Run the contract tests</div>
+<div style="display: flex; align-items: center; gap: 8px"><span aria-hidden="true" style="width: 11px; height: 11px; margin: 0 1px; border: 1.5px solid #a3a3a3; border-radius: 50%; box-sizing: border-box"></span>Update the session list and its menu</div>
+</div>
+
+<div style="border: 1px solid #e5e5e5; border-radius: 8px; overflow: hidden; font-size: 13px">
+<div style="display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; background: #fafafa; border-bottom: 1px solid #e5e5e5"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"></path></svg><span style="font-weight: 500">Edited</span><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12px">contracts/agent/src/event.rs</span><span style="color: #166534">+9</span><span style="color: #b91c1c">−0</span></div>
+<div style="font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12px; line-height: 20px">
+<div style="display: flex"><span style="width: 40px; padding-right: 10px; text-align: right; color: #666666; flex: none">30</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">  ModelChanged { model: Option&lt;ModelId&gt; },</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 40px; padding-right: 10px; text-align: right; color: #666666; flex: none">31</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ SessionRenamed { title: String },</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 40px; padding-right: 10px; text-align: right; color: #666666; flex: none">32</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ SessionDeleted {},</span></div>
+<div style="display: flex"><span style="width: 40px; padding-right: 10px; text-align: right; color: #666666; flex: none">33</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">  AssistantMessage {</span></div>
+</div>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid #d97706; border-radius: 8px; background: #fffbeb; font-size: 13px">
+<div style="display: flex; align-items: center; gap: 8px"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 17 6-6-6-6M12 19h8"></path></svg><span style="flex: 1; font-weight: 600">Run this command?</span><span style="font-size: 12px; color: #92400e">shell · in ~/code/mh</span></div>
+<div style="padding: 8px 10px; border: 1px solid #e5e5e5; border-radius: 6px; background: #ffffff; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap">cargo test -p contract-agent -p ui-sessions</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+<button style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: 6px; background: #0a0a0a; color: #fafafa; font-weight: 500">Allow once<span style="font-size: 11px; color: #d4d4d4">⏎</span></button>
+<button style="height: 30px; padding: 0 12px; border: 1px solid #d4d4d4; border-radius: 6px; background: #ffffff">Always allow <span style="font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12px">cargo test</span> here</button>
+<button style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border: 1px solid #d4d4d4; border-radius: 6px; background: #ffffff">Deny<span style="font-size: 11px; color: #666666">esc</span></button>
+<label style="flex: 1 1 160px; display: flex"><input aria-label="Say what to do instead" placeholder="Or say what to do instead" style="flex: 1; min-width: 0; height: 30px; box-sizing: border-box; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px; background: #ffffff; font-size: 13px"></label>
+</div>
+</div>
+</div>
+
+<div style="width: 100%; max-width: 720px; margin: 0 auto; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 0 28px 14px">
+<div style="display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px dashed #c4c4c4; border-radius: 8px; font-size: 12px">
+<span style="color: #666666">Queued</span>
+<span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Also update plans/agent.md when the contract changes</span>
+<button style="font-weight: 600">Send now</button>
+<button aria-label="Remove the queued message" style="display: flex; align-items: center; justify-content: center; width: 20px; height: 20px; color: #666666"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"></path></svg></button>
+</div>
+<div style="display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px 14px; border: 1px solid #c4c4c4; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.06)">
+<label style="display: flex"><textarea aria-label="Message" rows="2" placeholder="Reply — @ adds a file, / runs a command" style="flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: transparent; font-size: 14px; line-height: 1.5"></textarea></label>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; color: #404040">
+<button aria-label="Attach files or images" style="display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 6px"><svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg></button>
+<button style="display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px; border-radius: 6px">default<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+<button style="display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px; border-radius: 6px">gpt-6-luna<span style="color: #666666">· medium</span><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+<button style="display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px; border-radius: 6px"><svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"></path></svg>Ask first<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+<span style="flex: 1"></span>
+<button style="display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 6px; border-radius: 6px; color: #666666"><svg width="16" height="16" viewBox="0 0 24 24" role="img" aria-label="Context 34% used" style="stroke-width: 3"><circle cx="12" cy="12" r="9" style="stroke: #d4d4d4"></circle><path d="M12 3a9 9 0 0 1 7.6 13.8" style="stroke: #0a0a0a"></path></svg>34%</button>
+<button aria-label="Stop the turn" style="display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border: 1px solid #d4d4d4; border-radius: 50%"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" style="fill: currentColor"></rect></svg></button>
+<button aria-label="Queue the message" style="display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: #0a0a0a; color: #fafafa"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"></path></svg></button>
+</div>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 0 4px; font-size: 12px; color: #666666">
+<span style="display: flex; align-items: center; gap: 5px"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>~/code/mh</span>
+<span style="flex: 1"></span>
+<span>Enter queues while the agent works · Shift+Enter for a new line</span>
+</div>
+</div>
+</main>
+
+<aside aria-label="Review" style="flex: 0 1 440px; min-width: 0; box-sizing: border-box; display: flex; flex-direction: column; border-left: 1px solid #e5e5e5">
+<div style="display: flex; align-items: center; gap: 4px; height: 40px; padding: 0 8px; border-bottom: 1px solid #e5e5e5">
+<button style="height: 28px; padding: 0 10px; border-radius: 6px; background: #f0f0f0; font-weight: 600">Review · 3</button>
+<button style="height: 28px; padding: 0 10px; border-radius: 6px; color: #525252">Files</button>
+<button style="height: 28px; padding: 0 10px; border-radius: 6px; color: #525252">Tasks · 1</button>
+<span style="flex: 1"></span>
+<button aria-label="Close the panel" style="display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 6px; color: #525252"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"></path></svg></button>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #e5e5e5; font-size: 12px">
+<div style="display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: #f0f0f0">
+<button style="height: 22px; padding: 0 8px; border-radius: 5px; background: #ffffff; font-weight: 500">Uncommitted</button>
+<button style="height: 22px; padding: 0 8px; border-radius: 5px; color: #525252">Last turn</button>
+<button style="height: 22px; padding: 0 8px; border-radius: 5px; color: #525252">Branch</button>
+</div>
+<span style="flex: 1"></span>
+<button style="height: 26px; padding: 0 10px; border: 1px solid #d4d4d4; border-radius: 6px">Revert all</button>
+<button style="display: flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: 6px; background: #0a0a0a; color: #fafafa; font-weight: 500">Commit<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+</div>
+
+<div style="display: flex; flex-direction: column; padding: 6px; border-bottom: 1px solid #e5e5e5; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12px">
+<button style="display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 6px"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">contracts/agent/src/event.rs</span><span style="color: #166534">+9</span><span style="color: #b91c1c">−0</span></button>
+<button style="display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 6px; background: #f0f0f0"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600">contracts/agent/src/lib.rs</span><span style="color: #166534">+31</span><span style="color: #b91c1c">−4</span></button>
+<button style="display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 6px"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">plugins/ui-sessions/src/lib.rs</span><span style="color: #166534">+46</span><span style="color: #b91c1c">−8</span></button>
+</div>
+
+<div style="flex: 1; display: flex; flex-direction: column; font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 12px; line-height: 20px">
+<div style="display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; background: #fafafa; border-bottom: 1px solid #e5e5e5; color: #666666"><span style="flex: 1">@@ -245,6 +245,16 @@ trait AgentService</span><button style="font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; color: #0a0a0a">Revert hunk</button></div>
+<div style="display: flex"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">245</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">  async fn set_model(</span></div>
+<div style="display: flex"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">246</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">      &amp;self, session: SessionId,</span></div>
+<div style="display: flex"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">247</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">  ) -&gt; Result&lt;()&gt;;</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">248</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">249</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ /// Writes `SessionRenamed`.</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">250</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ async fn rename_session(</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">251</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+     &amp;self, session: SessionId, title: String,</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">252</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ ) -&gt; Result&lt;()&gt;;</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">253</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">254</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ /// Writes `SessionDeleted`. The log stays.</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">255</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ async fn delete_session(</span></div>
+<div style="display: flex; flex-direction: column; gap: 6px; margin: 6px 12px 6px 44px; padding: 8px 10px; border: 1px solid #d4d4d4; border-radius: 8px; background: #ffffff; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; font-size: 13px; line-height: 1.5">
+<div>Deleting should also cancel a turn that still runs.</div>
+<div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #666666"><span style="flex: 1">Goes to the agent with your next message</span><button style="color: #0a0a0a; font-weight: 600">Send now</button></div>
+</div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">256</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+     &amp;self, session: SessionId,</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">257</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+ ) -&gt; Result&lt;()&gt;;</span></div>
+<div style="display: flex"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">258</span><span style="white-space: pre-wrap; flex: 1; min-width: 0"></span></div>
+<div style="display: flex"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">259</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">  /// Starts a turn.</span></div>
+<div style="display: flex; align-items: center; gap: 8px; height: 30px; margin-top: 8px; padding: 0 12px; background: #fafafa; border-top: 1px solid #e5e5e5; border-bottom: 1px solid #e5e5e5; color: #666666"><span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #0a0a0a; font-weight: 600">plugins/ui-sessions/src/lib.rs</span><span style="color: #166534">+46</span><span style="color: #b91c1c">−8</span></div>
+<div style="display: flex"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">88</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">  let row = Button::new(("session", i))</span></div>
+<div style="display: flex; background: #fdecec"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">89</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">−     .label(title(session));</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">89</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+     .label(title(session))</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">90</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+     .context_menu(move |menu, _, _| {</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">91</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+         menu.item(rename.clone())</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">92</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+             .item(delete.clone())</span></div>
+<div style="display: flex; background: #e8f7ed"><span style="width: 44px; padding-right: 10px; text-align: right; color: #666666; flex: none">93</span><span style="white-space: pre-wrap; flex: 1; min-width: 0">+     });</span></div>
+</div>
+</aside>
+</div>
+
+<div style="min-height: 26px; flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 0 12px; background: #fafafa; border-top: 1px solid #e5e5e5; font-size: 12px; color: #525252">
+<span style="display: flex; align-items: center; gap: 6px"><span aria-hidden="true" style="width: 7px; height: 7px; border-radius: 50%; background: #166534"></span>Connected · local agent</span>
+<span>Waiting for approval · 0:42</span>
+<span style="flex: 1"></span>
+<span>word-count: 1,204</span>
+<span>openai/gpt-6-luna</span>
+<span>Context 68.1k of 200k</span>
+<span>$0.42 this session</span>
+<button style="color: #0a0a0a">Commands ⇧⌘P</button>
+</div>
+</div>
+</body>
+</html>
