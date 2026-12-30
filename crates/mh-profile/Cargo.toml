@@ -1,0 +1,17 @@
+[package]
+name = "mh-profile"
+description = "Reads profiles, gives each plugin its settings, and knows where mh keeps its files."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

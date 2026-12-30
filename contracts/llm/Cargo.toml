@@ -1,0 +1,18 @@
+[package]
+name = "contract-llm"
+description = "Contract: one model call, and the registry of the API protocols."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+contract-auth.workspace = true
+contract-session.workspace = true
+mh-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

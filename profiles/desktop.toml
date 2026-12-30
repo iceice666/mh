@@ -1,0 +1,12 @@
+[profile]
+plugins = [
+    "session-sqlite",
+    "llm-core",
+    "llm-openai-responses",
+    "tools-core",
+    "tool-fs",
+    "agent-default",
+]
+
+[plugin.llm-core]
+providers = ["openai", "opencode-zen", "opencode-go"]

@@ -3,10 +3,7 @@ resolver = "3"
 # Layers: core and libraries in crates/, contracts in contracts/, plugins in plugins/.
 # The dependency rules between them are in plans/architecture.md and are checked by
 # ci/check-deps.sh.
-#
-# Cargo rejects a glob that matches nothing. Add "contracts/*" and "plugins/*" here
-# together with the first crate in each directory.
-members = ["crates/*"]
+members = ["crates/*", "contracts/*", "plugins/*"]
 # Throwaway experiments, each with its own workspace.
 exclude = ["probes"]
 
@@ -18,12 +15,33 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
+clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+eventsource-stream = "0.2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# The default TLS of reqwest: rustls, with the certificate store of the platform.
+reqwest = { version = "0.13.6", default-features = false, features = ["http2", "json", "rustls", "stream"] }
+# `bundled` compiles SQLite with the C compiler of the dev shell.
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
+toml = "1.2.3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+
+contract-agent = { path = "contracts/agent" }
+contract-auth = { path = "contracts/auth" }
+contract-llm = { path = "contracts/llm" }
+contract-session = { path = "contracts/session" }
+contract-tools = { path = "contracts/tools" }
+mh-core = { path = "crates/mh-core" }
+mh-profile = { path = "crates/mh-profile" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

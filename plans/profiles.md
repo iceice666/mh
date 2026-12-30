@@ -137,6 +137,7 @@ default_model = "<provider>/<model>"
 | `mh auth host-id` | `cli-auth` | 印出這台機器的 host id |
 
 - `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
+- `mh run` 的 exit code：turn 完成是 0，失敗、取消或啟動不了是 1，被 SIGINT 中斷是 130，SIGTERM 是 143。模型的文字印到 stdout，其餘的都印到 stderr。印出來之前拿掉控制字元，讓模型和檔案的內容不能控制終端機。
 - `mh auth` 的命令不用 profile 的插件清單，只從 profile 取用到的插件的設定區塊。`push` 預設讀 `remote`，其餘預設讀 `desktop`，都可以用 `--profile` 換一份。
 - `cli-run` 遇到核准請求時，stdin 是 TTY 就印出呼叫內容並問 y/n；不是 TTY 就回答拒絕。
 - Session 資料庫或登入憑證已經被另一個 mh process 鎖住時，要載入對應插件的命令直接失敗，見[檔案位置](#檔案位置)。那個 process 是 server 的話，可以加 `--profile remote` 連過去。
@@ -169,6 +170,7 @@ Host id 和 `client_id` 不在鎖的範圍裡。這兩個檔案建立之後不�
 其他規則：
 
 - JS 和 TS 插件放在 `~/.config/mh/plugins/`。
+- Log 是 state 目錄下的 `mh.log`，層級用環境變數 `MH_LOG` 設，預設 `info`。HTTP 函式庫的 log 最多到 `warn`，因為更低的層級會寫出整個請求。
 - 設定檔裡的 `~` 由 mh 展開。
 - 第一版不支援 Windows。
 - 預設的 build 包含全部插件，一個 binary 就能跑三種 profile。另外可以關掉 `gui` feature，編出不含 gpui 的 server 版。

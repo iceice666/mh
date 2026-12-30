@@ -51,7 +51,7 @@ pub struct ParentTurn {
 pub struct SessionInfo {
     pub id: SessionId,
     pub agent: AgentId,
-    pub model: ModelId, // 實際會用的模型
+    pub model: Option<ModelId>, // 下一個 turn 會用的模型；None 表示哪裡都沒有指定
     pub parent: Option<ParentTurn>,
     pub cwd: PathBuf,
     pub title: String,  // 第一則 UserMessage 的開頭
@@ -92,8 +92,9 @@ pub struct Usage {
 pub enum SessionItem {
     Durable { seq: Seq, event: SessionEvent },
     Live(LiveEvent),
-    /// 進行中那則回覆到目前為止的內容。每次訂閱開始和重連之後各送一次。
-    Snapshot(ReplySnapshot),
+    /// 到目前為止的 durable 事件都送完了。帶著進行中那則回覆的內容，沒有就是 None。
+    /// 每次訂閱開始、重連之後，以及漏掉 live 事件之後各送一次。
+    Snapshot(Option<ReplySnapshot>),
     /// 游標對不上。Client 丟掉這個 session 的本地狀態，接著會從頭收到全部事件。
     Reset,
 }
@@ -108,6 +109,10 @@ pub enum SessionListItem {
 - 模型的優先順序：session 的 `model`、agent 定義的 `model`、`llm-core` 的 `default_model`。
 - `title` 取第一則 `UserMessage` 的前 60 個字（建議值），所以也是從 log 推導出來的。
 - 第一版沒有刪除和改名 session 的入口。
+- 哪裡都沒有指定模型時，`prompt` 回傳 `NoModel`，不寫任何事件。
+- `cwd` 要是存在的目錄的絕對路徑，不是就回傳 `InvalidCwd`。`SessionCreated` 另外記下這次請求有沒有指定 `cwd`，重送時才比對得出來。
+- 開子 session 時先在父 session 寫 `ChildSessionStarted`，再寫 `SessionCreated`。中間斷掉的話，父 turn 結束時把它記成 `Unused`。
+- 請求一旦開始就會做完，呼叫者中途放棄也一樣。
 
 ## 呼叫語意
 
@@ -137,6 +142,7 @@ pub enum SessionListItem {
 - 子 session 屬於開出它的那個 turn。那個 turn 結束後，子 session 不能再 `prompt`。
 - 子 session 有自己的事件 log。父 session 的 log 只記 `ChildSessionStarted` 和 `ChildSessionEnded`。
 - UI 用這兩個事件和 `SessionInfo` 裡的 `parent` 畫出 agent 樹，並分別訂閱每個 session。
+- 在已經結束的 turn 底下開子 session，回傳 `SessionClosed`。
 - 取消一個 turn 會一併取消它開出來的子 session，也就是 `parent.turn` 是這個 turn 的所有 session。
 
 第一版實作到這裡：contract 有這些欄位和事件，`agent-default` 支援多個 session 同時跑。把「呼叫另一個 agent」包成 tool 的插件，以及 agent 樹的畫面，不在第一版。父 turn 結束後還能繼續對話的子 agent 也不在這個範圍，到時候要改協定。
@@ -208,17 +214,19 @@ pub struct AgentDef {
 
 | 結束方式 | 補上的事件 |
 | --- | --- |
+| 任何方式 | 每個子 session 的 `ChildSessionEnded`。子 session 進行中的 turn 先取消，等它寫完 `TurnEnded` |
 | 取消或失敗 | 還沒執行和執行到一半的 tool call 補上錯誤的 `ToolResult`，等待中的核准補上拒絕的 `ApprovalResolved` |
 | 使用者拒絕其中一個 tool call | 那個 call 寫入錯誤的 `ToolResult`，其餘的照常執行 |
 | Process 中途死掉 | 下次啟動時補：沒有結果的 tool call 補上錯誤的 `ToolResult`，沒有答案的核准補上拒絕的 `ApprovalResolved`，最後補上失敗的 `TurnEnded` |
 
 另外幾條：
 
+- 補上的事件和 `TurnEnded` 在同一批裡寫入。寫不進去時 session 維持忙碌，每 5 秒重試一次。
 - `UserMessage` 和 `TurnStarted` 在同一個交易裡寫入。`SessionStore` 的寫入介面一次收一批事件。
 - `session-sqlite` 在 macOS 上打開 `PRAGMA fullfsync`，不然斷電時可能丟掉已經回報成功的批次。一次 commit 從 0.06 變成 3.9 毫秒。
 - 寫入是 async 的，由 `session-sqlite` 的一條專用執行緒執行。一批事件不是全寫進去就是全沒寫。呼叫者在等的時候被取消，這一批仍然可能寫進去，所以取消之後不能假設它沒寫，見[實驗](milestones.md#sqlite-的事件-log-和檔案鎖的結果)。
 - `SessionStore` 在每次 commit 之後照 commit 的順序發出通知。訂閱要先接上通知，再從資料庫讀游標之後的事件，然後丟掉通知裡 `seq` 已經讀過的；順序反過來會漏事件。通知的 buffer 滿了時，從資料庫補讀。
-- 串流到一半被取消或失敗時，已經收到的文字仍然寫成一則 `AssistantMessage`，標成不完整。不完整的回覆只留文字，裡面的 tool call 和推理區塊丟掉。
+- 串流到一半被取消或失敗時，已經收到的文字仍然寫成一則 `AssistantMessage`，標成不完整。不完整的回覆只留文字，裡面的 tool call 和推理區塊丟掉。模型因為輸出上限或內容過濾而停在一半的回覆也一樣處理，而且 turn 以失敗結束。
 
 ## 預設的 agent loop
 
@@ -226,7 +234,7 @@ pub struct AgentDef {
 
 1. 寫入 `UserMessage` 和 `TurnStarted`。
 2. 發出攔截事件 `context.build`，得到要送給模型的訊息。
-3. 呼叫 `Llm` 串流；邊收邊發 `AssistantDelta`，結束時寫入 `AssistantMessage`。
+3. 呼叫 `Llm`；文字從一個 sink 進來，邊收邊發 `AssistantDelta`，呼叫回傳整則回覆之後寫入 `AssistantMessage`。
 4. 對每個 tool call 呼叫 `ToolRegistry::call`。它會發出 `tool.before`、檢查核准、執行 tool、發出 `tool.after`，見 [Tool](#tool)。
 5. 寫入 `ToolResult`。
 6. 還有 tool call 就回到步驟 2；沒有就寫入 `TurnEnded`。
@@ -257,6 +265,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
   - `context.build` 的 handler 要加內容時加在尾端。它仍然可以改前面的訊息，代價寫進 contract 的文件。
   - 會變的東西，例如日期，不放進 system prompt。
   - Turn 之間有插件載入或卸載時，新的 tool 清單照常生效，接受之前的推理失效。
+- Tool 的參數最多 64 層，超過就回錯誤的 `ToolResult`。`session-sqlite` 拒絕超過 100 層的事件，因為 `serde_json` 寫得出來卻讀不回來。
 - 每個 turn 有自己的 cancellation token，tool 的 task 都掛在它底下。`cancel` 之後一定會寫入 `TurnEnded`。卸載 `agent-default` 時，turn 的 task 在[寬限時間](runtime-core.md#task-的取消)內寫入 `TurnEnded`；來不及寫的，由下次啟動時補上。
 - 一則回覆裡有多個 tool call 時，第一版依序執行，不並發。
 - Tool 的輸出有大小上限，建議 64 KB。超過的部分截斷，完整輸出存成資料目錄下的檔案，`ToolResult` 裡留下輸出的 id。模型用 `tools-core` 內建的 `read_output` 讀回其餘的部分；它沒有副作用，只讀得到同一個 session 的輸出。
@@ -266,6 +275,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
   - 寫新檔時，路上有一個指到不存在目標的 symlink 就拒絕，不然檔案會建在 symlink 指的地方。
   - 只收一般檔案，型別從開好的檔案讀。讀 FIFO 會卡住。
 - mh 自己的四個目錄在 `tool-fs` 的 `apply` 裡先建好，再解析。目錄還不存在時，macOS 上換個大小寫就能繞過比對。
+- 同一個目錄可以有另一個不經過 symlink 的路徑，例如 macOS 的 `/System/Volumes/Data`。所以除了比路徑，還要比路上每個目錄的 device 和 inode。
 - `cwd` 在 session 建立時解析一次。比對是一段一段比，不比字串。
 - Hardlink 擋不住：`cwd` 裡一個指到外面檔案的 hardlink 讀得到也寫得到。
 - Process 在 turn 中途死掉時，下次啟動照[不變式](#log-的不變式)補齊。這個補救假設資料目錄只有一個 process 在寫，由[資料目錄的鎖](profiles.md#檔案位置)保證。
@@ -275,7 +285,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 
 | Contract | 職責 | 第一版的實作 |
 | --- | --- | --- |
-| `Llm` | 把訊息和 tool 定義送給模型，回傳串流 | `llm-core` 加三個協定插件 |
+| `Llm` | 把訊息和 tool 定義送給模型，文字邊收邊送進 sink，最後回傳整則回覆 | `llm-core` 加三個協定插件 |
 | `ToolRegistry` | 註冊和列出 tool；執行一次完整的 tool 呼叫 | `tools-core`，另有檔案和 shell 兩個 tool 插件 |
 | `SessionStore` | 寫入和讀取事件 log | `session-sqlite` |
 | `AgentRegistry` | 註冊和列出 agent 定義 | 由 `agent-default` 提供 |
@@ -363,7 +373,7 @@ pub const APPROVAL_PRIORITY: i32 = 1000;
 - Shell tool 永遠算有副作用，因為 mh 無法判斷一條命令會做什麼。
 - `approval-default` 用 `APPROVAL_PRIORITY` 監聽 `tool.before`，排在所有用預設優先權的 handler 後面。所以使用者看到的是其他 handler 改寫之後、真正會執行的呼叫。
 - 事件有副作用而且還沒核准時，`approval-default` 呼叫 `agent-default` 提供的 `Approvals::request` 並等結果。
-- `Approvals::request` 寫入 `ApprovalRequested`，等使用者透過 `respond` 回答，再寫入 `ApprovalResolved`。使用者核准就呼叫 `approve` 並回傳 `Continue`；拒絕就回傳 `Reject`。
+- `Approvals::request` 寫入 `ApprovalRequested`，等使用者透過 `respond` 回答，再寫入 `ApprovalResolved`。使用者核准就呼叫 `approve` 並回傳 `Continue`；拒絕就回傳 `Reject`。Turn 在有答案之前結束時，`request` 回傳錯誤，不是拒絕。
 - Auto mode 不內建。使用者寫一個插件，用預設的優先權監聽 `tool.before`，對自己放行的呼叫呼叫 `approve`，然後回傳 `Continue`。
 - 其他 handler 照常執行。`approval-default` 看到已經核准、而且雜湊跟目前的呼叫相符，就不再詢問；雜湊對不上就當成還沒核准。
 - 整條 handler 跑完後，`tools-core` 檢查有副作用的呼叫：`approval` 必須是 `Approved`，而且雜湊跟最後的呼叫內容相符。對不上表示核准之後又有 handler 改寫了呼叫，這時拒絕執行。

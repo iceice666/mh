@@ -1,0 +1,44 @@
+[package]
+name = "mh-cli"
+description = "The mh program: profiles, plugins and signals."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mh"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+contract-session.workspace = true
+mh-core.workspace = true
+mh-profile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+agent-default = { path = "../../plugins/agent-default" }
+cli-run = { path = "../../plugins/cli-run" }
+llm-core = { path = "../../plugins/llm-core" }
+llm-openai-responses = { path = "../../plugins/llm-openai-responses" }
+session-sqlite = { path = "../../plugins/session-sqlite" }
+tool-fs = { path = "../../plugins/tool-fs" }
+tools-core = { path = "../../plugins/tools-core" }
+
+[dev-dependencies]
+async-trait.workspace = true
+contract-agent.workspace = true
+contract-auth.workspace = true
+contract-llm.workspace = true
+contract-tools.workspace = true
+futures-util.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }

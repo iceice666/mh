@@ -1,0 +1,276 @@
+//! Which protocol, base URL and context window a model has.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use contract_llm::{LlmError, LlmErrorKind, Protocol};
+use serde_json::Value;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+use crate::provider::Provider;
+
+/// How long a model list is used before it is read again.
+const MAX_AGE: Duration = Duration::from_secs(3600);
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model {
+    pub name: String,
+    pub protocol: Protocol,
+    pub base_url: String,
+    pub context_window: Option<u64>,
+}
+
+/// The model list of one provider. Reads it when somebody needs it.
+#[derive(Default)]
+pub struct Catalog {
+    list: Mutex<Option<(Instant, Arc<Vec<Model>>)>>,
+}
+
+fn unavailable(message: String) -> LlmError {
+    LlmError::new(LlmErrorKind::Unavailable, message)
+}
+
+impl Catalog {
+    pub async fn find(
+        &self,
+        http: &reqwest::Client,
+        provider: &Provider,
+        name: &str,
+    ) -> Result<Model, LlmError> {
+        if let Some(model) = named(provider).find(|model| model.name == name) {
+            return Ok(model);
+        }
+        let list = self.list(http, provider).await?;
+        if let Some(model) = list.iter().find(|model| model.name == name) {
+            return Ok(model.clone());
+        }
+        let settings = &provider.settings;
+        let other = settings.protocol.and_then(|protocol| {
+            Some(Model {
+                name: name.to_string(),
+                protocol,
+                base_url: base_url(provider, protocol)?,
+                context_window: None,
+            })
+        });
+        other.ok_or_else(|| {
+            unavailable(format!(
+                "the provider `{}` has no model `{name}`",
+                provider.id
+            ))
+        })
+    }
+
+    pub async fn all(
+        &self,
+        http: &reqwest::Client,
+        provider: &Provider,
+    ) -> Result<Vec<Model>, LlmError> {
+        let mut all: Vec<Model> = named(provider).collect();
+        for model in self.list(http, provider).await?.iter() {
+            if !all.iter().any(|other| other.name == model.name) {
+                all.push(model.clone());
+            }
+        }
+        Ok(all)
+    }
+
+    async fn list(
+        &self,
+        http: &reqwest::Client,
+        provider: &Provider,
+    ) -> Result<Arc<Vec<Model>>, LlmError> {
+        let Some(url) = &provider.settings.model_list else {
+            return Ok(Arc::default());
+        };
+        // Held during the request, so that two callers do not both ask.
+        let mut cached = self.list.lock().await;
+        if let Some((at, list)) = &*cached
+            && at.elapsed() < MAX_AGE
+        {
+            return Ok(list.clone());
+        }
+        let read = async {
+            let mut request = http.get(url).timeout(LIST_TIMEOUT);
+            for (name, value) in list_headers(provider, url) {
+                request = request.header(name, value);
+            }
+            let response = request.send().await.map_err(|e| e.without_url())?;
+            // Not `error_for_status`: it accepts a redirect.
+            anyhow::ensure!(response.status().is_success(), "{}", response.status());
+            anyhow::Ok(
+                response
+                    .json::<Value>()
+                    .await
+                    .map_err(|e| e.without_url())?,
+            )
+        };
+        let list = match read.await {
+            Ok(body) => Arc::new(parse(provider, &body)),
+            Err(error) => {
+                tracing::warn!(provider = %provider.id, %error, "cannot read the model list");
+                let Some((_, old)) = &*cached else {
+                    let message = format!(
+                        "cannot read the model list of the provider `{}`: {error}",
+                        provider.id
+                    );
+                    return Err(LlmError::new(LlmErrorKind::Temporary, message));
+                };
+                old.clone()
+            }
+        };
+        *cached = Some((Instant::now(), list.clone()));
+        Ok(list)
+    }
+}
+
+fn base_url(provider: &Provider, protocol: Protocol) -> Option<String> {
+    let url = provider.settings.base_url.get(&protocol)?;
+    Some(url.trim_end_matches('/').to_string())
+}
+
+/// The headers are for the servers that get the model calls. They can hold a key, so the
+/// list gets them only when it comes from one of those.
+fn list_headers<'a>(
+    provider: &'a Provider,
+    url: &str,
+) -> impl Iterator<Item = (&'a String, &'a String)> {
+    let settings = &provider.settings;
+    let is_same = settings
+        .base_url
+        .values()
+        .any(|base| same_origin(base, url));
+    settings.headers.iter().filter(move |_| is_same)
+}
+
+/// The key goes to the base URL, so a list must not name another server.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// The models from the settings.
+fn named(provider: &Provider) -> impl Iterator<Item = Model> + '_ {
+    provider.settings.models.iter().filter_map(|(name, model)| {
+        Some(Model {
+            name: name.clone(),
+            protocol: model.protocol,
+            base_url: base_url(provider, model.protocol)?,
+            context_window: model.context_window,
+        })
+    })
+}
+
+const API_NAMES: [(&str, Protocol); 3] = [
+    ("responses", Protocol::OpenaiResponses),
+    ("messages", Protocol::AnthropicMessages),
+    ("chat-completions", Protocol::OpenaiChat),
+];
+
+/// Reads the list format of the OpenCode gateways. Entries that make no sense are left
+/// out.
+fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
+    let entries = body["data"].as_array().into_iter().flatten();
+    let chat = entries.filter(|entry| entry["type"].as_str().is_none_or(|t| t == "chat"));
+    chat.filter_map(|entry| {
+        let recommended = entry["recommended_api"].as_str();
+        let api = |name: &str| entry["api"][name].as_object();
+        let known = API_NAMES.iter().filter(|(name, _)| api(name).is_some());
+        let best = known.max_by_key(|(name, _)| recommended == Some(name));
+        // A model that lists none of our protocols, like Gemini, still takes Chat
+        // Completions, which the gateway translates.
+        let (api_name, protocol) = best.unwrap_or(&API_NAMES[2]);
+        let listed = api(api_name).and_then(|api| api.get("base_url")?.as_str());
+        Some(Model {
+            name: entry["id"].as_str()?.to_string(),
+            protocol: *protocol,
+            base_url: {
+                let own = base_url(provider, *protocol)?;
+                let is_allowed =
+                    |url: &&str| !provider.pinned.contains(protocol) && same_origin(url, &own);
+                match listed.filter(is_allowed) {
+                    Some(url) => url.trim_end_matches('/').to_string(),
+                    None => own,
+                }
+            },
+            context_window: entry["limit"]["context"].as_u64(),
+        })
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::provider::{ProviderSettings, Settings, providers};
+
+    #[test]
+    fn the_list_of_a_gateway_is_understood() {
+        let mut settings = Settings {
+            providers: vec!["opencode-go".into()],
+            ..Settings::default()
+        };
+        let provider = &providers(&settings, Path::new("/")).unwrap()[0];
+        let body = json!({"data": [
+            {"id": "a", "type": "chat", "limit": {"context": 10}, "recommended_api": "responses",
+             "api": {"responses": {"base_url": "https://opencode.ai/new/v1/"}}},
+            {"id": "b", "type": "chat", "recommended_api": "chat-completions",
+             "api": {"chat-completions": {"base_url": "https://elsewhere/v1"}, "messages": {"base_url": "https://m"}}},
+            {"id": "gemini", "type": "chat", "recommended_api": "interactions",
+             "api": {"interactions": {"base_url": "https://g"}}},
+            {"id": "voice", "type": "speech", "api": {}},
+            {"type": "chat"},
+        ]});
+        let list = parse(provider, &body);
+        let model = |name: &str, protocol, base_url: &str, context_window| Model {
+            name: name.into(),
+            protocol,
+            base_url: base_url.into(),
+            context_window,
+        };
+        let go = "https://opencode.ai/inference/go/openai/v1";
+        assert_eq!(
+            list,
+            [
+                model(
+                    "a",
+                    Protocol::OpenaiResponses,
+                    "https://opencode.ai/new/v1",
+                    Some(10)
+                ),
+                // The key does not go to another server.
+                model("b", Protocol::OpenaiChat, go, None),
+                model("gemini", Protocol::OpenaiChat, go, None),
+            ]
+        );
+
+        // A base URL from the user wins, also on the same server.
+        let own = "https://opencode.ai/own".to_string();
+        let user = ProviderSettings {
+            base_url: [(Protocol::OpenaiResponses, own.clone())].into(),
+            ..ProviderSettings::default()
+        };
+        settings.provider.insert("opencode-go".into(), user);
+        let provider = &providers(&settings, Path::new("/")).unwrap()[0];
+        assert_eq!(parse(provider, &body)[0].base_url, own);
+
+        let headers = BTreeMap::from([("x-key".to_string(), "secret".to_string())]);
+        let mut provider = provider.clone();
+        provider.settings.headers = headers;
+        let list = "https://opencode.ai/models";
+        assert_eq!(list_headers(&provider, list).count(), 1);
+        for base in provider.settings.base_url.values_mut() {
+            *base = "https://proxy.example/v1".to_string();
+        }
+        assert_eq!(list_headers(&provider, list).count(), 0);
+    }
+}

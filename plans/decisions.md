@@ -210,7 +210,6 @@ LLM：
 | 很長的 `retry-after` | 超過一個上限就不重試，turn 以失敗結束 | 建議 |
 | Provider 的 base URL | 每種協定一個，不是每個 provider 一個 | 建議 |
 | Gateway 的模型表 | Zen 和 Go 的模型、協定、base URL 和 context 上限從它們的模型清單取得，不內建 | 建議 |
-
 | 推理區塊什麼時候送回去 | Provider、模型和認證方式都相同才送；同一個 provider 的 Claude 模型之間全部照送 | 建議 |
 | Claude 的推理失效時 | 加上 `drop_block` 重送一次，這個 session 之後都帶著 | 建議 |
 | Chat Completions 的推理欄位 | 照收到的欄位存和送，不照模型決定 | 建議 |
@@ -218,6 +217,23 @@ LLM：
 | Session 中途 tool 清單改變 | 照常生效，接受之前的推理失效 | 建議 |
 
 `retry-after` 的上限還沒有依據，因為沒有遇過真的 429。
+
+## 2026-12-30 做完步驟 2a 之後
+
+實作時定下來、或跟原本的 spec 不同的地方。
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| `Llm::call` 的形狀 | 文字送進呼叫者給的 sink，回傳值是整則回覆；不回傳 `Stream` | 建議 |
+| 沒有指定模型 | `SessionInfo.model` 是 `None`，`prompt` 回傳 `NoModel`。內建的 profile 沒有預設模型 | 建議 |
+| 訂閱的快照 | 沒有進行中的回覆時也送，內容是 `None`，client 才知道已經追上 | 建議 |
+| `ChildSessionEnded` 什麼時候寫 | 父 turn 結束時，每個子 session 一筆；從來沒有 `prompt` 過的記成 `Unused` | 建議 |
+| 等核准時 turn 結束 | `Approvals::request` 回傳錯誤，不當成使用者拒絕 | 建議 |
+| 結束的順序 | `mh-cli` 先停用 `agent-default` 再 `shutdown`。協定和 tool 的插件不提供 Service，runtime 不知道要讓它們等 agent，進行中的 turn 會變成失敗而不是取消 | 建議 |
+| `tool-fs` 的 tool | `read_file`、`list_dir`、`write_file`、`edit_file`；`edit_file` 要換掉的文字必須剛好出現一次 | 建議 |
+| API key 的檔案 | 設定目錄下的 `keys/<provider>`，一個檔案一把 key | 建議 |
+| 用量的金額 | 還沒算，`cost` 是 `None` | 建議 |
+| 內建的 `desktop` | 只列已經做好的插件；`anthropic` 等 `llm-anthropic-messages` 做好再加 | 建議 |
 
 ## 未決問題
 
@@ -258,6 +274,9 @@ LLM：
 | `list_sessions` 一頁的筆數 | 200 | [呼叫語意](agent.md#呼叫語意) |
 | Session 標題的長度 | 60 個字 | [AgentService](agent.md#agentservice) |
 | 模型呼叫的重試次數 | 3 次 | [LLM provider](llm-auth.md#llm-provider) |
+| Tool 參數的層數上限 | 64 | [預設的 agent loop](agent.md#預設的-agent-loop) |
+| 會等的 `retry-after` 上限 | 60 秒 | [LLM provider](llm-auth.md#llm-provider) |
+| `TurnEnded` 寫不進去時多久重試 | 5 秒 | [Log 的不變式](agent.md#log-的不變式) |
 | 模型呼叫的連線時限 | 10 秒 | [LLM provider](llm-auth.md#llm-provider) |
 | 模型呼叫兩次讀取之間的時限 | 120 秒 | [LLM provider](llm-auth.md#llm-provider) |
 | 遠端單一訊息的上限 | 16 MB | [訊息格式](remote.md#訊息格式) |

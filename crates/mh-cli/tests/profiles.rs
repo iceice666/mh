@@ -1,0 +1,102 @@
+//! From a profile to running plugins.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use common::{FakeLlm, plugin};
+use contract_llm::Llm;
+use mh_cli::{BUILT_IN_PROFILES, Host, Table, build, launch};
+use mh_core::{Context, Manifest, Plugin, async_trait};
+use mh_profile::{Paths, Profile, Profiles};
+
+fn host(dir: &tempfile::TempDir) -> Host {
+    Host {
+        paths: Paths::under(dir.path()),
+        cwd: PathBuf::from("/"),
+    }
+}
+
+fn read(host: &Host, name: &str, text: &str) -> Profile {
+    std::fs::create_dir_all(&host.paths.config).unwrap();
+    std::fs::write(host.paths.config.join(format!("{name}.toml")), text).unwrap();
+    let profiles = Profiles {
+        builtin: BUILT_IN_PROFILES,
+        dir: host.paths.config.clone(),
+    };
+    profiles.read(name).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_built_in_profiles_start() {
+    for (name, _) in BUILT_IN_PROFILES {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(&dir);
+        let profiles = Profiles {
+            builtin: BUILT_IN_PROFILES,
+            dir: host.paths.config.clone(),
+        };
+        let profile = profiles.read(name).unwrap();
+        let plugins = build(&Table::built_in(), &profile, &host, |_| true).unwrap();
+        launch(plugins).await.unwrap().shutdown().await;
+    }
+}
+
+struct Named(FakeLlm);
+
+#[async_trait]
+impl Plugin for Named {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("other-llm").provides::<dyn Llm>()
+    }
+
+    async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
+        ctx.provide::<dyn Llm>(Arc::new(self.0.clone()))?;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_plugins_for_one_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(&dir);
+    let mut table = Table::built_in();
+    table.add("other-llm", |_| Named(FakeLlm::default()));
+
+    let both = "[profile]\nextends = \"desktop\"\nadd = [\"other-llm\"]\n";
+    let plugins = build(&table, &read(&host, "both", both), &host, |_| true).unwrap();
+    let error = launch(plugins).await.err().unwrap().to_string();
+    assert!(
+        error.contains("other-llm") && error.contains("llm-core"),
+        "{error}"
+    );
+
+    // One takes the place of the other.
+    let swap = "[profile]\nextends = \"desktop\"\nadd = [\"other-llm\"]\n\
+                remove = [\"llm-core\", \"llm-openai-responses\"]\n";
+    let plugins = build(&table, &read(&host, "swap", swap), &host, |_| true).unwrap();
+    launch(plugins).await.unwrap().shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_waits_is_an_error() {
+    let waits = plugin(Manifest::new("waits").requires::<dyn Llm>(), |_| async {
+        Ok(())
+    });
+    let error = launch(vec![waits]).await.err().unwrap().to_string();
+    assert!(
+        error.contains("`waits` waits for") && error.contains("Llm"),
+        "{error}"
+    );
+}
+
+#[test]
+fn settings_for_a_plugin_without_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host(&dir);
+    let text = "[profile]\nextends = \"desktop\"\n[plugin.tool-fs]\nx = 1\n";
+    let errors = build(&Table::built_in(), &read(&host, "x", text), &host, |_| true);
+    let errors = errors.err().unwrap();
+    assert_eq!((errors.len(), errors[0].line), (1, 4));
+}

@@ -405,14 +405,14 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 
 完成條件：
 
-- [ ] 從命令列送一個 prompt，agent 用 API key 連續用多個唯讀的檔案 tool 完成任務。
-- [ ] 寫檔的 tool 因為沒有核准插件而被拒絕，模型收到錯誤的 `ToolResult`，turn 繼續。
-- [ ] [呼叫語意](agent.md#呼叫語意)表的每一列都有測試。`respond` 那一列用一個直接呼叫 `Approvals::request` 的測試插件。
-- [ ] 取消進行中的 turn 之後，log 符合[不變式](agent.md#log-的不變式)，同一個 session 能繼續對話。
-- [ ] 第二個 process 用同一個資料目錄啟動時，因為拿不到鎖而失敗，第一個不受影響。
-- [ ] `tool-fs` 拒絕 `cwd` 以外的路徑、經過 symlink 離開 `cwd` 的路徑，以及 mh 自己的目錄。
-- [ ] 超過上限的 tool 輸出被截斷，模型能用 `read_output` 讀回其餘的部分。
-- [ ] 使用者的 profile 能用 `extends` 疊在內建的上面；清單裡有兩個插件提供同一個 Service 時啟動失敗。
+- [x] 從命令列送一個 prompt，agent 用 API key 連續用多個唯讀的檔案 tool 完成任務。
+- [x] 寫檔的 tool 因為沒有核准插件而被拒絕，模型收到錯誤的 `ToolResult`，turn 繼續。
+- [x] [呼叫語意](agent.md#呼叫語意)表的每一列都有測試。`respond` 那一列用一個直接呼叫 `Approvals::request` 的測試插件。
+- [x] 取消進行中的 turn 之後，log 符合[不變式](agent.md#log-的不變式)，同一個 session 能繼續對話。
+- [x] 第二個 process 用同一個資料目錄啟動時，因為拿不到鎖而失敗，第一個不受影響。
+- [x] `tool-fs` 拒絕 `cwd` 以外的路徑、經過 symlink 離開 `cwd` 的路徑，以及 mh 自己的目錄。
+- [x] 超過上限的 tool 輸出被截斷，模型能用 `read_output` 讀回其餘的部分。
+- [x] 使用者的 profile 能用 `extends` 疊在內建的上面；清單裡有兩個插件提供同一個 Service 時啟動失敗。
 
 ### 2b. 補齊
 

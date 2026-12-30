@@ -1,0 +1,142 @@
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use anyhow::{Context as _, anyhow, bail};
+use cli_run::{CliRun, Request};
+use mh_core::{Plugin, PluginState, Runtime};
+use mh_profile::{ConfigError, Paths, Profiles};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::plugins::{BUILT_IN_PROFILES, Host, Table, build};
+
+/// What the shell expects of a program that a signal ended: 128 and the number.
+const INTERRUPTED: u8 = 130;
+const TERMINATED: u8 = 143;
+
+/// What to start.
+pub struct Launch {
+    pub table: Table,
+    pub paths: Paths,
+    pub profile: String,
+}
+
+impl Launch {
+    fn plugins(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Vec<Arc<dyn Plugin>>> {
+        let profiles = Profiles {
+            builtin: BUILT_IN_PROFILES,
+            dir: self.paths.config.clone(),
+        };
+        let all = |errors: Vec<ConfigError>| {
+            let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+            anyhow!("{}", lines.join("\n"))
+        };
+        let profile = profiles.read(&self.profile)?;
+        let cwd = std::env::current_dir().context("cannot find the working directory")?;
+        let host = Host {
+            paths: self.paths.clone(),
+            cwd,
+        };
+        build(&self.table, &profile, &host, wanted).map_err(all)
+    }
+}
+
+/// Starts the plugins. It is an error when one of them does not run afterwards.
+pub async fn launch(plugins: Vec<Arc<dyn Plugin>>) -> anyhow::Result<Runtime> {
+    let runtime = Runtime::new();
+    for plugin in plugins {
+        runtime.add(plugin)?;
+    }
+    runtime.start().await?;
+    let mut problems = Vec::new();
+    for plugin in runtime.status() {
+        let name = plugin.name;
+        match plugin.state {
+            PluginState::Active => {}
+            PluginState::Pending => {
+                let services: Vec<_> = plugin.waiting_for.iter().map(ToString::to_string).collect();
+                let services = services.join(", ");
+                problems.push(format!("the plugin `{name}` waits for {services}"));
+            }
+            _ => {
+                let error = plugin.error.unwrap_or_else(|| "it stopped".to_string());
+                problems.push(format!("the plugin `{name}` failed: {error}"));
+            }
+        }
+    }
+    if problems.is_empty() {
+        return Ok(runtime);
+    }
+    runtime.shutdown().await;
+    bail!("{}", problems.join("\n"))
+}
+
+/// Stops the plugins, the agent first. The protocol and tool plugins provide no Service,
+/// so nothing else makes them wait for it. Without them, a running turn would fail
+/// instead of being cancelled.
+pub async fn stop(runtime: &Runtime) {
+    // An error means that this profile has no agent.
+    let _ = runtime.disable("agent-default").await;
+    runtime.shutdown().await;
+}
+
+/// Ctrl-C, and what a service manager sends.
+struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// The exit code for the signal that came.
+    async fn recv(&mut self) -> u8 {
+        tokio::select! {
+            _ = self.interrupt.recv() => INTERRUPTED,
+            _ = self.terminate.recv() => TERMINATED,
+        }
+    }
+}
+
+/// `mh --profile <name>`: runs until a signal comes.
+pub async fn serve(launch_: Launch) -> anyhow::Result<ExitCode> {
+    let mut signals = Signals::new()?;
+    let plugins = launch_.plugins(|_| true)?;
+    // A signal during the start drops the runtime, and the process ends.
+    let runtime = tokio::select! {
+        runtime = launch(plugins) => runtime?,
+        code = signals.recv() => return Ok(code.into()),
+    };
+    signals.recv().await;
+    stop(&runtime).await;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `mh run`: one prompt.
+pub async fn run(launch_: Launch, request: Request) -> anyhow::Result<ExitCode> {
+    let mut signals = Signals::new()?;
+    let ready = CancellationToken::new();
+    let (done, mut result) = mpsc::unbounded_channel();
+    let mut plugins = launch_.plugins(|name| !name.starts_with("ui-") && name != "cli-run")?;
+    plugins.push(Arc::new(CliRun::new(request, ready.clone(), done)));
+    let runtime = tokio::select! {
+        runtime = launch(plugins) => runtime?,
+        code = signals.recv() => return Ok(code.into()),
+    };
+    ready.cancel();
+    let code = tokio::select! {
+        completed = result.recv() => match completed {
+            Some(true) => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        },
+        code = signals.recv() => code.into(),
+    };
+    stop(&runtime).await;
+    Ok(code)
+}

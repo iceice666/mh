@@ -25,8 +25,10 @@
 - Zen 上 Gemini 的原生協定是 Google 的格式，mh 沒有實作。[Zen 的文件](https://opencode.ai/docs/console/models/)說每個文字模型也能透過其他協定呼叫，由 gateway 轉換。第一版靠這個讓 Gemini 走 `llm-openai-chat`。模型清單上 Gemini 只列了 Google 的兩種協定，但在 Go 上[實測](milestones.md#responses-的真實串流的結果)是通的，包括 tool call；Zen 沒有測。
 - OpenCode Go 不在上面的表裡，它三種協定的模型都有。[Go 的文件](https://opencode.ai/docs/console/go/)說它的文字模型一樣能透過其他協定呼叫。
 - 兩個 gateway 的模型清單不用 key 就拿得到：`GET https://opencode.ai/zen/v1/models` 和 `GET https://opencode.ai/inference/go/v1/models`。每個模型列出它支援的協定、各協定的 base URL、context 的上限和價格。`llm-core` 從這份清單建立這兩個 provider 的模型表，不內建。
+- 清單裡的 base URL 只有在使用者沒有自己設，而且跟內建的同一個 origin 時才用。Key 會送到那個網址，所以清單不能把它指到別的主機。反過來，provider 的額外 header 也只有在清單跟某個 base URL 同一個 origin 時才送給清單的網址。
 - 每個請求都帶 `x-opencode-session`，同一個 session 用同一個值。Go 少了它就回 400。Go 的文件另外要求 client 用自己的 user agent。
 - 有 Go 訂閱的 key 不能用 Zen 的 URL 呼叫 Go 已經包含的模型，會回 403。這時把錯誤訊息原樣給使用者看，不自動換 provider。
+- Responses 的 tool 一律帶 `strict: false`。這個協定省略 `strict` 時當成 `true`，而 strict 模式不接受可以省略的參數。
 - 經過轉換的模型不一定接受 `strict: true`，例如 Gemini。Tool 只在模型清單的 `api.*.capabilities.tools.strict` 是 `true` 時才帶它。
 
 執行時的規則：
@@ -43,6 +45,7 @@
 HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果)：
 
 - 協定插件用 reqwest 和它預設的 rustls，SSE 用 eventsource-stream。
+- 不跟隨轉址：對話內容和自訂的 header 會跟著送到另一台主機。
 - 不設整個請求的時限，那會切斷還在進行的串流。設連線的時限（建議 10 秒），以及兩次讀取之間的時限（建議 120 秒）。後者量的是位元組，不是事件：gateway 在模型沉默時送 SSE 註解，[實測](milestones.md#chat-completions-和-messages-的真實串流的結果)有一條串流 99 秒沒有事件，但是正常的。
 - 取消一次模型呼叫就是丟掉 response，不用另外通知 server。
 - HTTP 200 不代表請求被接受。在 Responses 上，context 超過上限和少了 tool 結果都是 200，之後才在串流裡送 `error` 事件；另外兩種協定回 400。協定插件要把它當成跟非 2xx 一樣的錯誤，用 `code` 分辨種類。
@@ -55,7 +58,8 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 - 非 2xx 的回應要自己看 status，reqwest 不把它當成錯誤。錯誤的 body 各家形狀不同，也可能不是 JSON：找得到 `error.message` 就用，找不到就用整段文字。
 - 分辨失敗的種類時，逾時看 reqwest 的 `is_timeout()`，連不上看 `is_connect()`。連線中途斷掉落在 `is_decode()`，不是 `is_body()`。
 - 用量上限不重試。方案額度回傳 429 `subscription_sharing_usage_limit_exceeded` 時，turn 直接以失敗結束，訊息請使用者到 ChatGPT 設定的 Usage 頁查看。
-- API key 的讀取順序：環境變數優先，其次是設定目錄裡的檔案。
+- API key 的讀取順序：環境變數優先，其次是設定目錄裡的檔案 `keys/<provider>`。每次請求都重讀，所以換 key 不用重啟。
+- `Usage` 的 `cost` 還沒有算，一律是 `None`。
 
 ## Sign in with ChatGPT
 
