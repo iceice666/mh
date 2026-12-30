@@ -8,7 +8,7 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 
 前五個步驟是第一版，已經做完。步驟 6 到 8 是 2026-12-30 重新設計 GUI 之後加的，還沒開始；各檔裡標著這幾個步驟的內容都還沒實作。
 
-拆自 [Claude Doc 上的原稿](https://claude.ai/artifact/Hmhtt52q2v2KhyXxikJtFt)（rev 77）。之後的修改只寫在這裡，沒有同步回原稿。
+拆自 Claude Doc 上的原稿（rev 77）。之後的修改只寫在這裡，沒有同步回原稿。
 
 ## 檔案
 
