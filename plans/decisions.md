@@ -306,7 +306,7 @@ LLM：
 
 還要實測才知道的事：
 
-- [SIWC](milestones.md#siwc-的結果) 剩下的一件事：把憑證真的搬到另一台機器。原本的三個問題都成立。
+- 搬到另一台機器的 SIWC 憑證在那裡真的 refresh 一次。搬過去之後能送出請求，這件事[測過了](milestones.md#3-remote)。
 - [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。在 Go 上可以，Zen 還沒測。
 - 用 OpenAI 的 API key 的 Responses 串流。OpenCode Go 和方案額度都[測過](milestones.md#responses-的真實串流的結果)了，這一種還沒有。
 - 直接連 Anthropic 和直接連 Chat Completions 的廠商。兩種協定都[只透過 OpenCode Go 測過](milestones.md#chat-completions-和-messages-的真實串流的結果)。
