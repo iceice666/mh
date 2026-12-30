@@ -1,0 +1,24 @@
+[package]
+name = "siwc"
+description = "Sign in with ChatGPT: the browser sign-in, refresh and revocation."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Already in the tree as the crypto of rustls: SHA-256, random bytes, RS256.
+aws-lc-rs = "1"
+base64 = "0.22"
+contract-auth.workspace = true
+reqwest = { workspace = true, features = ["form", "query"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,26 @@
+[package]
+name = "auth-siwc"
+description = "Plugin: keeps the credentials of Sign in with ChatGPT and refreshes them."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+contract-auth.workspace = true
+data-lock.workspace = true
+mh-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+siwc.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }

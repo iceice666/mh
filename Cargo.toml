@@ -43,6 +43,7 @@ contract-tools = { path = "contracts/tools" }
 data-lock = { path = "crates/data-lock" }
 mh-core = { path = "crates/mh-core" }
 mh-profile = { path = "crates/mh-profile" }
+siwc = { path = "crates/siwc" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
