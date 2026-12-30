@@ -114,6 +114,7 @@ impl Table {
         table.add("llm-openai-responses", |_| {
             llm_openai_responses::LlmOpenaiResponses
         });
+        table.add("ptc-quickjs", |_| ptc_quickjs::PtcQuickjs::default());
         table.add_with("rpc-client", |host, config| {
             rpc_client::RpcClient::new(config, &host.paths.config)
         });

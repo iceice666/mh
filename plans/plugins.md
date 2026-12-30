@@ -151,7 +151,7 @@ CPU 時限：
 
 `ptc-quickjs` 讓模型寫一段 JavaScript，在裡面呼叫多個 tool，只把最後的結果送回模型。下面的做法和數值是建議，還沒確認。
 
-- 它向 `ToolRegistry` 註冊一個 tool，叫 `run_script`，參數是一段 JS 程式碼。
+- 它向 `ToolRegistry` 註冊一個 tool，叫 `run_script`，參數 `code` 是一個 async function 的內容，用 `return` 交出結果。
 - 每次執行開一個新的 QuickJS context，跑在自己的執行緒上，用完就丟。它跟 JS 插件用同一個引擎，但不共用 context。
 - 上限的把關跟 JS 插件[相同](#上限怎麼把關)。被中止的腳本如果卡在內建函式裡，它的執行緒要過一陣子才結束。這樣的執行緒同時最多留 4 條（建議值）；到了這個數目，`run_script` 直接回傳錯誤，等其中一條結束為止。
 - 腳本裡能用的只有 `tools.<名稱>(參數)` 和 `console.log`。沒有檔案、網路、計時器，也沒有 `ctx`。

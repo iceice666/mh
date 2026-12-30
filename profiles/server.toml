@@ -9,6 +9,7 @@ plugins = [
     "tools-core",
     "tool-fs",
     "tool-shell",
+    "ptc-quickjs",
     "agent-default",
     "approval-default",
     "contrib-core",

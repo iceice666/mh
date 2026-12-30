@@ -4522,6 +4522,7 @@ dependencies = [
  "contrib-core",
  "futures-util",
  "host-admin",
+ "js-engine",
  "js-host",
  "llm-anthropic-messages",
  "llm-core",
@@ -4529,6 +4530,7 @@ dependencies = [
  "llm-openai-responses",
  "mh-core",
  "mh-profile",
+ "ptc-quickjs",
  "reqwest 0.13.6",
  "rpc-client",
  "rpc-protocol",
@@ -6297,6 +6299,22 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+]
+
+[[package]]
+name = "ptc-quickjs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-session",
+ "contract-tools",
+ "futures-util",
+ "js-engine",
+ "mh-core",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

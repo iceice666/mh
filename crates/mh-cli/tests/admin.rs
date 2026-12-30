@@ -64,6 +64,7 @@ async fn a_plugin_is_stopped_and_started() {
             "llm-openai-chat",
             "llm-openai-responses",
             "probe",
+            "ptc-quickjs",
             "tool-fs",
             "tool-shell"
         ]
