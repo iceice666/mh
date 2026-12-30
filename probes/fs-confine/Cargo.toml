@@ -1,0 +1,17 @@
+[package]
+name = "probe-fs-confine"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Opens paths relative to a directory handle and refuses any path that leaves
+# it. On Linux it uses `openat2` with `RESOLVE_BENEATH`.
+cap-std = "=4.0.3"
+# Only for the value of `O_NOFOLLOW`, which std does not export.
+rustix = { version = "1", features = ["fs"] }
+
+[profile.release]
+debug = 1
