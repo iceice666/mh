@@ -7,6 +7,7 @@
 //!
 //! No token, code or URL of a sign-in may go into an error or a log.
 
+mod browser;
 mod callback;
 mod files;
 mod token;
@@ -22,6 +23,9 @@ use reqwest::Url;
 use serde_json::Value;
 use tokio::net::TcpListener;
 
+use crate::browser::Browser;
+
+pub use crate::browser::deliver;
 pub use crate::files::write_private;
 
 /// The only provider with this kind of sign-in.
@@ -77,6 +81,7 @@ pub struct Siwc {
     dir: PathBuf,
     endpoints: Endpoints,
     http: reqwest::Client,
+    browser: Browser,
 }
 
 pub fn now() -> UnixTime {
@@ -121,7 +126,17 @@ impl Siwc {
             dir,
             endpoints,
             http: http.map_err(internal)?,
+            browser: Browser::default(),
         })
+    }
+
+    /// Shows the page of a sign-in with `open` and not in the browser. For tests.
+    pub fn with_browser<F>(mut self, open: impl Fn(String) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = std::io::Result<()>> + Send + 'static,
+    {
+        self.browser = Browser::new(open);
+        self
     }
 
     /// The id of this machine. It is made when it is first needed.

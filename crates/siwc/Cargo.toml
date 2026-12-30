@@ -17,8 +17,9 @@ reqwest = { workspace = true, features = ["form", "query"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "sync", "time"] }
 uuid.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
