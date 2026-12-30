@@ -4,6 +4,7 @@
 
 mod print;
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +15,8 @@ use contract_agent::{
 };
 use futures_util::StreamExt as _;
 use mh_core::{CancellationToken, Context, Manifest, Plugin, async_trait};
-use tokio::sync::mpsc;
+use rustix::termios::{QueueSelector, tcflush};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::print::Printer;
@@ -60,11 +62,11 @@ impl Plugin for CliRun {
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
         let agent = ctx.require::<dyn AgentService>()?;
         let (request, ready) = (self.request.clone(), self.ready.clone());
-        let (done, stop) = (self.done.clone(), ctx.cancel_token());
+        let (done, stop, ctx_) = (self.done.clone(), ctx.cancel_token(), ctx.clone());
         ctx.spawn(async move {
             let work = async {
                 ready.cancelled().await;
-                run(&agent, request).await
+                run(&ctx_, &agent, request).await
             };
             let result = tokio::select! {
                 result = work => result,
@@ -82,7 +84,11 @@ impl Plugin for CliRun {
 }
 
 /// Returns whether the turn was completed.
-async fn run(agent: &Arc<dyn AgentService>, request: Request) -> anyhow::Result<bool> {
+async fn run(
+    ctx: &Context,
+    agent: &Arc<dyn AgentService>,
+    request: Request,
+) -> anyhow::Result<bool> {
     let new_key = || RequestKey(Uuid::new_v4().to_string());
     let session = match request.session {
         Some(session) => session,
@@ -115,11 +121,20 @@ async fn run(agent: &Arc<dyn AgentService>, request: Request) -> anyhow::Result<
                     call,
                     ..
                 } if *of_turn == turn => {
-                    print::note(&format!("rejected `{}`: nobody can approve it", call.name));
-                    let answer = agent.respond(session.clone(), approval.clone(), Answer::Reject);
-                    if let Err(error) = answer.await {
-                        print::error(&error.to_string());
-                    }
+                    printer.end();
+                    let (agent, stop) = (agent.clone(), ctx.cancel_token());
+                    let (session, approval) = (session.clone(), approval.clone());
+                    let call = format!("{} {}", call.name, call.arguments);
+                    // Not here: the turn can end while the user thinks.
+                    ctx.spawn(async move {
+                        let answer = tokio::select! {
+                            answer = ask(call) => answer,
+                            () = stop.cancelled() => return,
+                        };
+                        if let Err(error) = agent.respond(session, approval, answer).await {
+                            print::error(&error.to_string());
+                        }
+                    })?;
                 }
                 SessionEvent::TurnEnded {
                     turn: ended,
@@ -148,4 +163,33 @@ async fn run(agent: &Arc<dyn AgentService>, request: Request) -> anyhow::Result<
         printer.item(item);
     }
     bail!("the events of the session stopped before the turn ended")
+}
+
+/// Shows the whole call and waits for the user. Everything but a yes is a no.
+async fn ask(call: String) -> Answer {
+    if !std::io::stdin().is_terminal() {
+        print::note(&format!(
+            "rejected, because stdin is not a terminal: {call}"
+        ));
+        return Answer::Reject;
+    }
+    let (send, line) = oneshot::channel();
+    // Not a thread of tokio: mh could not stop before the user pressed a key.
+    std::thread::spawn(move || {
+        // What was typed before is no answer to a question that nobody had seen.
+        let _ = tcflush(std::io::stdin(), QueueSelector::IFlush);
+        print::note(&format!("? {call}"));
+        print::prompt("Run this? [y/N] ");
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line);
+        let _ = send.send(read.map(|_| line));
+    });
+    match line.await {
+        Ok(Ok(line)) if is_yes(&line) => Answer::Approve,
+        _ => Answer::Reject,
+    }
+}
+
+fn is_yes(line: &str) -> bool {
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }

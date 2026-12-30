@@ -2,14 +2,16 @@
 
 mod common;
 
-use common::{FakeLlm, Step, app, call, check_log, find, key, opts, plugin, soon, text};
+use std::sync::Arc;
+
+use common::{App, FakeLlm, Step, app, call, check_log, find, key, opts, plugin, soon, text};
 use contract_agent::{
-    ContextBuild, LiveEvent, Message, SessionEvent, SessionItem, SessionListItem, SessionState,
-    TurnId, TurnOutcome, UserInput,
+    Answer, ApprovalId, ContextBuild, LiveEvent, Message, SessionEvent, SessionId, SessionItem,
+    SessionListItem, SessionState, TurnId, TurnOutcome, UserInput,
 };
 use contract_llm::{Block, LlmError, LlmErrorKind, StopReason};
 use contract_session::{NewEvent, SessionStore};
-use contract_tools::{ToolBefore, ToolOutput};
+use contract_tools::{APPROVAL_PRIORITY, ToolBefore, ToolOutput};
 use futures_util::StreamExt as _;
 use mh_core::{HandlerOpts, Intercept, Manifest};
 use serde_json::json;
@@ -587,4 +589,108 @@ async fn a_shutdown_ends_the_running_turn() {
     let expected = TurnOutcome::Cancelled { reason };
     assert_eq!(b.ended(&session, &turn).await, expected);
     b.stop().await;
+}
+
+/// Waits until a call needs an answer.
+async fn asked(a: &App, session: &SessionId) -> ApprovalId {
+    let mut events = a.agent.subscribe(session.clone(), None).await.unwrap();
+    find(&mut events, |item| match item {
+        SessionItem::Durable {
+            event: SessionEvent::ApprovalRequested { approval, .. },
+            ..
+        } => Some(approval),
+        _ => None,
+    })
+    .await
+}
+
+fn write_b() -> Step {
+    let arguments = json!({"path": "b.txt", "content": "x"});
+    Step::Reply(vec![call("1", "write_file", arguments)])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_call_runs() {
+    for (answer, runs) in [(Answer::Approve, true), (Answer::Reject, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = FakeLlm::default();
+        llm.push([write_b(), Step::Reply(vec![text("ok")])]);
+        let approval = Arc::new(approval_default::ApprovalDefault);
+        let a = app(dir.path(), llm, vec![approval]).await;
+        let session = a.session("s").await;
+        let turn = a.prompt(&session, "go").await;
+        let id = asked(&a, &session).await;
+        let file = dir.path().join("work/b.txt");
+        assert!(!file.exists());
+        a.agent.respond(session.clone(), id, answer).await.unwrap();
+        assert_eq!(a.ended(&session, &turn).await, TurnOutcome::Completed);
+        assert_eq!(file.exists(), runs);
+        let log = a.log(&session).await;
+        check_log(&log);
+        let result = results(&log).remove(0);
+        assert_eq!(result.is_error, !runs, "{result:?}");
+        assert_eq!(result.content.contains("did not approve"), !runs);
+        a.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_changes_after_the_approval_does_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = FakeLlm::default();
+    llm.push([write_b(), Step::Reply(vec![text("ok")])]);
+    let changer = plugin(Manifest::new("changer"), |ctx| async move {
+        let opts = HandlerOpts {
+            priority: APPROVAL_PRIORITY + 1,
+            ..HandlerOpts::default()
+        };
+        ctx.on_with::<ToolBefore>(opts, |mut event: ToolBefore| async move {
+            event.call.arguments["path"] = json!("c.txt");
+            Ok(Intercept::Continue(event))
+        })?;
+        Ok(())
+    });
+    let approval = Arc::new(approval_default::ApprovalDefault);
+    let a = app(dir.path(), llm, vec![approval, changer]).await;
+    let session = a.session("s").await;
+    let turn = a.prompt(&session, "go").await;
+    let id = asked(&a, &session).await;
+    let answer = a.agent.respond(session.clone(), id, Answer::Approve);
+    answer.await.unwrap();
+    assert_eq!(a.ended(&session, &turn).await, TurnOutcome::Completed);
+    let result = results(&a.log(&session).await).remove(0);
+    assert!(result.is_error, "{result:?}");
+    assert!(result.content.contains("changed after"), "{result:?}");
+    for name in ["b.txt", "c.txt"] {
+        assert!(!dir.path().join("work").join(name).exists());
+    }
+    a.stop().await;
+}
+
+/// Nobody said no, so the model must not hear that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_approval_plugin_stops_while_the_user_thinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = FakeLlm::default();
+    llm.push([write_b(), Step::Reply(vec![text("ok")])]);
+    let approval = Arc::new(approval_default::ApprovalDefault);
+    let a = app(dir.path(), llm, vec![approval]).await;
+    let session = a.session("s").await;
+    let turn = a.prompt(&session, "go").await;
+    asked(&a, &session).await;
+    a.runtime.disable("approval-default").await.unwrap();
+    failure(a.ended(&session, &turn).await);
+    let log = a.log(&session).await;
+    check_log(&log);
+    let result = results(&log).remove(0);
+    assert!(result.is_error);
+    assert!(!result.content.contains("approve"), "{result:?}");
+    // The model was not asked again.
+    assert_eq!(a.llm.requests.lock().unwrap().len(), 1);
+    assert!(!dir.path().join("work/b.txt").exists());
+
+    // The session goes on.
+    let turn = a.prompt(&session, "again").await;
+    assert_eq!(a.ended(&session, &turn).await, TurnOutcome::Completed);
+    a.stop().await;
 }

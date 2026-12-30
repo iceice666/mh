@@ -32,9 +32,20 @@ impl Table {
         table.add("agent-default", |host| {
             agent_default::AgentDefault::new(host.cwd.clone())
         });
+        table.add("approval-default", |_| approval_default::ApprovalDefault);
+        table.add_with("auth-siwc", |host, config| {
+            config.parse::<NoSettings>()?;
+            let siwc = siwc::Siwc::new(host.paths.data.clone());
+            let siwc = siwc.map_err(|e| config.error(e.to_string()))?;
+            Ok(auth_siwc::AuthSiwc::new(host.paths.data.clone(), siwc))
+        });
+        table.add("llm-anthropic-messages", |_| {
+            llm_anthropic_messages::LlmAnthropicMessages
+        });
         table.add_with("llm-core", |host, config| {
             llm_core::LlmCore::new(config, host.paths.config.clone())
         });
+        table.add("llm-openai-chat", |_| llm_openai_chat::LlmOpenaiChat);
         table.add("llm-openai-responses", |_| {
             llm_openai_responses::LlmOpenaiResponses
         });
@@ -45,6 +56,7 @@ impl Table {
             let own = host.paths.all().map(|dir| dir.to_path_buf());
             tool_fs::ToolFs::new(own.into())
         });
+        table.add("tool-shell", |_| tool_shell::ToolShell);
         table.add("tools-core", |host| {
             tools_core::ToolsCore::new(host.paths.data.clone())
         });

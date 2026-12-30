@@ -2,9 +2,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail};
+use auth_siwc::AuthSiwc;
+use cli_auth::CliAuth;
 use cli_run::{CliRun, Request};
 use mh_core::{Plugin, PluginState, Runtime};
 use mh_profile::{ConfigError, Paths, Profiles};
+use siwc::Siwc;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -120,11 +123,33 @@ pub async fn serve(launch_: Launch) -> anyhow::Result<ExitCode> {
 
 /// `mh run`: one prompt.
 pub async fn run(launch_: Launch, request: Request) -> anyhow::Result<ExitCode> {
-    let mut signals = Signals::new()?;
     let ready = CancellationToken::new();
-    let (done, mut result) = mpsc::unbounded_channel();
+    let (done, result) = mpsc::unbounded_channel();
     let mut plugins = launch_.plugins(|name| !name.starts_with("ui-") && name != "cli-run")?;
     plugins.push(Arc::new(CliRun::new(request, ready.clone(), done)));
+    command(plugins, ready, result).await
+}
+
+/// `mh auth ...`. The profile has no part in it: `auth-siwc` has no settings.
+pub async fn auth(paths: &Paths, request: cli_auth::Request) -> anyhow::Result<ExitCode> {
+    let siwc = Siwc::new(paths.data.clone())?;
+    let (done, result) = mpsc::unbounded_channel();
+    let mut plugins: Vec<Arc<dyn Plugin>> = Vec::new();
+    if request.needs_service() {
+        plugins.push(Arc::new(AuthSiwc::new(paths.data.clone(), siwc.clone())));
+    }
+    plugins.push(Arc::new(CliAuth::new(request, siwc, done)));
+    command(plugins, CancellationToken::new(), result).await
+}
+
+/// Runs the plugins until `result` says whether the command did its work, or until a
+/// signal comes. `ready` is cancelled when all plugins run.
+async fn command(
+    plugins: Vec<Arc<dyn Plugin>>,
+    ready: CancellationToken,
+    mut result: mpsc::UnboundedReceiver<bool>,
+) -> anyhow::Result<ExitCode> {
+    let mut signals = Signals::new()?;
     let runtime = tokio::select! {
         runtime = launch(plugins) => runtime?,
         code = signals.recv() => return Ok(code.into()),

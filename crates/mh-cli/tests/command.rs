@@ -1,18 +1,37 @@
 //! The program `mh` itself, against a model server in this process.
 
+use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustix::fs::{Mode, OFlags};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
-/// Answers each request with the next list of events, and keeps the bodies. When there
-/// is no list left, the request gets no answer.
+/// Like [`answers`], with the events of a stream for each request.
 async fn model_server(replies: Vec<Vec<Value>>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    answers(replies.iter().map(|events| sse(events)).collect()).await
+}
+
+fn sse(events: &[Value]) -> String {
+    let events: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{events}")
+}
+
+fn refusal(status: &str, code: &str) -> String {
+    let body = json!({"error": {"message": "no", "code": code}});
+    format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n{body}")
+}
+
+/// Gives each request the next answer, and keeps the bodies. When there is none left,
+/// the request gets no answer.
+async fn answers(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -37,12 +56,7 @@ async fn model_server(replies: Vec<Vec<Value>>) -> (String, Arc<Mutex<Vec<Value>
             };
             seen.lock().unwrap().push(body);
             match replies.next() {
-                Some(events) => {
-                    let events: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
-                    let head = "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
-                    let answer = format!("{head}{events}");
-                    socket.write_all(answer.as_bytes()).await.unwrap();
-                }
+                Some(answer) => socket.write_all(answer.as_bytes()).await.unwrap(),
                 None => open.push(socket),
             }
         }
@@ -129,6 +143,7 @@ async fn a_prompt_with_several_tools() {
                 1,
                 call("3", "write_file", json!({"path": "b", "content": "x"})),
             ),
+            item(2, call("4", "shell", json!({"command": "echo > c"}))),
             done(),
         ],
         vec![
@@ -153,14 +168,17 @@ async fn a_prompt_with_several_tools() {
     ] {
         assert!(err.contains(part), "`{part}` is not in: {err}");
     }
+    // Nobody can answer here.
+    assert_eq!(err.matches("stdin is not a terminal").count(), 2, "{err}");
     assert!(!home.path().join("work/b").exists());
+    assert!(!home.path().join("work/c").exists());
     let last = bodies.lock().unwrap().last().unwrap().clone();
     let result = last["input"].as_array().unwrap().last().unwrap().clone();
     assert!(
         result["output"]
             .as_str()
             .unwrap()
-            .contains("nobody can approve")
+            .contains("did not approve")
     );
 
     // The same session goes on.
@@ -171,7 +189,7 @@ async fn a_prompt_with_several_tools() {
     assert!(status.status.success(), "{err}");
     assert_eq!(out, "again\n");
     let inputs = bodies.lock().unwrap().last().unwrap()["input"].clone();
-    assert_eq!(inputs.as_array().unwrap().len(), 9);
+    assert_eq!(inputs.as_array().unwrap().len(), 11);
 
     // The key is in no file.
     let files = std::process::Command::new("grep")
@@ -310,4 +328,331 @@ async fn mistakes_are_explained() {
     let (status, _, err) = output(command).await;
     assert_eq!(status.status.code(), Some(1));
     assert!(err.contains("set TEST_KEY"), "{err}");
+}
+
+/// A terminal: the side of the user, and the side of the program.
+fn terminal() -> (File, File) {
+    let user = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&user).unwrap();
+    unlockpt(&user).unwrap();
+    let name = ptsname(&user, Vec::new()).unwrap();
+    let flags = OFlags::RDWR | OFlags::NOCTTY;
+    let program = rustix::fs::open(name, flags, Mode::empty()).unwrap();
+    (user.into(), program.into())
+}
+
+/// Reads stderr until it has `part`.
+async fn until(mh: &mut Child, part: &str) -> String {
+    let err = mh.stderr.as_mut().unwrap();
+    let mut seen = Vec::new();
+    let read = async {
+        while !String::from_utf8_lossy(&seen).contains(part) {
+            let n = err.read_buf(&mut seen).await.unwrap();
+            assert!(n > 0, "it ended: {}", String::from_utf8_lossy(&seen));
+        }
+    };
+    let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+    let seen = String::from_utf8_lossy(&seen).into_owned();
+    assert!(read.is_ok(), "`{part}` is not in: {seen}");
+    seen
+}
+
+/// What the model got as the results of its calls, in the last request.
+fn results(bodies: &Mutex<Vec<Value>>) -> Vec<String> {
+    let last = bodies.lock().unwrap().last().unwrap()["input"].clone();
+    let items = last.as_array().unwrap().iter();
+    items
+        .filter_map(|item| item["output"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_approves_at_the_terminal() {
+    let shell = |id, command| {
+        item(
+            id,
+            call(&id.to_string(), "shell", json!({"command": command})),
+        )
+    };
+    let (url, bodies) = model_server(vec![
+        vec![
+            shell(0, "echo one > a; echo out; exit 3"),
+            item(
+                1,
+                call("1", "write_file", json!({"path": "b", "content": "two"})),
+            ),
+            shell(2, "echo > c"),
+            done(),
+        ],
+        vec![item(0, message("ok")), done()],
+    ])
+    .await;
+    let home = home(&url);
+    let (mut user, program) = terminal();
+    let mut command = mh(home.path(), &["run", "go"]);
+    let mut mh = command.stdin(program).spawn().unwrap();
+    // The whole call is shown, and nothing has run yet.
+    let shown = until(&mut mh, "[y/N] ").await;
+    assert!(shown.contains("echo one > a; echo out; exit 3"), "{shown}");
+    assert!(!home.path().join("work/a").exists());
+    user.write_all(b"y\n").unwrap();
+    until(&mut mh, "[y/N] ").await;
+    // The second line comes too early for the next question.
+    user.write_all(b"yes\nyes\n").unwrap();
+    until(&mut mh, "[y/N] ").await;
+    // Only a yes counts.
+    user.write_all(b"\n").unwrap();
+    let (status, out, err) = finish(mh).await;
+    assert!(status.success(), "{err}");
+    assert_eq!(out, "ok\n");
+    let read = |name: &str| std::fs::read_to_string(home.path().join("work").join(name));
+    assert_eq!(read("a").unwrap(), "one\n");
+    assert_eq!(read("b").unwrap(), "two");
+    assert!(read("c").is_err());
+    let results = results(&bodies);
+    assert_eq!(results[0], "Error: out\n[exit code 3]");
+    assert!(results[2].contains("did not approve"), "{}", results[2]);
+}
+
+async fn finish(mh: Child) -> (std::process::ExitStatus, String, String) {
+    let limit = Duration::from_secs(30);
+    let output = tokio::time::timeout(limit, mh.wait_with_output()).await;
+    let output = output.expect("mh ends").unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status, text(&output.stdout), text(&output.stderr))
+}
+
+/// Ctrl-C has to work although a thread still reads from the terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_during_a_question() {
+    let write = json!({"path": "b", "content": "x"});
+    let ask = vec![item(0, call("1", "write_file", write)), done()];
+    let (url, _) = model_server(vec![ask]).await;
+    let home = home(&url);
+    let (_user, program) = terminal();
+    let mut command = mh(home.path(), &["run", "go"]);
+    let mut mh = command.stdin(program).spawn().unwrap();
+    until(&mut mh, "[y/N] ").await;
+    interrupt(&mut mh).await;
+    assert_eq!(outcomes(home.path()), [stopped()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_process_leaves_a_session_that_goes_on() {
+    let write = json!({"path": "b", "content": "x"});
+    let (url, bodies) = model_server(vec![
+        vec![item(0, call("1", "write_file", write)), done()],
+        vec![item(0, message("fine")), done()],
+        // The third request gets no answer, and the fourth is the last test.
+    ])
+    .await;
+    let home = home(&url);
+    let (_user, program) = terminal();
+    let mut command = mh(home.path(), &["run", "go"]);
+    let mut first = command.stdin(program).spawn().unwrap();
+    // While it waits for the user.
+    let shown = until(&mut first, "[y/N] ").await;
+    let session = shown.split_once("session ").unwrap().1;
+    let session = session.lines().next().unwrap();
+    first.kill().await.unwrap();
+
+    let more = |prompt| mh(home.path(), &["run", "--session", session, prompt]);
+    let (status, out, err) = output(more("And now?")).await;
+    assert!(status.status.success(), "{err}");
+    assert_eq!(out, "fine\n");
+    assert!(!home.path().join("work/b").exists());
+    // The call has a result, but it does not say that the user refused.
+    let results = results(&bodies);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].contains("did not approve"), "{}", results[0]);
+
+    // While the model writes.
+    let mut third = more("wait").spawn().unwrap();
+    until_requests(&bodies, 3).await;
+    third.kill().await.unwrap();
+    let mut fourth = more("again").spawn().unwrap();
+    until_requests(&bodies, 4).await;
+    let last = bodies.lock().unwrap()[3]["input"].clone();
+    let last = last.as_array().unwrap().last().unwrap()["content"].clone();
+    assert_eq!(last, "again");
+    interrupt(&mut fourth).await;
+    let outcomes = outcomes(home.path());
+    assert_eq!(outcomes.len(), 4);
+    for killed in [0, 2] {
+        let reason = outcomes[killed]["failed"]["reason"].as_str();
+        assert!(
+            reason.is_some_and(|r| r.contains("mh stopped")),
+            "{outcomes:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_reasoning_does_not_go_to_another_model() {
+    let reasoning = json!({"type": "reasoning", "summary": [], "encrypted_content": "opaque"});
+    let responses = |text| sse(&[item(0, reasoning.clone()), item(1, message(text)), done()]);
+    let chat = json!({"choices": [{"delta": {"content": "hi", "reasoning": "chat-thought"},
+        "finish_reason": "stop"}]});
+    let chat = sse(&[chat, json!("[DONE]")]);
+    let (url, bodies) = answers(vec![
+        responses("one"),
+        responses("two"),
+        chat,
+        responses("four"),
+    ])
+    .await;
+    let home = home(&url);
+    let file = home.path().join("config/mh/desktop.toml");
+    let profile = std::fs::read_to_string(&file).unwrap();
+    let profile = profile
+        .replace("[\"local\"]", "[\"local\", \"other\"]")
+        .replace("\"local/m\"", "\"MODEL\"");
+    let other = format!(
+        "\n[plugin.llm-core.provider.other]\nbase_url = {{ openai-chat = \"{url}\" }}\n\
+         api_key_env = \"TEST_KEY\"\nprotocol = \"openai-chat\"\n"
+    );
+    let mut session = String::new();
+    for model in ["local/m", "local/n", "other/m", "local/m"] {
+        std::fs::write(&file, profile.replace("MODEL", model) + &other).unwrap();
+        let mut args = vec!["run", "go"];
+        if !session.is_empty() {
+            args.extend(["--session", &session]);
+        }
+        let (status, _, err) = output(mh(home.path(), &args)).await;
+        assert!(status.status.success(), "{model}: {err}");
+        let id = err.split_once("session ").unwrap().1;
+        session = id.lines().next().unwrap().to_string();
+    }
+    let bodies = bodies.lock().unwrap();
+    // Another model of the same provider, then another provider with another protocol.
+    for body in &bodies[1..3] {
+        assert!(!body.to_string().contains("opaque"), "{body}");
+    }
+    // Back at the first model: its own reasoning, and nothing of the others.
+    let last = bodies[3].to_string();
+    assert_eq!(last.matches("opaque").count(), 1, "{last}");
+    assert!(!last.contains("chat-thought"));
+    for text in ["one", "two", "hi"] {
+        assert!(last.contains(&format!("\"{text}\"")), "{last}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_does_not_repeat_the_text() {
+    let delta = |text| json!({"type": "response.output_text.delta", "delta": text});
+    let run = async |first: &'static str, on_terminal: bool| {
+        let (url, bodies) = model_server(vec![
+            // The connection ends too early.
+            vec![delta(first)],
+            vec![
+                delta("Hello "),
+                delta("world"),
+                item(0, message("Hello world")),
+                done(),
+            ],
+        ])
+        .await;
+        let home = home(&url);
+        let mut command = mh(home.path(), &["run", "go"]);
+        if !on_terminal {
+            let (status, out, err) = output(command).await;
+            assert!(status.status.success(), "{err}");
+            return out;
+        }
+        let (mut user, program) = terminal();
+        let mh = command.stdout(program).spawn().unwrap();
+        drop(command);
+        let screen = tokio::task::spawn_blocking(move || {
+            let mut screen = Vec::new();
+            let mut part = [0; 1024];
+            // Linux gives an error at the end.
+            while let Ok(n) = user.read(&mut part)
+                && n > 0
+            {
+                screen.extend_from_slice(&part[..n]);
+            }
+            String::from_utf8(screen).unwrap()
+        });
+        let (status, _, err) = finish(mh).await;
+        assert!(status.success(), "{err}");
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        screen.await.unwrap().replace('\r', "")
+    };
+    let (same, different, file) = tokio::join!(
+        run("Hello wor", true),
+        run("Good", true),
+        run("Good", false)
+    );
+    assert_eq!(same, "Hello world\n");
+    // This cannot be taken back, so the reply starts on a new line.
+    assert_eq!(different, "Good\nHello world\n");
+    assert_eq!(file, "Hello world\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chatgpt_plan() {
+    let (url, bodies) = answers(vec![
+        sse(&[item(0, message("hi")), done()]),
+        refusal(
+            "429 Too Many Requests",
+            "subscription_sharing_usage_limit_exceeded",
+        ),
+        refusal("401 Unauthorized", "token_revoked"),
+    ])
+    .await;
+    let home = home("http://127.0.0.1:1");
+    let profile = format!(
+        "[profile]\nextends = \"desktop\"\n[plugin.llm-core]\nproviders = [\"openai\"]\n\
+         default_model = \"openai/m\"\n[plugin.llm-core.auth]\nopenai = \"siwc\"\n\
+         [plugin.llm-core.provider.openai]\nbase_url = {{ openai-responses = \"{url}\" }}\n"
+    );
+    std::fs::write(home.path().join("config/mh/desktop.toml"), profile).unwrap();
+    let run = || output(mh(home.path(), &["run", "x"]));
+
+    let (status, _, err) = run().await;
+    assert_eq!(status.status.code(), Some(1));
+    assert!(err.contains("run `mh auth login openai`"), "{err}");
+
+    // The file as `mh auth import` takes it.
+    let (status, id, err) = output(mh(home.path(), &["auth", "host-id"])).await;
+    assert!(status.status.success(), "{err}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.unwrap().as_secs();
+    let record = json!({
+        "provider": "openai", "host_id": id.trim(), "client_id": "c", "subject": "s",
+        "email": "a@b", "signed_in_at": now,
+        "tokens": {"access": "the-token", "refresh": "r", "id": "i",
+            "expires_at": now + 3000, "scopes": []},
+    });
+    let file = home.path().join("work/credentials.json");
+    std::fs::write(&file, record.to_string()).unwrap();
+    let (status, _, err) = output(mh(home.path(), &["auth", "import", "credentials.json"])).await;
+    assert!(status.status.success(), "{err}");
+    assert!(err.contains("Signed in as a@b"), "{err}");
+
+    let (status, out, err) = run().await;
+    assert!(status.status.success(), "{err}");
+    assert_eq!(out, "hi\n");
+    let first = bodies.lock().unwrap()[0].clone();
+    assert_eq!(first["tools"], Value::Null);
+    assert_eq!(first["input"][0]["type"], "additional_tools");
+
+    // The plan is used up. There is no second request.
+    let (status, _, err) = run().await;
+    assert_eq!(status.status.code(), Some(1));
+    assert!(
+        err.contains("See Usage in the settings of ChatGPT"),
+        "{err}"
+    );
+    assert_eq!(bodies.lock().unwrap().len(), 2);
+    let last = outcomes(home.path()).pop().unwrap();
+    assert!(last["failed"].is_object(), "{last}");
+
+    // The provider ended the session. After this, there is no request at all.
+    for _ in 0..2 {
+        let (status, _, err) = run().await;
+        assert_eq!(status.status.code(), Some(1));
+        assert!(err.contains("run `mh auth login openai`"), "{err}");
+        assert_eq!(bodies.lock().unwrap().len(), 3);
+    }
 }

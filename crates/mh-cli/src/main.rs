@@ -1,9 +1,11 @@
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
+use contract_auth::{HostId, ProviderId};
 use contract_session::SessionId;
 use mh_cli::{Launch, Table};
 use mh_profile::Paths;
@@ -33,6 +35,42 @@ enum Command {
         session: Option<String>,
         prompt: String,
     },
+    /// Sign in with ChatGPT, for this machine or for another one
+    #[command(subcommand)]
+    Auth(Auth),
+}
+
+#[derive(Subcommand)]
+enum Auth {
+    /// Sign in to a provider in the browser. Only `openai` has a sign-in
+    Login { provider: String },
+    /// Sign in for another machine, and write the credentials to a file
+    Export {
+        /// What `mh auth host-id` prints on the other machine
+        #[arg(long)]
+        host_id: String,
+        /// The file to make. It must not be there yet
+        #[arg(long, default_value = "mh-credentials.json")]
+        file: PathBuf,
+    },
+    /// Take the credentials from a file of `mh auth export`
+    Import { file: PathBuf },
+    /// Print the id of this machine
+    HostId,
+}
+
+impl From<Auth> for cli_auth::Request {
+    fn from(auth: Auth) -> Self {
+        match auth {
+            Auth::Login { provider } => Self::Login(ProviderId(provider)),
+            Auth::Export { host_id, file } => Self::Export {
+                host: HostId(host_id),
+                file,
+            },
+            Auth::Import { file } => Self::Import(file),
+            Auth::HostId => Self::HostId,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -58,12 +96,16 @@ async fn start(args: Args) -> anyhow::Result<ExitCode> {
         .create()
         .context("cannot make the directories of mh")?;
     mh_cli::log::start(&paths.state, std::env::var("MH_LOG").ok().as_deref())?;
+    if let Some(Command::Auth(auth)) = args.command {
+        return mh_cli::auth(&paths, auth.into()).await;
+    }
     let launch = |profile| Launch {
         table: Table::built_in(),
         paths,
         profile,
     };
     match args.command {
+        Some(Command::Auth(_)) => unreachable!("handled above"),
         None => mh_cli::serve(launch(args.profile)).await,
         Some(Command::Run {
             profile,

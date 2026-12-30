@@ -74,7 +74,8 @@ async fn two_plugins_for_one_service() {
 
     // One takes the place of the other.
     let swap = "[profile]\nextends = \"desktop\"\nadd = [\"other-llm\"]\n\
-                remove = [\"llm-core\", \"llm-openai-responses\"]\n";
+                remove = [\"llm-core\", \"llm-openai-chat\", \"llm-openai-responses\", \
+                \"llm-anthropic-messages\"]\n";
     let plugins = build(&table, &read(&host, "swap", swap), &host, |_| true).unwrap();
     launch(plugins).await.unwrap().shutdown().await;
 }

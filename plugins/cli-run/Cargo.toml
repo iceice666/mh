@@ -15,5 +15,6 @@ contract-agent.workspace = true
 contract-llm.workspace = true
 futures-util.workspace = true
 mh-core.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 tokio = { workspace = true, features = ["macros", "sync"] }
 uuid.workspace = true

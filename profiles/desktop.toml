@@ -2,11 +2,16 @@
 plugins = [
     "session-sqlite",
     "llm-core",
+    "llm-openai-chat",
     "llm-openai-responses",
+    "llm-anthropic-messages",
+    "auth-siwc",
     "tools-core",
     "tool-fs",
+    "tool-shell",
     "agent-default",
+    "approval-default",
 ]
 
 [plugin.llm-core]
-providers = ["openai", "opencode-zen", "opencode-go"]
+providers = ["openai", "anthropic", "opencode-zen", "opencode-go"]
