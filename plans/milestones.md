@@ -14,8 +14,8 @@
 | 路徑限制 | 「先解析 symlink 再比對」擋得住哪些離開 `cwd` 的方法？ | `tool-fs` 怎麼打開檔案，見[預設的 agent loop](agent.md#預設的-agent-loop) | 步驟 2a 之前 | 做完了，見[結果](#路徑限制的結果) |
 | Profile 的錯誤位置 | 設定型別由插件自己定義、又有 `extends` 時，錯誤還指得出檔案和行號嗎？ | `mh-profile` 交給插件建構函式的型別，見 [profiles.md](profiles.md) | 步驟 2a 之前 | 做完了，見[結果](#profile-的錯誤位置的結果) |
 | HTTP 和 SSE | reqwest 在 dev shell 裡編得起來嗎？丟掉回應就能取消嗎？逾時怎麼設？ | 三個協定插件，見 [LLM provider](llm-auth.md#llm-provider) | 步驟 2a 之前 | 做完了，見[結果](#http-和-sse-的結果)和 [gateway 的模型清單](#gateway-的模型清單) |
-| Responses 的真實串流 | 事件的形狀、tool call、推理區塊、用量、串流中途的錯誤 | `Llm` 的訊息和串流型別 | 寫 `contracts/llm` 之前 | 還沒做，要一把 OpenAI 的 API key |
-| SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 還沒做 |
+| Responses 的真實串流 | 事件的形狀、tool call、推理區塊、用量、串流中途的錯誤 | `Llm` 的訊息和串流型別 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 和方案額度做完了，見[結果](#responses-的真實串流的結果)；用 OpenAI 的 API key 還沒測 |
+| SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 三件事都成立，見[結果](#siwc-的結果)；真的換機器還沒測 |
 
 ### gpui 加 tokio 的結果
 
@@ -201,9 +201,71 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 - Request id 的 header 各家不同：`x-request-id`、`request-id`、`x-opencode-log-id`。
 - Zen 的免費模型不帶 key 時回 429，`retry-after` 是 4383 秒，訊息說免費模型只給 OpenCode 自己的 client 用。`retry-after` 很長時不該照著等。
 
-真實的 Responses 串流沒有測，那要一把 API key。
+真實的 Responses 串流另外做，見[下一節](#responses-的真實串流的結果)。
 
 寫進了 [LLM provider](llm-auth.md#llm-provider)。
+
+### Responses 的真實串流的結果
+
+2026-12-30 在 macOS 上做，程式是 `probes/responses-stream`。全部經過 OpenCode Go，主要用 `gpt-6-luna`，每個情境只跑一到兩次。Gateway 有可能改過請求或事件；用方案額度直接連 OpenAI 的差別在[下一節](#siwc-的結果)。用 OpenAI 的 API key 沒有測。
+
+| 問題 | 結果 |
+| --- | --- |
+| 事件的順序 | `response.created`、`response.in_progress`，每個 item 一組 `output_item.added` 到 `output_item.done`，最後是 `response.completed`。用量只在最後一個事件裡 |
+| Item 會交錯嗎 | GPT 和 Grok 不會。經過 gateway 轉換的模型會：GLM、Claude 和 Gemini 的兩個 tool call 同時開著，GLM 的推理區塊在文字開始之後才結束 |
+| 平行的 tool call | 一次回覆裡有兩個 `function_call`，各有自己的 `call_id` |
+| Tool 的三種宣告方式 | 直接放在 `tools`、放進 namespace、用 `additional_tools` 都通。放進 namespace 時，`function_call` 多一個 `namespace` 欄位，`name` 不含前綴 |
+| 推理區塊 | `store: false` 時預設就帶 `encrypted_content`，不用 `include`。一次回覆可能有很多個，最多看到 11 個。原樣送回去可以用，input 從 232 變成 257 個 token |
+| 送回別的模型或壞掉的推理區塊 | 在 Go 上不會報錯。`gpt-5.6-luna` 收到 `gpt-6-luna` 的，或密文被改過時，input 都是 232 個 token，跟沒送一樣 |
+| 去掉 item 的 `id` | 可以，推理區塊照樣有效 |
+| 有 tool call 但沒有結果 | 拒絕：`No tool output found for function call`。HTTP 是 200，第一個事件就是 `error` |
+| 串流中途的錯誤 | Context 超過上限時 HTTP 是 200，先收到 `response.created` 和 `response.in_progress`，再收到 `error`，`code` 是 `context_length_exceeded` |
+| 輸出被 `max_output_tokens` 切斷 | 以 `response.incomplete` 結束，有用量，`incomplete_details.reason` 是 `max_output_tokens`。可能只有推理，沒有文字 |
+| Prompt cache | 6316 個 token 的 input，第二次有 6304 個從 cache 讀。`usage` 另外有 `cache_write_tokens` |
+| 最長的沉默 | 兩個事件之間最多 9.4 秒，出現在 Claude。`gpt-6-luna` 用 `high` 想了 50 秒，中間最多停 5 秒，不要求摘要時也一樣。第一個事件最慢 7.7 秒，出現在 Gemini |
+
+- `error` 事件的內容在 `error` 物件裡：`{"type": "error", "error": {"message", "type", "param", "code"}}`。
+- 錯誤的 `type` 不能用來決定要不要重試：Go 沒有的模型回 400，`type` 卻是 `server_error`。
+- Item 的種類只能看 `type`，不能看 `id` 的開頭。Muse 有一則 `message` 的 id 是 `rs_` 開頭。
+- `message` 有 `phase` 欄位，值是 `commentary` 或 `final_answer`。OpenAI 要求送回歷史時保留它。不是每個模型都有。
+
+只有 gateway 才有的事：
+
+- Go 的請求一定要帶 `x-opencode-session`，少了就回 400 `MissingSessionID`。
+- 有 Go 訂閱的 key 用 Zen 的 URL 呼叫 Go 已經包含的模型時，回 403，訊息要求改用 Go。
+- 不接受 `previous_response_id`。
+- **Gemini 走 Chat Completions 和 Responses 都可以**，包括 tool call 和帶結果的第二輪。走 Responses 時 tool 不能帶 `strict: true`，不然回 400。Gateway 把 Google 的 thought signature 包在推理區塊的 `encrypted_content` 裡，裡面有 session id；換了 session id 還能不能用沒有測。這是在 Go 上測的，Zen 沒有測。
+
+還沒回答的：用 OpenAI 的 API key 時的錯誤事件、429 真正的 `retry-after`，以及 `xhigh` 和 `max` 會沉默多久。
+
+寫進了 [LLM provider](llm-auth.md#llm-provider)。
+
+### SIWC 的結果
+
+2026-12-30 在 macOS 上做，程式是 `probes/siwc`，推理的部分用 `probes/responses-stream` 的 `plan`，模型是 `gpt-6-luna`。同一台電腦上用兩個 host id 各登入一次，`server` 那份代表要搬走的憑證，沒有真的搬到另一台機器。
+
+| 問題 | 結果 |
+| --- | --- |
+| 用 server 的 host id 登入 | 可以。沿用第一次核發的 `client_id`，只換 host id。拿到的憑證能列模型、推理、refresh |
+| 同一個 `client_id` 底下的兩份 session | Refresh 互不影響：`server` refresh 之後，`laptop` 的 access token 照樣能用，也能自己 refresh。撤銷也一樣：撤銷 `server` 之後，`laptop` 照常使用和 refresh |
+| 撤銷之後 | 撤銷 refresh token 回 200，body 是空的。那份 session 的 access token 馬上失效，回 401 `token_revoked`；refresh 回 400 `invalid_grant` |
+| 推理帶到下一輪 | 可以，不用 `include`。同一個問題，帶著推理區塊時 input 是 128 個 token，去掉是 58 個 |
+| 壞掉的推理區塊 | 回 400 `invalid_encrypted_content`，整個請求失敗。Go 是默默丟掉 |
+| 方案額度的推理區塊送到 Go | 默默丟掉，input 是 58 個 token。反方向沒有測 |
+| 提早 refresh | 不會被拒絕。`earliest_refresh_at` 在 54 分鐘後，但剛拿到就 refresh 也成功。舊的 access token 之後還能用 |
+
+跟 Go 不一樣的地方：
+
+- 成功的串流**沒有 `content-type`**。要用 status 判斷，不能檢查是不是 `text/event-stream`。
+- 推理摘要一段只來一個 delta，不是逐字。兩個事件之間最多停了 10.3 秒。
+- 多一種 `response.metadata` 事件，位置不固定，內容是審查的分類。不認識的事件要跳過。
+- 欄位不支援、`role` 是 `system`、`input` 是字串，都回 400 `{"detail": "..."}`，沒有 `error` 物件。模型不存在時兩個都有。
+- 文件說不行、但這次沒有被拒絕的：直接放在 `tools` 的 function、`max_output_tokens`。還是照文件做，因為流程還在 preview。
+- `GET /v1/models` 的形狀跟一般的不同：清單在 `models`，名稱是 `slug`，上限是 `context_window`，只顯示 `visibility` 是 `list` 的。
+- 同一個模型的 context 上限會因 provider 而不同：`gpt-6-luna` 在方案額度是 272,000，在 Go 是 1,050,000。
+- Callback 帶有 `iss`。沿用 `client_id` 登入時，callback 沒有 `client_id`。
+
+寫進了 [LLM provider 與登入](llm-auth.md)。
 
 ### Gateway 的模型清單
 
@@ -220,10 +282,10 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
   | Messages | 19 | Anthropic 16、Alibaba 3 |
   | Google 的 `generate-content` 和 `interactions` | 10 | Google |
 
-- Zen 上的 10 個 Gemini 都只列 Google 的兩種協定，沒有 Chat Completions。文件說每個文字模型也能透過其他協定呼叫，但清單上看不到這件事，要有 key 才能實測。
+- Zen 上的 10 個 Gemini 都只列 Google 的兩種協定，沒有 Chat Completions。文件說每個文字模型也能透過其他協定呼叫，但清單上看不到這件事。後來在 Go 上[實測](#responses-的真實串流的結果)是通的。
 - Go 有 34 個文字模型：Chat Completions 21 個、Messages 7 個、Responses 6 個、Google 的格式 1 個。其中一個同時列了 Chat Completions 和 Messages。
 
-這回答了[未決問題](decisions.md#未決問題)裡「OpenCode Go 每個模型走哪種協定」，也讓「Zen 上的 Gemini 能不能走 Chat Completions」看起來不樂觀。寫進了 [LLM provider](llm-auth.md#llm-provider)。
+這回答了[未決問題](decisions.md#未決問題)裡「OpenCode Go 每個模型走哪種協定」。寫進了 [LLM provider](llm-auth.md#llm-provider)。
 
 ## 1. Runtime 核心
 

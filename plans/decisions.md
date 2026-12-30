@@ -225,10 +225,10 @@ LLM：
 
 還要實測才知道的事：
 
-- [SIWC 的三件事](llm-auth.md#要實測的事)：用 server 的 host id 登入、同一個 `client_id` 底下不同 host 的 session、方案額度能不能取回加密的推理內容。
-- [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。[模型清單](milestones.md#gateway-的模型清單)上 Gemini 只列了 Google 的協定，所以多半不行；要有 key 才能確定。
+- [SIWC](milestones.md#siwc-的結果) 剩下的一件事：把憑證真的搬到另一台機器。原本的三個問題都成立。
+- [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。在 Go 上可以，Zen 還沒測。
 - [gpui 加 tokio](milestones.md#gpui-加-tokio-的結果) 在 macOS 上的啟動、結束和切換 headless。實驗只在 Linux 的 Wayland 上做過。
-- Responses 的真實串流：事件的形狀、tool call、推理區塊、用量、串流中途的錯誤。要一把 OpenAI 的 API key，在寫 `contracts/llm` 之前做。
+- 用 OpenAI 的 API key 的 Responses 串流。OpenCode Go 和方案額度都[測過](milestones.md#responses-的真實串流的結果)了，這一種還沒有。
 - [`tool-fs`](milestones.md#路徑限制的結果) 在 macOS 上用 `O_NOFOLLOW_ANY` 打開檔案。實驗只在 Linux 上做過。
 - [事件 log](milestones.md#sqlite-的事件-log-和檔案鎖的結果) 在斷電之後的狀態。實驗只 kill 了 process。
 

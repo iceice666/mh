@@ -22,15 +22,17 @@
 兩個 gateway 要注意的地方：
 
 - OpenCode 的文件現在把 Zen 叫做 Console models，舊的網址會轉過去。這份 spec 沿用 Zen 這個名稱。
-- Zen 上 Gemini 的原生協定是 Google 的格式，mh 沒有實作。[Zen 的文件](https://opencode.ai/docs/console/models/)說每個文字模型也能透過其他協定呼叫，由 gateway 轉換。第一版靠這個讓 Gemini 走 `llm-openai-chat`，實作時要實測；不行的話，第一版就不支援 Zen 上的 Gemini。2026-12-30 的[模型清單](milestones.md#gateway-的模型清單)上，Gemini 只列了 Google 的兩種協定，所以多半不行。
+- Zen 上 Gemini 的原生協定是 Google 的格式，mh 沒有實作。[Zen 的文件](https://opencode.ai/docs/console/models/)說每個文字模型也能透過其他協定呼叫，由 gateway 轉換。第一版靠這個讓 Gemini 走 `llm-openai-chat`。模型清單上 Gemini 只列了 Google 的兩種協定，但在 Go 上[實測](milestones.md#responses-的真實串流的結果)是通的，包括 tool call；Zen 沒有測。
 - OpenCode Go 不在上面的表裡，它三種協定的模型都有。[Go 的文件](https://opencode.ai/docs/console/go/)說它的文字模型一樣能透過其他協定呼叫。
 - 兩個 gateway 的模型清單不用 key 就拿得到：`GET https://opencode.ai/zen/v1/models` 和 `GET https://opencode.ai/inference/go/v1/models`。每個模型列出它支援的協定、各協定的 base URL、context 的上限和價格。`llm-core` 從這份清單建立這兩個 provider 的模型表，不內建。
-- Gateway 可能要求額外的 header，例如 OpenCode Go 的文件提到的 `x-opencode-session`。
+- 每個請求都帶 `x-opencode-session`，同一個 session 用同一個值。Go 少了它就回 400。Go 的文件另外要求 client 用自己的 user agent。
+- 有 Go 訂閱的 key 不能用 Zen 的 URL 呼叫 Go 已經包含的模型，會回 403。這時把錯誤訊息原樣給使用者看，不自動換 provider。
+- 經過轉換的模型不一定接受 `strict: true`，例如 Gemini。Tool 只在模型清單的 `api.*.capabilities.tools.strict` 是 `true` 時才帶它。
 
 執行時的規則：
 
-- 推理區塊只有在 provider、模型和認證方式都跟產生它的那次相同時，才原樣送回去；有一項不同就不送。只看協定不夠，因為同一個協定的端點可能服務不同廠商的模型，例如 Zen 的 Responses 端點同時有 GPT 和 Grok。
-- 用方案額度時請求帶 `store: false`，所以多輪之間的推理要靠 log 裡存的推理區塊帶回去。方案額度拿不拿得到這些區塊還不知道，見[要實測的事](#要實測的事)。
+- 推理區塊只有在 provider、模型和認證方式都跟產生它的那次相同時，才原樣送回去；有一項不同就不送。送錯的後果各家不同：Go 默默丟掉，方案額度可能整個請求回 400 `invalid_encrypted_content`。只看協定不夠，因為同一個協定的端點可能服務不同廠商的模型，例如 Zen 的 Responses 端點同時有 GPT 和 Grok。
+- 用方案額度時請求帶 `store: false`，所以多輪之間的推理要靠 log 裡存的推理區塊帶回去。`store: false` 時預設就會附上，不用 `include`。方案額度也[實測](milestones.md#siwc-的結果)過。
 - 遇到 429 和 5xx 會退避重試，建議最多 3 次。之後 turn 以失敗結束。重試時 `AssistantDelta` 的嘗試次數加一，見 [Session 事件](agent.md#session-事件)。
 - `retry-after` 超過一個上限時不重試，turn 直接以失敗結束。Zen 的免費額度用完時回的 `retry-after` 超過一小時。
 
@@ -39,6 +41,11 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 - 協定插件用 reqwest 和它預設的 rustls，SSE 用 eventsource-stream。
 - 不設整個請求的時限，那會切斷還在進行的串流。設連線的時限，以及兩次讀取之間的時限。
 - 取消一次模型呼叫就是丟掉 response，不用另外通知 server。
+- HTTP 200 不代表請求被接受。Context 超過上限和少了 tool 結果都是 200，之後才在串流裡送 `error` 事件。協定插件要把它當成跟非 2xx 一樣的錯誤，用 `code` 分辨種類。
+- 不檢查成功回應的 `content-type`，方案額度的串流沒有這個 header。不認識的事件種類跳過。
+- 要不要重試看 status 和 `code`，不看錯誤的 `type`。
+- 串流中的 item 用 `output_index` 分開累積，因為兩個 item 可能交錯。
+- 送回歷史時保留 `message` 的 `phase`。每個 `function_call` 都要有對應的結果，不然整個請求被拒絕。
 - 收到協定的結束事件才算成功。Body 正常結束但少了結束事件時 reqwest 不會回報錯誤，協定插件要自己把它當成失敗。
 - 非 2xx 的回應要自己看 status，reqwest 不把它當成錯誤。錯誤的 body 各家形狀不同，也可能不是 JSON：找得到 `error.message` 就用，找不到就用整段文字。
 - 分辨失敗的種類時，逾時看 reqwest 的 `is_timeout()`，連不上看 `is_connect()`。連線中途斷掉落在 `is_decode()`，不是 `is_body()`。
@@ -69,16 +76,19 @@ OpenAI 這個 provider 可以用使用者的 ChatGPT 方案額度，走 OpenAI �
 - `redirect_uri` 是 `http://127.0.0.1:<port>/auth/callback`。不能換成 `localhost`，只有 port 可以變。同一次登入裡，授權請求和換 token 要用完全相同的 URI。
 - 第一次註冊用 `client_id=dynamic_agent_client` 並帶 `agent_name_hint`。之後改用拿到的 `client_id`，不再帶 `agent_name_hint`。
 - `agent_name_hint` 固定是 `mh`，每次安裝都一樣。`dynamic_agent_client` 不能存成核發的 id。
-- Callback 帶回來的 client id 跟送出的不同時，拒絕這次結果。
+- Callback 帶回來的 client id 跟送出的不同時，拒絕這次結果。沿用 `client_id` 登入時 callback 可以沒有它。
+- Callback 有 `iss` 時，檢查它是 `https://auth.openai.com`。
 - 每次登入都用新的 `state`、`nonce` 和 PKCE verifier。
 - 用 OpenAI 公布的 JWKS 驗 ID token 的簽章，再檢查 issuer、audience、到期時間和 `nonce`。
 - 檢查 token 回應裡核發的 scope 包含 `chatgpt.tokens.use.direct`，之後才送推理請求。
 - Access token 的效期是一小時，快到期時 refresh。Refresh token 的效期是 30 天，每次 refresh 換一個新的，所以 server 閒置超過 30 天就要重新推一次憑證。
 - Refresh 之後，access token、到期時間、scope 和新的 refresh token 一起原子性寫入，檔案權限是 `0600`。
 - 同一份憑證的 refresh 一次只做一個。`auth-siwc` 在 process 內用一把鎖，process 之間靠[資料目錄的鎖](profiles.md#檔案位置)。兩邊同時 refresh 會讓其中一個 token 作廢。
-- Refresh 回傳 `invalid_grant`、`refresh_token_reused` 這類表示 token 不能再用的錯誤時，清掉這份 token，讓 `AuthService::status` 回報需要重新登入，不重試。
+- Refresh 回傳 `invalid_grant`、`refresh_token_reused` 這類表示 token 不能再用的錯誤，或推理請求回傳 401 `token_revoked` 時，清掉這份 token，讓 `AuthService::status` 回報需要重新登入，不重試。
 - 帳號用「核發的 `client_id` 加驗證過的 `sub`」識別，每一組一份記錄，不同組的記錄互不覆蓋。每個 provider 另外記一個使用中的鍵，`llm-core` 只用這一筆。第一版一次只用一個帳號，但儲存格式照這個鍵，之後加多帳號不用搬資料。
 - Token 和授權用的 URL 不寫進 log。
+- 換 token 和 refresh 都要帶 `resource=https://api.openai.com/v1`。Token 回應裡有 `earliest_refresh_at`，正常情況照它排 refresh 的時間；實測時提早 refresh 也會成功。
+- 方案額度的請求在進到 Responses 之前被拒絕時，body 是 `{"detail": "..."}`，沒有 `error` 物件。其餘的錯誤碼照 [Errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)：`subscription_sharing_usage_unavailable` 和 `subscription_sharing_user_unavailable` 可以退避重試，其他的不重試。
 
 ### 方案額度的請求限制
 
@@ -92,7 +102,7 @@ OpenAI 這個 provider 可以用使用者的 ChatGPT 方案額度，走 OpenAI �
 - Function tool 要放進 namespace，或用 `additional_tools` 這種 input item 送。
 - OpenAI 代管的 tool 大多不能用：image generation、file search、Code Interpreter、computer use、hosted MCP 和 `tool_search`。
 - 最上層的 `tools` 不接受 `programmatic_tool_calling`。mh 的 [`run_script`](plugins.md#programmatic-tool-calling) 是普通的 function tool，不受影響。
-- 模型清單用 `GET https://api.openai.com/v1/models` 取得，回傳的是這個 ChatGPT 帳號能用的模型。方案額度不用 provider 表裡內建的模型清單。
+- 模型清單用 `GET https://api.openai.com/v1/models` 取得，回傳的是這個 ChatGPT 帳號能用的模型。清單在 `models` 裡，名稱是 `slug`，context 上限是 `context_window`，只列 `visibility` 是 `list` 的。方案額度不用 provider 表裡內建的模型清單。
 
 ## 在 server 上登入
 
@@ -147,10 +157,12 @@ OpenAI 的文件沒有明說替另一台機器登入時該送哪一台的 host i
 
 ## 要實測的事
 
-OpenAI 的文件沒有回答下面三件事。放在[步驟 2b](milestones.md#2b-補齊) 一開始做：
+OpenAI 的文件沒有回答下面三件事。2026-12-30 [實測](milestones.md#siwc-的結果)都成立，所以 `AuthService` 的形狀不用改：
 
 - 在本機用 server 的 host id 登入，server 匯入後能正常 refresh 和送請求。
 - 同一個 `client_id` 底下，不同 host 的 session 互不影響。
-- 方案額度的請求能不能用 `include` 取回加密的推理內容，讓推理帶到下一輪。
+- 方案額度的請求會不會附上加密的推理內容，讓推理帶到下一輪。
 
-第一項不成立的話，改送本機的 host id，`AuthService::host_id` 就用不到。這時要另外確認：同一台機器替自己和替 server 各登入一次，兩份憑證不會互相頂掉。
+還沒測的：把憑證真的搬到另一台機器。
+
+如果之後發現第一項不成立，就改送本機的 host id，`AuthService::host_id` 就用不到。這時要另外確認：同一台機器替自己和替 server 各登入一次，兩份憑證不會互相頂掉。
