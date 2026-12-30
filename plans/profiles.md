@@ -135,6 +135,8 @@ default_model = "<provider>/<model>"
 | `mh auth export --host-id <id> [--file <file>]` | `cli-auth` | 替另一台機器登入，把憑證寫成新的檔案，預設是 `mh-credentials.json` |
 | `mh auth import <file>` | `auth-siwc`、`cli-auth` | 匯入一份憑證檔 |
 | `mh auth host-id` | `cli-auth` | 印出這台機器的 host id |
+| `mh daemon start [--profile <name>]` | — | 讓一個 profile 在背景跑，預設是 `server`，見 [Daemon](#daemon) |
+| `mh daemon stop`、`restart`、`status` | — | 停止、重新啟動、看它有沒有在跑 |
 
 - `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
 - `--cwd` 是新 session 的工作目錄，不能跟 `--session` 一起用。在本機預設是目前的目錄，也可以寫相對路徑。連到 server 時是那一台的路徑，要用絕對路徑或 `~/` 開頭；寫 `~/` 時要加引號，不然 shell 會先換成本機的家目錄。
@@ -146,6 +148,20 @@ default_model = "<provider>/<model>"
 - `cli-run` 遇到核准請求時，stdin 是 TTY 就印出呼叫內容並問 y/n；不是 TTY 就回答拒絕。只有 `y` 和 `yes` 算核准，問之前就打好的字會丟掉。印出來之前除了控制字元，也拿掉會改變文字方向的字元，不然一個命令可以看起來像另一個。
 - Session 資料庫或登入憑證已經被另一個 mh process 鎖住時，要載入對應插件的命令直接失敗，見[檔案位置](#檔案位置)。那個 process 是 server 的話，可以加 `--profile remote` 連過去。
 - `ui-shell` 連不上顯示伺服器時，`mh --profile <name>` 也直接失敗並印出原因，見[執行緒](ui.md#執行緒)。`mh run` 不載入 `ui-shell`，所以沒有顯示伺服器也能用。
+
+## Daemon
+
+`mh daemon start` 把一個沒有視窗的 profile 交給系統的服務管理程式：macOS 用 launchd，Linux 用 systemd 的 user service。關掉視窗、當掉或重開機之後，agent 都還在。視窗和 `mh run` 用 `--profile remote` 連過去。
+
+- 直接執行 `mh` 的行為不變，agent 還是跟視窗在同一個 process。兩者用同一份 session 資料庫，所以不能同時跑；daemon 在跑時，`mh` 失敗並提示改用 `--profile remote`。
+- `start` 先檢查 profile：有視窗的、沒有 `rpc-server` 的、設定寫錯的都直接拒絕，埠號被別的程式佔用也一樣。接著等到真的連得上才算成功。啟動失敗時印出原因並移除服務，不會留下一個一直重試的服務。
+- 服務檔是 `~/Library/LaunchAgents/dev.mh.daemon.plist` 或 `~/.config/systemd/user/mh.service`。有這個檔案就是有 daemon，`stop` 會刪掉它。一個使用者只有一個 daemon。
+- 服務檔記下 `mh` 的路徑、啟動時所在的目錄，以及 `HOME`、`PATH`、`SHELL`、語言、`MH_LOG` 和 XDG 的環境變數。那個目錄是新 session 的預設工作目錄。這些要改就 `stop` 再 `start`；換了 `mh` 的 binary 或改了 profile 只要 `restart`。
+- API key 不會寫進服務檔。只放在環境變數裡的 key，daemon 看不到，要放進 key 檔案。
+- 不正常結束時會自動重新啟動，systemd 等 5 秒，launchd 大約 10 秒。
+- Linux 上使用者登出後服務會停，除非執行過 `loginctl enable-linger`。沒有的話，`start` 會提醒。
+- 沒有 systemd 的 Linux 不支援，用 `mh --profile server`。
+- 啟動時的錯誤寫在 state 目錄的 `daemon.log`，其餘的 log 跟平常一樣在 `mh.log`。
 
 ## 檔案位置
 

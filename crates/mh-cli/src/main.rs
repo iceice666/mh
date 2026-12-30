@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use contract_auth::{HostId, ProviderId};
 use contract_session::SessionId;
-use mh_cli::Launch;
+use mh_cli::{DaemonRequest, Launch};
 use mh_profile::Paths;
 
 /// How long the program waits at the end for work that blocks, like a file tool.
@@ -43,6 +43,25 @@ enum Command {
     /// Sign in with ChatGPT, for this machine or for another one
     #[command(subcommand)]
     Auth(Auth),
+    /// Keep an agent running in the background, for `--profile remote`
+    #[command(subcommand)]
+    Daemon(Daemon),
+}
+
+#[derive(Subcommand)]
+enum Daemon {
+    /// Start it now and whenever the machine starts. New sessions work in this directory
+    Start {
+        /// A profile with `rpc-server` and without a window
+        #[arg(long, default_value = "server")]
+        profile: String,
+    },
+    /// Stop it, and do not start it again
+    Stop,
+    /// Stop and start it, for a new version of mh or of the profile
+    Restart,
+    /// Say whether it runs
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -152,6 +171,15 @@ fn with_window(runtime: tokio::runtime::Runtime, mut launch: Launch) -> ExitCode
 async fn start(args: Args, paths: Paths) -> anyhow::Result<ExitCode> {
     let launch = |profile| Launch::new(paths.clone(), profile);
     match args.command {
+        Some(Command::Daemon(daemon)) => {
+            let (request, profile) = match daemon {
+                Daemon::Start { profile } => (DaemonRequest::Start, profile),
+                Daemon::Stop => (DaemonRequest::Stop, String::new()),
+                Daemon::Restart => (DaemonRequest::Restart, String::new()),
+                Daemon::Status => (DaemonRequest::Status, String::new()),
+            };
+            mh_cli::daemon(launch(profile), request).await
+        }
         Some(Command::Auth(Auth::Push { profile })) => mh_cli::push(launch(profile)).await,
         Some(Command::Auth(auth)) => mh_cli::auth(&paths, auth.into()).await,
         None => Ok(mh_cli::serve(launch(args.profile), None).await?.into()),

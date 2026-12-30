@@ -12,6 +12,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::daemon;
 #[cfg(feature = "gui")]
 use crate::plugins::Window;
 use crate::plugins::{BUILT_IN_PROFILES, Host, Table, build};
@@ -32,9 +33,9 @@ pub struct Launch {
     pub window: Option<Window>,
 }
 
-type Launched = (Runtime, Vec<Arc<dyn Plugin>>);
+pub type Launched = (Runtime, Vec<Arc<dyn Plugin>>);
 
-fn all(errors: Vec<ConfigError>) -> anyhow::Error {
+pub fn all(errors: Vec<ConfigError>) -> anyhow::Error {
     let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
     anyhow!("{}", lines.join("\n"))
 }
@@ -50,12 +51,26 @@ impl Launch {
         }
     }
 
-    fn read(&self) -> anyhow::Result<Profile> {
+    pub fn read(&self) -> anyhow::Result<Profile> {
         let profiles = Profiles {
             builtin: BUILT_IN_PROFILES,
             dir: self.paths.config.clone(),
         };
         Ok(profiles.read(&self.profile)?)
+    }
+
+    /// The daemon and this process cannot have the same sessions.
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        let text = format!("{error:#}");
+        if !text.contains("already uses") {
+            return error;
+        }
+        match daemon::pid(&self.paths) {
+            Some(pid) if text.contains(&format!("the process {pid} already uses")) => {
+                anyhow!("{text}\nThat is the daemon. Connect to it with `--profile remote`")
+            }
+            _ => error,
+        }
     }
 
     /// Whether the profile has a window, so that the main thread has to run gpui.
@@ -67,7 +82,7 @@ impl Launch {
     }
 
     /// Also returns the runtime that has to get the plugins.
-    fn plugins(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Launched> {
+    pub fn plugins(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Launched> {
         let profile = self.read()?;
         let cwd = std::env::current_dir().context("cannot find the working directory")?;
         let runtime = Runtime::new();
@@ -150,7 +165,7 @@ pub async fn serve(
     let (runtime, plugins) = launch_.plugins(|_| true)?;
     // A signal during the start drops the runtime, and the process ends.
     let runtime = tokio::select! {
-        runtime = launch(runtime, plugins) => runtime?,
+        runtime = launch(runtime, plugins) => runtime.map_err(|e| launch_.explain(e))?,
         code = signals.recv() => return Ok(code),
     };
     let closed = async {
@@ -185,7 +200,8 @@ pub async fn run(launch_: Launch, mut request: Request) -> anyhow::Result<ExitCo
         });
     }
     plugins.push(Arc::new(CliRun::new(request, ready.clone(), done)));
-    command(runtime, plugins, ready, result).await
+    let ran = command(runtime, plugins, ready, result).await;
+    ran.map_err(|e| launch_.explain(e))
 }
 
 /// `mh auth push`: signs in for the server of the profile.

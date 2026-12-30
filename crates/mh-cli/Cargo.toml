@@ -24,8 +24,9 @@ contract-auth.workspace = true
 contract-session.workspace = true
 mh-core.workspace = true
 mh-profile.workspace = true
+rustix = { workspace = true, features = ["process"] }
 siwc.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }

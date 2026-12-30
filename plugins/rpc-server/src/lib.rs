@@ -70,6 +70,11 @@ impl RpcServer {
         Ok(Self { settings, token })
     }
 
+    /// Where clients connect.
+    pub fn address(&self) -> SocketAddr {
+        self.settings.bind
+    }
+
     fn exports(&self, service: Export) -> bool {
         self.settings.export.contains(&service)
     }

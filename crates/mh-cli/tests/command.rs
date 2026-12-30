@@ -777,6 +777,114 @@ async fn a_directory_for_a_new_session() {
     }
 }
 
+/// Runs the one service of the test like launchd and systemd do: with the program,
+/// the directory and the environment from its file. Both names of the program are here.
+const SERVICE_MANAGER: &str = r#"#!/usr/bin/env bash
+cd "$(dirname "$0")"
+echo "$*" >> calls
+begin() {
+  if [[ $(basename "$0") == launchctl ]]; then
+    get() { plutil -extract "$1" raw -o - file; }
+    directory=$(get WorkingDirectory) log=$(get StandardErrorPath) profile=$(get ProgramArguments.2)
+  else
+    get() { sed -n "s/^$1=//p" file; }
+    directory=$(get WorkingDirectory) log=$(get StandardError) profile=$(get ExecStart)
+    log=${log#append:} profile=${profile##* \"} profile=${profile%\"}
+  fi
+  (cd "$directory" && exec "$MH" --profile "$profile" < /dev/null > /dev/null 2>> "$log") &
+  echo $! > pid
+}
+end() {
+  if [[ -f pid ]]; then
+    kill "$(cat pid)" 2> /dev/null
+    while kill -0 "$(cat pid)" 2> /dev/null; do sleep 0.02; done
+    rm pid
+  fi
+}
+alive() { [[ -f pid ]] && kill -0 "$(cat pid)" 2> /dev/null; }
+case "$*" in
+  bootstrap*) cp "${@: -1}" file; begin ;;
+  bootout*) end; rm file ;;
+  print*) [[ -f file ]] || exit 113; ! alive || echo "	pid = $(cat pid)" ;;
+  *" enable "*) cp "${@: -1}" file ;;
+  *" restart "*) end; begin ;;
+  *" disable "*) end; rm -f file ;;
+  *" show "*) if alive; then cat pid; else echo 0; fi ;;
+  show-user*) echo no ;;
+esac
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = home("http://127.0.0.1:1");
+    let config = home.path().join("config/mh");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = port.local_addr().unwrap();
+    let server =
+        format!("[profile]\nextends = \"server\"\n[plugin.rpc-server]\nbind = \"{addr}\"\n");
+    std::fs::write(config.join("server.toml"), server).unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for name in ["launchctl", "systemctl", "loginctl"] {
+        std::fs::write(bin.join(name), SERVICE_MANAGER).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join(name), mode).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let daemon = async |args: &[&str]| {
+        let mut command = mh(home.path(), &[&["daemon"], args].concat());
+        command
+            .env("PATH", &path)
+            .env("MH", env!("CARGO_BIN_EXE_mh"));
+        let (status, out, err) = output(command).await;
+        (status.status.success(), format!("{out}{err}"))
+    };
+    let (ok, said) = daemon(&["status"]).await;
+    assert!(!ok && said.contains("There is no daemon"), "{said}");
+    let (ok, said) = daemon(&["start", "--profile", "desktop"]).await;
+    assert!(
+        !ok && said.contains("has a window") || cfg!(not(feature = "gui")),
+        "{said}"
+    );
+    let (ok, said) = daemon(&["start"]).await;
+    assert!(
+        !ok && said.contains("another program already listens"),
+        "{said}"
+    );
+    drop(port);
+
+    // A program that does not start leaves nothing, and says why.
+    let data = home.path().join("data/mh");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir(data.join("sessions.lock")).unwrap();
+    let (ok, said) = daemon(&["start"]).await;
+    assert!(!ok && said.contains("cannot open the lock file"), "{said}");
+    let (_, said) = daemon(&["status"]).await;
+    assert!(said.contains("There is no daemon"), "{said}");
+    std::fs::remove_dir(data.join("sessions.lock")).unwrap();
+
+    let (ok, said) = daemon(&["start"]).await;
+    assert!(ok && said.contains(&format!("listens on {addr}")), "{said}");
+    assert!(tokio::net::TcpStream::connect(addr).await.is_ok());
+    let (ok, said) = daemon(&["start"]).await;
+    assert!(!ok && said.contains("already runs"), "{said}");
+    let mut desktop = mh(home.path(), &["run", "x"]);
+    desktop.env("PATH", &path);
+    let (_, _, err) = output(desktop).await;
+    assert!(err.contains("That is the daemon"), "{err}");
+    let (_, before) = daemon(&["status"]).await;
+    let (ok, said) = daemon(&["restart"]).await;
+    assert!(ok, "{said}");
+    let (ok, after) = daemon(&["status"]).await;
+    assert!(ok && before != after, "{before}{after}");
+    let (ok, said) = daemon(&["stop"]).await;
+    assert!(ok, "{said}");
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    let (ok, _) = daemon(&["status"]).await;
+    assert!(!ok);
+}
+
 /// macOS always has a display server. gpui by itself panics without one, or opens a
 /// window that nobody can see.
 #[cfg(all(target_os = "linux", feature = "gui"))]
