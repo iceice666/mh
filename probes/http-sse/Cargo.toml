@@ -1,0 +1,22 @@
+[package]
+name = "probe-http-sse"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The default TLS of reqwest 0.13: rustls with the aws-lc-rs provider, and the
+# certificate store of the platform.
+reqwest = { version = "=0.13.6", default-features = false, features = ["rustls", "http2", "stream", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+futures-util = "0.3"
+bytes = "1"
+serde_json = "1"
+# The SSE parser to compare the hand-written one with.
+eventsource-stream = "=0.2.3"
+# The local test server, for HTTP/1.1 and HTTP/2.
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }
+http-body-util = "0.1"
