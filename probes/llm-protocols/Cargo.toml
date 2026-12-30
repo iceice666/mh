@@ -1,0 +1,14 @@
+[package]
+name = "probe-llm-protocols"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+reqwest = { version = "=0.13.6", default-features = false, features = ["rustls", "http2", "stream", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+futures-util = "0.3"
+serde_json = { version = "1", features = ["preserve_order"] }
+eventsource-stream = "=0.2.3"
