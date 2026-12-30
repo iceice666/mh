@@ -265,7 +265,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
   - `context.build` 的 handler 要加內容時加在尾端。它仍然可以改前面的訊息，代價寫進 contract 的文件。
   - 會變的東西，例如日期，不放進 system prompt。
   - Turn 之間有插件載入或卸載時，新的 tool 清單照常生效，接受之前的推理失效。
-- Tool 的參數最多 64 層，超過就回錯誤的 `ToolResult`。`session-sqlite` 拒絕超過 100 層的事件，因為 `serde_json` 寫得出來卻讀不回來。
+- Tool 的參數最多 64 層，超過就回錯誤的 `ToolResult`。由 `tools-core` 檢查，所以 tool 裡的呼叫也算。`session-sqlite` 拒絕超過 100 層的事件，因為 `serde_json` 寫得出來卻讀不回來。
 - 每個 turn 有自己的 cancellation token，tool 的 task 都掛在它底下。`cancel` 之後一定會寫入 `TurnEnded`。卸載 `agent-default` 時，turn 的 task 在[寬限時間](runtime-core.md#task-的取消)內寫入 `TurnEnded`；來不及寫的，由下次啟動時補上。
 - 一則回覆裡有多個 tool call 時，第一版依序執行，不並發。
 - Tool 的輸出有大小上限，建議 64 KB。超過的部分截斷，完整輸出存成資料目錄下的檔案，`ToolResult` 裡留下輸出的 id。模型用 `tools-core` 內建的 `read_output` 讀回其餘的部分；它沒有副作用，只讀得到同一個 session 的輸出。

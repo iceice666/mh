@@ -50,6 +50,9 @@ impl Registry {
 
     async fn run(&self, call: ToolCall, cx: &ToolCx) -> Result<ToolOutput, CallError> {
         let tool = self.find(&call.name, &cx.allowed)?;
+        if call.is_too_deep() {
+            return Ok(ToolOutput::error("the arguments are nested too deeply"));
+        }
         let id = call.id.clone();
         let before = ToolBefore {
             session: cx.session.clone(),

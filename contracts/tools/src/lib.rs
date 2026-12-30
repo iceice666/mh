@@ -20,6 +20,9 @@ pub const TOOL_REGISTRY: &str = "tools.registry";
 /// the call after all other handlers changed it.
 pub const APPROVAL_PRIORITY: i32 = 1000;
 
+/// The deepest nesting of the arguments of a call. The log cannot take any depth.
+pub const MAX_DEPTH: usize = 64;
+
 /// One call of a tool, by the model or by another tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -37,6 +40,18 @@ impl ToolCall {
         hash.update(self.name.as_bytes());
         hash.update(self.arguments.to_string().as_bytes());
         CallDigest(format!("{:x}", hash.finalize()))
+    }
+
+    /// Whether the arguments are nested more than [`MAX_DEPTH`] levels.
+    pub fn is_too_deep(&self) -> bool {
+        fn depth(value: &Value) -> usize {
+            match value {
+                Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+                Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
+                _ => 0,
+            }
+        }
+        depth(&self.arguments) > MAX_DEPTH
     }
 }
 

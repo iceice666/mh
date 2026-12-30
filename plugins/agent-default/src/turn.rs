@@ -433,27 +433,12 @@ fn message(event: &SessionEvent) -> Option<Message> {
     }
 }
 
-/// The deepest nesting of the arguments of a tool. The log cannot take any depth.
-const MAX_DEPTH: usize = 64;
-
 /// Some models write nothing when a tool has no arguments.
 fn parse(arguments: &str) -> Result<Value, String> {
-    fn depth(value: &Value) -> usize {
-        match value {
-            Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
-            Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
-            _ => 0,
-        }
-    }
     if arguments.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
-    let value = serde_json::from_str(arguments)
-        .map_err(|e| format!("the arguments are not valid JSON: {e}"))?;
-    if depth(&value) > MAX_DEPTH {
-        return Err("the arguments are nested too deeply".to_string());
-    }
-    Ok(value)
+    serde_json::from_str(arguments).map_err(|e| format!("the arguments are not valid JSON: {e}"))
 }
 
 /// The events that a turn still needs before its `TurnEnded`.
