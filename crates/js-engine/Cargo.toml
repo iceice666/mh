@@ -1,0 +1,22 @@
+[package]
+name = "js-engine"
+description = "One JavaScript program on its own thread, with limits that the host enforces."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# Like the workspace, but `memory.rs` may use unsafe code: an allocator cannot do
+# without it.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+futures-util.workspace = true
+# Its `Allocator` counts the memory. The limits were measured with this version.
+rquickjs = { version = "=0.15.0", features = ["loader"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }

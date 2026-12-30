@@ -51,6 +51,7 @@ mh/
 │   ├── llm-http/                # 協定插件共用的 HTTP、SSE 和錯誤分類；是函式庫，不是插件
 │   ├── llm-testkit/             # 協定插件的測試用的假 server
 │   ├── data-lock/               # 資料目錄的檔案鎖；session-sqlite 和 auth-siwc 共用
+│   ├── js-engine/               # 一條執行緒上的 QuickJS 和它的上限；js-host 和 ptc-quickjs 共用
 │   ├── rpc-protocol/            # rpc-server 和 rpc-client 共用的訊息、方法和 token 檔案
 │   ├── siwc/                    # Sign in with ChatGPT 的登入流程；是函式庫，不是插件
 │   └── ui-native-api/           # ViewHost、View 型別、啟動 gpui 的程式；是函式庫，不是插件
@@ -107,4 +108,5 @@ mh/
 - rusqlite 的 `bundled` 和 reqwest 預設的 rustls 都只需要 dev shell 已經有的 C compiler，不用再加套件，見[實驗](milestones.md#開工前的實驗)。
 - gpui 在 Linux 上需要的系統函式庫也放進同一個 dev shell。[實驗](milestones.md#gpui-加-tokio-的結果)的 binary 連結 `libxcb`、`libxkbcommon` 和 `freetype`，另外在執行期才載入 `wayland`、`vulkan-loader` 和 `libglvnd`，所以後面這三個要放進 `LD_LIBRARY_PATH`。少了 `wayland` 的函式庫，gpui 連不上 Wayland。
 - gpui、GPUI Kit 和 oxc 都還在頻繁發版，釘在確切的版號。升級其中一個，或升級 `flake.lock` 裡的 Rust，要當成同一次修改一起驗證。
+- 整個 workspace 禁止 `unsafe`。唯一的例外是 `js-engine` 裡計數的 allocator，那是 rquickjs 的 `unsafe trait`。
 - `siwc` 只依賴 `contracts/auth` 的資料型別，不依賴 `mh-core`，所以 `contracts/auth` 也不能依賴 `mh-core`。用它的有 `cli-auth`、`auth-siwc`、`ui-auth`。
