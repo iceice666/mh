@@ -23,25 +23,28 @@
 ## JS 插件
 
 - 引擎是 QuickJS-NG，透過 rquickjs 綁定。Rust 的 future 和 JS 的 Promise 可以互轉，所以 Service 呼叫在 JS 這邊是 `await`。
-- 插件可以是 `.js` 或 `.ts`，是一個 ES module，預設匯出 `apply(ctx)`。每個插件在 `~/.config/mh/plugins/` 底下有自己的目錄。
-- `js-host` 在載入 `.ts` 時把它轉成 JS。轉譯用 oxc，只去掉型別，不做型別檢查；結果快取在 cache 目錄。oxc 釘在確切的版號，理由見[依賴規則](architecture.md#repository-結構)。
-- 型別定義放在 `js/types`，型別檢查交給編輯器。
+- 插件可以是 `.js` 或 `.ts`，是一個 ES module，預設匯出 `apply(ctx)`，另外匯出 `manifest`。每個插件在 `~/.config/mh/plugins/` 底下有自己的目錄，入口是裡面的 `index.ts` 或 `index.js`，兩個都有就載入失敗。目錄可以是 symlink，指到的地方有變動時也會重新載入。名稱以 `.` 開頭的目錄和 `node_modules` 跳過。
+- 插件的名稱是 manifest 的 `name`，可以跟目錄不同名。兩個插件不能同名。
+- `js-host` 在載入 `.ts` 時把它轉成 JS。轉譯用 oxc，只去掉型別，不做型別檢查。結果不快取：500 行的檔案在 release build 用不到 1 毫秒。oxc 釘在確切的版號，理由見[依賴規則](architecture.md#repository-結構)。
+- 錯誤裡的行號是轉譯後的，跟 `.ts` 可能不同；語法錯誤的行號是原檔的。
+- 型別定義是 `js/types/index.d.ts`，型別檢查交給編輯器。`js/types/tsconfig.json` 是可以複製到 `plugins` 目錄的範本，`js/examples` 有範例。
 - Manifest 的 `api` 是這個插件用的 JS 介面版本，見[版本](contracts.md#版本)。
-- `import` 只能用相對路徑，而且不能離開插件自己的目錄。不解析 npm 套件；要用就先自己打包成單一檔案。唯一的例外是 `mh` 這個模組，它由 `js-host` 提供。
-- 每個 JS 插件有自己的 OS 執行緒和自己的 QuickJS runtime。Host 和插件之間用 channel 傳訊息。
+- `import` 只能用相對路徑，副檔名可以省略，而且路徑不能離開插件自己的目錄。不解析 npm 套件；要用就先自己打包成單一檔案。唯一的例外是 `mh` 這個模組，它由 `js-host` 提供。`import()` 只拿得到已經被一般 `import` 帶進來的檔案。
+- 每個 JS 插件有自己的 OS 執行緒和自己的 QuickJS runtime。Host 和插件之間用 channel 傳訊息。這一層是 `crates/js-engine`，`ptc-quickjs` 也用它。
 - `js-host` 是一個普通的 Rust 插件。它用 `ctx.child` 替每個 JS 插件開一個子 scope，JS 插件透過它使用 primitive。JS 的 `apply` 成功後，`js-host` 才[啟用這個子 scope](runtime-core.md#子-scope)。
 - `js-host` 的 manifest 宣告 `ToolRegistry`、`AgentRegistry`、`UiRegistry`。JS 插件的 `requires` 只能是這三個的子集；寫了別的名稱就載入失敗，並指出是哪一個。這三個 Service 在 `desktop` 和 `server` 都有，所以同一個 JS 插件兩邊都能載入。
-- `js-host` 在自己的 `apply` 裡等所有 JS 插件第一次載入完成才回傳。所以 `Runtime::start` 回傳時，JS 插件註冊的 tool 和 agent 定義都已經在了。
+- `js-host` 在自己的 `apply` 裡等所有 JS 插件第一次載入完成才回傳。所以 `Runtime::start` 回傳時，JS 插件註冊的 tool 和 agent 定義都已經在了。第一次載入照目錄名稱的順序一個一個來，所以兩個插件搶同一個名稱時，每次都是同一個贏。
 - 時限有兩種。同步執行的 CPU 時限由 interrupt handler 把關，算的是每一次進入 JS 到 job queue 跑完為止的時間，不是累計。Promise 的等待時限由 host 這邊計時，因為 interrupt handler 擋不住一個永遠不完成的 Promise。等一次 tool 呼叫回來的時間不算在等待時限裡，因為其中可能包含等使用者核准。
 - JS handler 的時限由 `js-host` 決定，交給核心計時。攔截事件用等待時限，設在 [`on_with` 的 `timeout`](runtime-core.md#事件)；通知事件用核心的預設。攔截事件的 handler 逾時或丟出例外時視為拒絕，原因分別是 `Timeout` 和 `Error`。Tool 的 `run` 逾時則回傳錯誤結果。
 - 插件超過 CPU 時限或記憶體上限時，host 中止它，dispose 它的子 scope，並通知那條執行緒結束。其他插件不受影響。被中止的插件不會自動重新載入，要等它的檔案變動。做法見[上限怎麼把關](#上限怎麼把關)。
-- 熱重載：`js-host` 監看插件目錄，變動後等 300 毫秒再處理。新版先轉譯和解析，成功才換掉舊版；新版的 `apply` 失敗就重新載入舊版。
+- 熱重載：`js-host` 監看插件目錄，變動後等 300 毫秒再處理。內容沒變就不重新載入。新版先轉譯、執行模組的最上層、檢查 manifest，都成功才換掉舊版；新版的 `apply` 失敗就重新載入舊版。所以模組的最上層執行時舊版還在，要註冊的東西都放在 `apply`。
+- 載入、失敗和中止都寫進 log，`console` 的輸出也是。
 
 JS 插件能用的東西：
 
 | 來源 | 內容 |
 | --- | --- |
-| 全域 | `console`、`setTimeout`、`clearTimeout`、`fetch` |
+| 全域 | `console`、`setTimeout`、`clearTimeout`、`fetch`。`fetch` 的 body 是字串，回應最多 16 MB，時限是等待時限 |
 | `mh` 模組 | `reject`、`approve`，以及 `js/types` 裡的型別 |
 | `ctx` | Primitive，以及 `require` 拿到的三個 registry |
 | Tool 的呼叫 context | `run` 的第二個參數。有 session、agent、cwd，以及 `call(名稱, 參數)` |
@@ -55,12 +58,15 @@ import { reject, type Context, type Manifest } from "mh";
 export const manifest: Manifest = {
   name: "word-count",
   api: 1,
-  requires: ["tools.registry"],
+  requires: ["tools.registry", "ui.registry"],
 };
 
 export default async function apply(ctx: Context) {
-  const tools = ctx.require("tools.registry");
-  tools.register({
+  const ui = ctx.require("ui.registry");
+  const status = ui.addStatusItem({ text: "0 words" });
+  let total = 0;
+
+  ctx.require("tools.registry").register({
     name: "word_count",
     description: "Count words in a string",
     parameters: {
@@ -69,17 +75,32 @@ export default async function apply(ctx: Context) {
       required: ["text"],
     },
     sideEffect: false,
-    run: async ({ text }: { text: string }, cx) => text.split(/\s+/).length,
+    run: async ({ text }: { text: string }) => {
+      const words = text.split(/\s+/).filter(Boolean).length;
+      total += words;
+      status.update({ text: `${total} words` });
+      return words;
+    },
   });
 
   ctx.on("tool.before", (event) => {
     if (event.call.name === "word_count" && event.call.args.text.length > 100_000) {
-      return reject("text 太長");
+      return reject("the text is too long");
     }
     return event;
   });
+
+  ui.addCommand({
+    title: "Forget the counted words",
+    run: () => {
+      total = 0;
+      status.update({ text: "0 words" });
+    },
+  });
 }
 ```
+
+這個範例是 `js/examples/word-count`，測試用的也是它。
 
 攔截事件的 handler 在 JS 這邊有三種結果：
 
@@ -91,7 +112,11 @@ export default async function apply(ctx: Context) {
 
 要核准一個呼叫，就回傳 `approve(event)`。插件名稱和呼叫內容的雜湊由 `js-host` 在 Rust 這邊補上，JS 不用自己算。
 
-透過 `ctx` 註冊的東西在 scope 結束時自動撤回，JS 插件不需要自己寫清理。
+透過 `ctx` 註冊的東西在 scope 結束時自動撤回，JS 插件不需要自己寫清理。只有插件在 mh 以外留下的東西要用 `ctx.effect` 收，例如向別的 server 登記過的東西。它最多跑 1 秒，插件是被中止的就不跑。
+
+Handler 沒改到的部分，`js-host` 用原本的值，不用 JS 送回來的。JSON 經過 JS 一趟，`1.0` 會變成 `1`，已經核准的呼叫就對不上雜湊了。`tool.before` 比對整個 `call`，`context.build` 一則一則比對訊息。
+
+Tool 的 `run` 回傳字串時原樣給模型，其他的值轉成 JSON。`run` 丟出例外時，模型收到例外的訊息，標成錯誤。`cx.call` 回傳 tool 輸出的文字；那個呼叫失敗或被拒絕時丟出例外。
 
 ### 上限怎麼把關
 
@@ -114,7 +139,8 @@ CPU 時限：
 - 等著插件回覆的呼叫立刻得到錯誤。
 - 執行緒通常在幾毫秒內自己結束，卡在內建函式裡的則要等引擎下一次問 handler。`js-host` 登記的 effect 通知執行緒之後最多等 0.3 秒，等不到就放手讓它自己結束，並記一筆警告。這樣子 scope 的 dispose 不會超時，插件還能重新載入。
 - 放手是安全的，因為那條執行緒上只有它自己的 QuickJS runtime 和 channel 的一端。`require` 來的 `Arc`、registry 的登記和 callback 都在 host 這一邊，跟著子 scope 一起收掉。
-- 執行緒因為別的原因結束時也照中止處理，例如 `js-host` 自己的 host function panic。
+- 執行緒因為別的原因結束時也照中止處理，例如 `js-host` 自己的 host function panic。這種 panic 要自己接住再中止，rquickjs 會把它變成 JS 接得住的例外。
+- QuickJS 自己的內部錯誤 JS 接不住，例如字串超過長度上限，所以也中止插件。
 
 執行緒自己的收尾：
 

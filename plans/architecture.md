@@ -93,7 +93,8 @@ mh/
 │   ├── server.toml
 │   └── remote.toml
 ├── js/
-│   └── types/                   # 給 JS 和 TS 插件用的 .d.ts
+│   ├── types/                   # 給 JS 和 TS 插件用的 .d.ts 和 tsconfig.json
+│   └── examples/                # 範例插件
 ├── flake.nix                    # dev shell，包括 Rust toolchain
 └── flake.lock                   # 釘住 Rust 版本
 ```

@@ -13,6 +13,7 @@ plugins = [
     "approval-default",
     "contrib-core",
     "host-admin",
+    "js-host",
     "rpc-server",
 ]
 

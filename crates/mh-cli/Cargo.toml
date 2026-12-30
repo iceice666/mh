@@ -37,6 +37,7 @@ cli-auth = { path = "../../plugins/cli-auth" }
 cli-run = { path = "../../plugins/cli-run" }
 contrib-core = { path = "../../plugins/contrib-core" }
 host-admin = { path = "../../plugins/host-admin" }
+js-host = { path = "../../plugins/js-host" }
 llm-anthropic-messages = { path = "../../plugins/llm-anthropic-messages" }
 llm-core = { path = "../../plugins/llm-core" }
 llm-openai-chat = { path = "../../plugins/llm-openai-chat" }

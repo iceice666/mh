@@ -13,6 +13,7 @@ plugins = [
     "approval-default",
     "contrib-core",
     "host-admin",
+    "js-host",
     "ui-shell",
     "ui-chat",
     "ui-sessions",

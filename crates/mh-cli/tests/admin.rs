@@ -59,6 +59,7 @@ async fn a_plugin_is_stopped_and_started() {
         can_stop,
         [
             "approval-default",
+            "js-host",
             "llm-anthropic-messages",
             "llm-openai-chat",
             "llm-openai-responses",

@@ -1,0 +1,15 @@
+{
+  // Copy this next to your plugins, and let `include` name `index.d.ts` of this directory.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "allowJs": true,
+    "noEmit": true,
+    "strict": true,
+    "types": []
+  },
+  "include": ["index.d.ts", "../examples/**/*"]
+}

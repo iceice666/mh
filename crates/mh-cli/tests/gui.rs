@@ -434,3 +434,69 @@ fn a_sign_in_on_both_kinds_of_client() {
         }
     }
 }
+
+/// The same directory of a plugin works on the desktop and on a server.
+#[test]
+fn a_plugin_in_typescript_on_both_kinds_of_program() {
+    const WORD_COUNT: &str = include_str!("../../../js/examples/word-count/index.ts");
+    for is_remote in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut test = Test::new(Screen::new());
+        let llm = FakeLlm::default();
+        llm.push([
+            Step::Reply(vec![
+                call("1", "word_count", json!({ "text": "one two three" })),
+                call("2", "word_count", json!({ "text": "x".repeat(100_001) })),
+            ]),
+            Step::Reply(vec![text("Counted.")]),
+        ]);
+        let agent = if is_remote { "server" } else { "." };
+        let config = Paths::under(&dir.join(agent).join("mh")).config;
+        let plugin = config.join("plugins/word-count");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("index.ts"), WORD_COUNT).unwrap();
+
+        let mut running = Vec::new();
+        if is_remote {
+            let addr = free_addr();
+            let block = format!("[plugin.rpc-server]\nbind = \"{addr}\"\n");
+            let profile = format!("[profile]\nextends = \"server\"\n{block}");
+            std::fs::write(config.join("server.toml"), profile).unwrap();
+            std::fs::write(config.join("token"), format!("{TOKEN}\n")).unwrap();
+            let (runtime, plugins) = test.plugins(&dir.join(agent), "server", &llm);
+            running.push(test.wait(launch(runtime, plugins)).unwrap());
+            let (runtime, plugins) = remote(&test, dir, addr);
+            running.push(test.wait(launch(runtime, plugins)).unwrap());
+            test.screen.shows("Connected");
+        } else {
+            let (runtime, plugins) = test.plugins(dir, "desktop", &llm);
+            running.push(test.wait(launch(runtime, plugins)).unwrap());
+        }
+        test.screen.shows("New session");
+        test.screen.write("Count");
+        test.screen.press("enter");
+        test.screen.shows("Answer: Counted.");
+        let results = llm.last_request().messages;
+        let results: Vec<_> = results
+            .iter()
+            .filter_map(|message| match message {
+                contract_llm::Message::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results[0], "3");
+        assert!(results[1].contains("the text is too long"), "{results:?}");
+
+        test.screen.shows("3 words");
+        test.screen.press("secondary-shift-p");
+        test.screen
+            .until("commands", |screen| screen.has("Run a command"));
+        test.screen.write("forget the counted");
+        test.screen.press("enter");
+        test.screen.shows("0 words");
+        for runtime in running.into_iter().rev() {
+            test.wait(async move { runtime.shutdown().await });
+        }
+    }
+}

@@ -101,6 +101,9 @@ impl Table {
         table.add("host-admin", |host| {
             host_admin::HostAdmin::new(host.runtime.clone(), host.keep.clone())
         });
+        table.add_with("js-host", |host, config| {
+            js_host::JsHost::new(config, host.paths.config.clone())
+        });
         table.add("llm-anthropic-messages", |_| {
             llm_anthropic_messages::LlmAnthropicMessages
         });

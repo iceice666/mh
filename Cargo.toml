@@ -25,6 +25,9 @@ gpui-component = "=1.2.0"
 gpui-kit-assets = "=1.2.0"
 # `runtime_shaders` does without the Metal compiler of Xcode.
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+notify = "9.0.1"
+# oxc is before 1.0 and breaks its interface often.
+oxc = { version = "=0.165.1", default-features = false, features = ["codegen", "semantic", "transformer"] }
 # The default TLS of reqwest: rustls, with the certificate store of the platform.
 reqwest = { version = "0.13.6", default-features = false, features = ["http2", "json", "rustls", "stream"] }
 # `bundled` compiles SQLite with the C compiler of the dev shell.
@@ -52,6 +55,7 @@ contract-session = { path = "contracts/session" }
 contract-tools = { path = "contracts/tools" }
 contract-ui = { path = "contracts/ui" }
 data-lock = { path = "crates/data-lock" }
+js-engine = { path = "crates/js-engine" }
 llm-http = { path = "crates/llm-http" }
 llm-testkit = { path = "crates/llm-testkit" }
 mh-core = { path = "crates/mh-core" }

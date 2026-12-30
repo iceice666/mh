@@ -60,7 +60,7 @@ Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [
 
 ## 給 JS 插件的介面
 
-JS 插件拿到的是 `ctx` 物件，上面有跟 Rust 同一組 primitive。`provide` 例外，因為 JS 插件跑在子 scope 裡。`ctx.require(name)` 回傳的是 `js-host` 裡手寫的包裝，不是自動產生的。
+JS 插件拿到的是 `ctx` 物件，上面有 `require`、`on`、`effect` 和 `spawn`，意思跟 Rust 的 primitive 相同。其他的沒有：`provide` 是因為 JS 插件跑在子 scope 裡，`callback` 由 `js-host` 自動處理，`emit` 和 `child` 第一版用不到。`ctx.require(name)` 回傳的是 `js-host` 裡手寫的包裝，不是自動產生的。
 
 | Service 的名稱 | 對應的 contract | JS 能做的事 |
 | --- | --- | --- |
@@ -71,5 +71,5 @@ JS 插件拿到的是 `ctx` 物件，上面有跟 Rust 同一組 primitive。`pr
 - 第一版的 JS 插件不能呼叫 `Llm`、`SessionStore` 和 `AgentService`。
 - JS 能監聽的事件是 `context.build`、`tool.before` 和 `tool.after`。這三個事件型別要能用 serde 轉成 JSON 再轉回來。
 - Tool 的 `run` 和事件 handler 是 Rust 呼叫 JS。`js-host` 替每個 JS 函式建立一個綁在子 scope 上的 `Callback`；Rust 這邊呼叫它時，請求透過插件的 channel 送到 JS，JS 回傳的 Promise 完成後把結果送回來。
-- 跨過邊界的參數和回傳值都是 JSON。
+- 跨過邊界的參數和回傳值都是 JSON。欄位在 JS 這邊用 camelCase，呼叫的參數叫 `args`。`context.build` 的 `messages` 例外，它就是事件 log 的格式。確切的形狀在 `js/types/index.d.ts`。
 - 每多開放一個 contract 或事件給 JS，就在 `js-host` 裡多寫一份包裝。包裝多了再考慮自動產生。

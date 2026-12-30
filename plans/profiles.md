@@ -155,7 +155,7 @@ mh 照 XDG Base Directory 放檔案。有設環境變數就用環境變數，沒
 | 使用者的 profile、provider 設定、token、JS 和 TS 插件 | `XDG_CONFIG_HOME` | `~/.config/mh/` |
 | Session 資料庫、截斷的 tool 輸出、登入憑證、host id、`client_id` | `XDG_DATA_HOME` | `~/.local/share/mh/` |
 | Log | `XDG_STATE_HOME` | `~/.local/state/mh/` |
-| 轉譯後的 TS | `XDG_CACHE_HOME` | `~/.cache/mh/` |
+| 目前沒有東西 | `XDG_CACHE_HOME` | `~/.cache/mh/` |
 
 Session 資料庫和登入憑證同時只給一個 mh process 寫。`session-sqlite` 和 `auth-siwc` 各自在 `apply` 裡拿一把獨佔的檔案鎖，結束時用 effect 放掉。拿不到鎖時 `apply` 失敗，錯誤訊息指出持有鎖的 pid。
 
@@ -172,7 +172,7 @@ Host id 和 `client_id` 不在鎖的範圍裡。這兩個檔案建立之後不�
 
 其他規則：
 
-- JS 和 TS 插件放在 `~/.config/mh/plugins/`。
+- JS 和 TS 插件放在 `~/.config/mh/plugins/`，一個插件一個目錄。`js-host` 啟動時會建立這個目錄。
 - Log 是 state 目錄下的 `mh.log`，層級用環境變數 `MH_LOG` 設，預設 `info`。HTTP 函式庫的 log 最多到 `warn`，因為更低的層級會寫出整個請求。
 - 設定檔裡的 `~` 由 mh 展開。
 - 第一版不支援 Windows。
