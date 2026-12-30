@@ -19,7 +19,7 @@ pub trait AgentService: Send + Sync {
 
     /// `key` 讓重送的請求不會開出第二個 session。
     async fn create_session(&self, opts: SessionOpts, key: RequestKey) -> Result<SessionId>;
-    /// 依 `updated_at` 由新到舊，一次一頁。
+    /// 依 `active_at` 由新到舊，一次一頁。步驟 6 之前是 `updated_at`。
     async fn list_sessions(&self, after: Option<SessionCursor>, limit: u32)
         -> Result<SessionPage>;
     /// 先送目前所有的 session，再送之後的變更。
@@ -363,6 +363,8 @@ pub struct AgentDef {
 
 一個 turn 可能呼叫模型好幾次，每次產生一則回覆；一則回覆又可能因為重試而重來。所以 `AssistantDelta` 帶三個值：第幾則回覆、第幾次嘗試、這次嘗試裡的位移。重試時嘗試次數加一，位移從 0 重來；client 收到較新的嘗試，就丟掉這則回覆已經顯示的文字。
 
+步驟 6 起，重試的那一刻送出的是 `Retrying`，它帶著下一次嘗試的編號，client 收到就丟掉文字和推理。之前在這裡送的是一則空的 `AssistantDelta`，現在不送了。
+
 訂閱開始時先收到游標之後的 durable 事件，再收到一份快照：進行中那則回覆是第幾則、第幾次嘗試、到目前為止的全文和位移。之後收到的 `AssistantDelta`，跟快照是同一則、同一次嘗試，而且位移小於快照位移的就丟掉。進行中的 `ToolProgress` 不補送。
 
 ### Log 的不變式
@@ -596,6 +598,7 @@ pub struct ToolBefore {
 - 模式是 session 的狀態。`SessionOpts` 帶初始值，`set_mode` 寫入 `ModeChanged`。Turn 進行中也能改，下一個 `tool.before` 就用新的。
 - `Approvals::request` 多一個參數 `offers`：這次可以記住哪些規則。它由發問的插件決定，寫進 `ApprovalRequested`，UI 替每一條顯示一顆按鈕。
 - `approval-default` 給的 `offers`：`shell` 是命令的前兩個詞，其他的 tool 是 tool 本身，沒有 `prefix`。命令裡有 shell 的控制字元時不給。
+  - 另外兩種命令也不給：第一個詞是會執行參數的程式，例如 `sh`、`bash`、`env`、`sudo`、`xargs`，不然 `sh -c` 這條規則等於全部放行；前兩個詞裡有引號、`$`、`=`、`*`、`?`、`~` 或反斜線，因為 shell 讀完之後它不是同一段文字。
 - 使用者回答時可以選一條規則和它的範圍，`ApprovalResolved` 記下整個答案。
   - `Session`：只在這個 session 有效。它從 log 推導，不另外存。
   - `Directory`：這個目錄之後的 session 也有效。它存在 agent 那台機器資料目錄的 `rules.json`，鍵是 session 的 `project`，步驟 7 之前就是 `cwd`。

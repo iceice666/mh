@@ -61,7 +61,7 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 - 分辨失敗的種類時，逾時看 reqwest 的 `is_timeout()`，連不上看 `is_connect()`。連線中途斷掉落在 `is_decode()`，不是 `is_body()`。
 - 用量上限不重試。方案額度回傳 429 `subscription_sharing_usage_limit_exceeded` 時，turn 直接以失敗結束，訊息請使用者到 ChatGPT 設定的 Usage 頁查看。
 - API key 的讀取順序：環境變數優先，其次是設定目錄裡的檔案 `keys/<provider>`。每次請求都重讀，所以換 key 不用重啟。
-- `Usage` 的 `cost` 還沒有算，一律是 `None`。步驟 6 起用模型清單的價格算，見[花費](#花費)。
+- `Usage` 的 `cost` 從步驟 6 起用模型清單的價格算，見[花費](#花費)。
 - 方案額度只有 provider `openai` 能設。`llm-core` 啟動時拒絕其他 provider，以及設成其他協定的模型。
 - Messages 的 `max_tokens` 是必填。用模型清單的 `limit.output`，最多 64000；清單沒有時用 32000。
 - Messages 的請求在最上層帶 `cache_control`，由 API 決定標在哪裡。Go 上的 Claude、Qwen 和 MiniMax 都接受，第二次請求就讀到 cache。
@@ -74,20 +74,35 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 - `LlmRequest` 多一個 `effort`。三個協定插件各自轉成自己的參數；沒有指定時不帶，由 provider 用它的預設值。
 - 可以選的等級從模型清單的 `capabilities.reasoning.effort` 來，是一串字串，例如 `none`、`low`、`medium`、`high`、`xhigh`、`max`。2026-12-30 的 Go 清單有 42 個模型，其中 28 個有這一項。沒有這一項的模型不能調，請求不帶強度，UI 也不顯示。
 - 直接連 OpenAI 和 Anthropic 時沒有清單可讀。Provider 的設定可以替模型寫等級；沒寫就不能調。
-- 清單另外有 `capabilities.effort_updates`。它是 `false` 的模型在對話中途改強度會怎樣，還不知道。
+- 清單另外有 `capabilities.effort_updates`。它是 `false` 的四個模型在對話中途改強度，[實測](milestones.md#推理的強度和摘要的結果)都成功，所以 mh 不看這個欄位，`set_model` 隨時可以改強度。
 - 推理區塊多一份看得懂的摘要：`Block::Reasoning` 多一個 `summary`，協定插件把 provider 給的推理文字放在這裡，沒有就是空的。原本的 `data` 照樣原封不動，只有產生它的協定讀得懂。UI 只顯示 `summary`。
 - 串流時，`LlmEvent` 多一個 `Reasoning`，`agent-default` 把它轉成 live 事件 [`ReasoningDelta`](agent.md#session-事件)。重試時跟文字一樣丟掉重來。
 - 訂閱的快照不帶推理的摘要。重連之後，進行中那一段從空的開始；回覆完成時 `AssistantMessage` 裡有整份。
-- 三種協定各用什麼參數、摘要是哪些事件、方案額度收不收，都還沒實測，見[實驗](milestones.md#開工前的實驗)。
+- 三種協定的參數和事件[實測](milestones.md#推理的強度和摘要的結果)過了，都經過 OpenCode Go：
+
+  | 協定 | 強度 | 要摘要 | 摘要的事件 |
+  | --- | --- | --- | --- |
+  | Responses | `reasoning.effort` | `reasoning.summary` 設成 `auto` | `response.reasoning_summary_text.delta` |
+  | Messages | `output_config.effort` | `thinking.display` 設成 `summarized` | `thinking` block 的 `thinking_delta` |
+  | Chat Completions | `reasoning_effort` | 不用 | `delta.reasoning_content`，有的模型是 `delta.reasoning` |
+
+- 摘要不是選項：模型清單說這個模型會推理時就要求。不要求時 Claude 的推理文字是空的，UI 就只剩時間。
+- 清單沒說會推理的模型不帶這些欄位。不推理的模型可能拒絕 `reasoning` 或 `thinking`，而設定裡手寫的模型和方案額度的模型，清單什麼都沒說。手寫的模型列了 `efforts` 就算會推理。
+- 清單沒有列的等級，有的模型回 400，有的默默收下，還有的因此不推理了。所以 `llm-core` 自己照清單檢查：模型沒有列這個等級時請求不帶強度，`set_model` 則回傳 `InvalidEffort`。
+- 一則回覆可以完全沒有推理，即使模型能推理、也帶了強度。這是正常的情況。
+- 方案額度收不收 `xhigh` 和 `max`，以及它的模型清單有沒有列等級，還沒測。它的清單現在不給等級，所以用方案額度的模型不能調。
 
 ## 花費
 
 步驟 6。
 
 - 價格從模型清單的 `cost.text` 來：input、output、讀 cache 和寫 cache 各一個價格，另外有依 context 的長度加價的 `overrides`。
-- 清單沒有寫單位。從數字看是每百萬 token 的美元，實作之前要確認。
+- 單位是每百萬 token 的美元。清單本身沒有寫，OpenCode Go 的文件寫了：「Token prices are per 1M tokens」。
+- 寫 cache 的價格可能是一個數字，也可能每種保存時間各一個。mh 的請求不指定保存時間，所以用最便宜的那一個。
+- 清單還有 `multipliers`：一週裡的某些時段整筆加倍，條件用 `utc_days`、`utc_hours`、`all` 和 `any` 寫。`llm-core` 照呼叫結束的時間算。遇到看不懂的條件時這次呼叫的 `cost` 是 `None`，不給一個可能錯的數字。
+- `Usage` 的 `input` 包含讀 cache 和寫 cache 的 token，所以先扣掉它們，剩下的才用 input 的價格。清單沒有 cache 的價格時，那些 token 照 input 算。
 - `llm-core` 在每次模型呼叫結束時算出 `Usage` 的 `cost`。
-- 沒有價格的模型還是 `None`：直接連 OpenAI 和 Anthropic 的，以及用方案額度的。Provider 的設定可以替模型寫價格。
+- 沒有價格的模型還是 `None`：直接連 OpenAI 和 Anthropic 的，以及用方案額度的。Provider 的設定可以替模型寫價格：`price = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }`，後兩個可以不寫。
 - Turn 的金額是各次呼叫的和。其中一次算不出來，整個 turn 就是 `None`，UI 不顯示一個偏低的數字。
 
 ## 圖片

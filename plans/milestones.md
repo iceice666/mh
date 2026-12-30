@@ -19,8 +19,8 @@
 | Responses 的真實串流 | 事件的形狀、tool call、推理區塊、用量、串流中途的錯誤 | `Llm` 的訊息和串流型別 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 和方案額度做完了，見[結果](#responses-的真實串流的結果)；用 OpenAI 的 API key 還沒測 |
 | Chat Completions 和 Messages 的真實串流 | 推理要怎麼送回去？歷史被改過時會怎樣？各種錯誤長什麼樣子？模型會沉默多久？ | `Llm` 的訊息和串流型別；`context.build` 能改什麼 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 做完了，見[結果](#chat-completions-和-messages-的真實串流的結果)；直接連廠商還沒測 |
 | SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 三件事都成立，見[結果](#siwc-的結果)；真的換機器還沒測 |
-| 系統通知 | 沒有打包成 app 的 binary 在 macOS 上發得出通知嗎？Linux 上沒有通知服務時會怎樣？點了通知能把視窗帶到前面嗎？ | `UiShell::alert`，見[系統通知](ui.md#系統通知) | 步驟 6 之前 | 還沒做 |
-| 推理的強度和摘要 | 三種協定各用什麼參數設強度？摘要在串流裡是哪些事件？方案額度收不收這些參數？清單說不能中途改強度的模型，改了會怎樣？ | `LlmRequest` 和 `LlmEvent`，見[推理的強度和顯示](llm-auth.md#推理的強度和顯示) | 步驟 6 之前 | 還沒做 |
+| 系統通知 | 沒有打包成 app 的 binary 在 macOS 上發得出通知嗎？Linux 上沒有通知服務時會怎樣？點了通知能把視窗帶到前面嗎？ | `UiShell::alert`，見[系統通知](ui.md#系統通知) | 步驟 6 之前 | 前兩個問題有答案，見[結果](#系統通知的結果)；點通知還沒有人實際點過 |
+| 推理的強度和摘要 | 三種協定各用什麼參數設強度？摘要在串流裡是哪些事件？方案額度收不收這些參數？清單說不能中途改強度的模型，改了會怎樣？ | `LlmRequest` 和 `LlmEvent`，見[推理的強度和顯示](llm-auth.md#推理的強度和顯示) | 步驟 6 之前 | 透過 OpenCode Go 做完了，見[結果](#推理的強度和摘要的結果)；方案額度這次沒有重測 |
 | 終端機的元件 | `alacritty_terminal` 解析、gpui 畫，全螢幕的程式畫得對嗎？大量輸出時 frame time 多少？輸入法和滑鼠能用嗎？ | `ui-terminal` 和 `TerminalService` 的串流，見 [TerminalService](workspace.md#terminalservice) | 步驟 7 之前 | 還沒做 |
 | 影子 git 目錄的快照 | 大的 repo 第一次要多久，之後每次要多久？`.gitignore` 和全域的排除規則有沒有照做？使用者的 `.git` 和 index 真的沒被動到嗎？不是 repo 的目錄能用嗎？ | 「上一個 turn」的 diff 和步驟 8 的還原，見[快照](workspace.md#快照) | 步驟 7 之前 | 還沒做 |
 | 圖片輸入 | 三種協定各怎麼送圖片？經過 gateway 轉換的模型收得到嗎？方案額度收嗎？ | `UserInput` 和 `Message` 的形狀，見[圖片](agent.md#圖片) | 步驟 8 之前 | 還沒做 |
@@ -365,6 +365,49 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 
 這回答了[未決問題](decisions.md#未決問題)裡「OpenCode Go 每個模型走哪種協定」。寫進了 [LLM provider](llm-auth.md#llm-provider)。
 
+### 推理的強度和摘要的結果
+
+2026-12-30 在 macOS 上做，程式是 `probes/reasoning-effort`。全部經過 OpenCode Go，每個組合只跑一次。題目是一個要想一下的算術題，所以看得出推理多寡的差別。
+
+| 問題 | Responses | Messages | Chat Completions |
+| --- | --- | --- | --- |
+| 強度的參數 | `reasoning.effort` | `output_config.effort` | `reasoning_effort` |
+| 要摘要的參數 | `reasoning.summary` 設成 `auto` | `thinking` 的 `display` 設成 `summarized` | 不用，推理的文字本來就在串流裡 |
+| 摘要在哪些事件 | `response.reasoning_summary_text.delta`，前後是 `response.reasoning_summary_part.added` 和 `.done`。`reasoning` 這個 item 結束時，`summary` 裡有整份 | `content_block_start` 開一個 `thinking` block，文字在 `thinking_delta`，最後是一個 `signature_delta` | `delta.reasoning_content` |
+| 不帶強度 | 照常推理，用 provider 的預設值 | 同左 | 同左 |
+| 清單沒有列的等級 | `gpt-6-luna` 回 400 `unsupported_value`，訊息列出可以用的等級。`grok-4.7` 收下 `max`，不報錯 | `claude-haiku-5-5` 回 400，訊息列出可以用的等級。`qwen3.8-flash` 收下 `high`，不報錯 | `glm-5.3-flash` 收下 `medium`；`kimi-k3.2-flash` 收下 `none`，而且真的不推理了 |
+| 清單沒有強度這一項的模型 | 沒有測 | `minimax-m3` 收下 `high`，不報錯 | `mimo-v2.6-flash` 收下 `high`，不報錯 |
+
+- 強度有作用。`gpt-6-luna` 的推理 token：`none` 是 0，`low` 93，`high` 142，`max` 175。`glm-5.3-flash`：`low` 131，`high` 150，`max` 630。`grok-4.7` 不帶強度時用了 5,904 個，比 `max` 的 4,498 還多。
+- `claude-haiku-5-5` 在 `low` 時這一題完全沒有推理，串流裡沒有 `thinking` block。所以「這則回覆沒有推理」是正常的情況，不是錯誤。
+- `none` 是一個等級，不是「不帶」。`gpt-6-luna` 帶 `none` 時沒有任何 `reasoning` 的事件；`kimi-k3.2-flash` 帶 `none` 時答錯了。
+- 清單的 `effort_updates` 是 `false` 的四個模型（`glm-5.3-flash`、`kimi-k3.2-flash`、`qwen3.8-flash`、`grok-4.7`），第二輪換一個強度都成功，沒有報錯。前三個的 input token 數跟不換的時候一樣或只差 12 個；`grok-4.7` 的 input 這次沒有記下來。所以這個欄位擋不住請求。它可能只跟 cache 有關，這次沒有量 cache。
+- 沒有列的等級會不會被拒絕因模型而異，所以 mh 自己照清單檢查，不靠 provider 的錯誤。
+- 方案額度這次沒有重測，因為環境裡沒有它的 token。[SIWC 的實驗](#siwc-的結果)用過 `reasoning.effort` 是 `medium`，也收到了摘要的事件，一段摘要只來一個 delta。方案額度收不收 `xhigh` 和 `max`，以及它的模型清單有沒有列等級，還不知道。
+
+寫進了[推理的強度和顯示](llm-auth.md#推理的強度和顯示)。
+
+### 系統通知的結果
+
+2026-12-30 做，程式是 `probes/notify`，用 `notify-rust` 4.19.1。macOS 是 26.7.2，binary 沒有打包成 app；有沒有送達是看系統通知服務 `usernoted` 的 log。Linux 是 OrbStack 裡的 Debian 容器，沒有桌面。
+
+| 問題 | 結果 |
+| --- | --- |
+| 沒有打包的 binary 在 macOS 上發得出通知嗎 | 可以，但只能用舊的 `NSUserNotification`，而且要借另一個 app 的名義。通知上的名稱和圖示是那個 app 的，不是 mh |
+| 借哪個 app | 借 Terminal 和 Script Editor 時，`usernoted` 記下 `Delivering` 和 `Presenting`。借 Finder 時被拒絕：`Legacy client com.apple.finder connecting to modern client`。借 Console 時系統先跳出一則要求通知權限的詢問 |
+| 被拒絕時函式庫怎麼說 | 照樣回傳成功，11 微秒就回來。`mac-notification-sys` 找不到叫 `mh` 的 app 時預設借 Finder，所以 `notify-rust` 的預設用法在這台 Mac 上發不出通知，而且看不出來 |
+| `osascript` 的 `display notification` | 送達，名義是 Script Editor。點了會打開 Script Editor，mh 收不到 |
+| 點了通知能把視窗帶到前面嗎 | 沒有測到。做實驗時沒有人在電腦前，而且這台 Mac 開著專注模式，通知直接進了通知中心，沒有跳出來。`mac-notification-sys` 有等點擊的呼叫，它佔住一條執行緒直到通知被點或被關掉 |
+| Linux 上沒有 session bus | `show` 在 0.2 毫秒內回傳錯誤，說連不上 bus。沒有卡住，也沒有 panic |
+| Linux 上有 bus 但沒有通知服務 | 1.2 毫秒內回傳 `org.freedesktop.DBus.Error.ServiceUnknown` |
+| Linux 上有通知服務 | 沒有測 |
+
+- 沒有測 `UNUserNotificationCenter`。它要 app bundle 和使用者的授權，mh 現在兩樣都沒有。要用它，得先把 mh 打包成 app。
+- 在 macOS 上「回傳成功」不代表送達，所以 `ui-shell` 不能靠回傳值決定要不要退回視窗裡的通知。
+- 借來的名義是 Terminal 時，點了通知之後前景是 Terminal 還是 mh，要有人點一次才知道：`PROBE_BUNDLE=com.apple.Terminal cargo run --manifest-path probes/notify/Cargo.toml -- click 30`。
+
+寫進了[系統通知](ui.md#系統通知)。
+
 ## 1. Runtime 核心
 
 `mh-core` 的 primitive、生命週期、事件和 `Runtime`，加上 CI 的依賴檢查和釘住的 Rust 版本。
@@ -542,23 +585,46 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 
 完成條件：
 
-- [ ] 左側欄可以收合和拖寬，重開視窗後寬度和收合的狀態還在。右側欄和底部面板沒有 view 時不佔位置。
-- [ ] Session 清單照目錄分組，分得出執行中、等你回答、失敗和未讀。另一個 client 讓 session 開始等核准時，這一邊的清單不用重新整理就會變。
-- [ ] 改名、封存和刪除在 `desktop` 和 `remote` 都能用，另一個 client 的清單跟著變。訂閱刪掉的 session 回傳 `NotFound`；重送同一個刪除請求回傳成功。
-- [ ] Turn 進行中送出的訊息排進佇列，turn 完成後依序開始。改成插話的訊息在下一次模型呼叫之前進到對話裡。排著的訊息可以拿掉。
-- [ ] Turn 被取消或失敗時，排著的訊息全部退回，文字回到輸入框，沒有自動開始下一個 turn。
-- [ ] 排隊的請求用同一個 key 重送，不會多排一則；它已經變成 turn 時，重送回傳那個 turn。
-- [ ] 核准卡片的四種答案各有測試：這一次、這個 session、這個目錄、拒絕並附說明。記住之後，同一個 session 裡相符的呼叫不再詢問；範圍是目錄時，同一個目錄的新 session 也不再詢問。拒絕的說明出現在模型收到的 `ToolResult` 裡。
-- [ ] 命令裡有 `;`、`|` 或 `$(` 時，開頭相符的規則不生效，照常詢問。
-- [ ] `Ask` 每次都問；`AcceptEdits` 下 `write_file` 和 `edit_file` 不問，`shell` 照問；`Full` 都不問。Turn 進行中改模式，下一個呼叫就生效。
-- [ ] 沒有載入核准插件時，不管模式是什麼，有副作用的呼叫仍然全部被拒絕。
-- [ ] 對話顯示推理的摘要和花的時間；連續的唯讀呼叫收成一行；`edit_file` 顯示 diff；`shell` 顯示執行中的輸出和結束的狀態；turn 的結尾顯示時間、token 和金額。
-- [ ] 改了推理強度之後，三種協定送出的請求各帶著對應的參數；清單說不支援的模型不帶。
-- [ ] 模型清單有價格的模型，`Usage` 的 `cost` 有值；沒有價格的仍然是 `None`。
+- [x] 左側欄可以收合和拖寬，重開視窗後寬度和收合的狀態還在。右側欄和底部面板沒有 view 時不佔位置。
+- [x] Session 清單照目錄分組，分得出執行中、等你回答、失敗和未讀。另一個 client 讓 session 開始等核准時，這一邊的清單不用重新整理就會變。
+- [x] 改名、封存和刪除在 `desktop` 和 `remote` 都能用，另一個 client 的清單跟著變。訂閱刪掉的 session 回傳 `NotFound`；重送同一個刪除請求回傳成功。
+- [x] Turn 進行中送出的訊息排進佇列，turn 完成後依序開始。改成插話的訊息在下一次模型呼叫之前進到對話裡。排著的訊息可以拿掉。
+- [x] Turn 被取消或失敗時，排著的訊息全部退回，文字回到輸入框，沒有自動開始下一個 turn。
+- [x] 排隊的請求用同一個 key 重送，不會多排一則；它已經變成 turn 時，重送回傳那個 turn。
+- [x] 核准卡片的四種答案各有測試：這一次、這個 session、這個目錄、拒絕並附說明。記住之後，同一個 session 裡相符的呼叫不再詢問；範圍是目錄時，同一個目錄的新 session 也不再詢問。拒絕的說明出現在模型收到的 `ToolResult` 裡。
+- [x] 命令裡有 `;`、`|` 或 `$(` 時，開頭相符的規則不生效，照常詢問。
+- [x] `Ask` 每次都問；`AcceptEdits` 下 `write_file` 和 `edit_file` 不問，`shell` 照問；`Full` 都不問。Turn 進行中改模式，下一個呼叫就生效。
+- [x] 沒有載入核准插件時，不管模式是什麼，有副作用的呼叫仍然全部被拒絕。
+- [x] 對話顯示推理的摘要和花的時間；連續的唯讀呼叫收成一行；`edit_file` 顯示 diff；`shell` 顯示執行中的輸出和結束的狀態；turn 的結尾顯示時間、token 和金額。
+- [x] 改了推理強度之後，三種協定送出的請求各帶著對應的參數；清單說不支援的模型不帶。
+- [x] 模型清單有價格的模型，`Usage` 的 `cost` 有值；沒有價格的仍然是 `None`。
 - [ ] 視窗不在前景時，turn 結束和核准請求各發一則系統通知；點了之後視窗回到前面，顯示那個 session。
-- [ ] 設定頁能新增和移除 API key，新的 key 下一個請求就生效。不是從 loopback 來的 `set_api_key` 被拒絕。
-- [ ] 設定頁改的快捷鍵和外觀馬上生效，重開之後還在。
-- [ ] 對話有 5,000 則訊息時，[frame time 的門檻](ui.md#gui-框架gpui)仍然成立。
+- [x] 設定頁能新增和移除 API key，新的 key 下一個請求就生效。不是從 loopback 來的 `set_api_key` 被拒絕。
+- [x] 設定頁改的快捷鍵和外觀馬上生效，重開之後還在。
+- [x] 對話有 5,000 則訊息時，[frame time 的門檻](ui.md#gui-框架gpui)仍然成立。
+
+2026-12-31 的結果：
+
+- 除了系統通知，每一項都由測試檢查，用的是真的插件和假的模型。
+  - Agent 這一端在 `crates/mh-cli/tests/queue.rs` 和 `tests/sessions.rs`，經過 RPC 的在 `tests/remote.rs` 的 `what_a_session_can_do_from_far`。價格在 `plugins/llm-core`，三種協定的強度和摘要各在自己的 `tests/calls.rs`。
+  - 視窗在 `tests/gui.rs`，一樣是沒有顯示伺服器的 gpui app：版面、設定、session 清單、兩個 client 共用一台 server 時的清單、對話的各種列、turn 進行中送出的訊息、核准的四種答案、模型和模式、API key 和模型選單。
+  - 「不是從 loopback 來的 `set_api_key` 被拒絕」在 `plugins/rpc-server/src/dispatch.rs` 的測試裡：三個本機位址收下，三個外面的位址被拒絕，回應裡沒有那把 key。
+- 系統通知那一項沒有打勾。測試換掉了發通知的那一層，確認的是：視窗不在前景時，核准請求、turn 完成和 turn 失敗各交出一則，標題是 session 的標題，內文不帶對話的內容；點了之後視窗顯示那個 session。真的通知有沒有送到、點了回到的是不是 mh，沒有人看過，見[系統通知的結果](#系統通知的結果)。
+- 對話有 5,005 列時，frame time 第 95 百分位：回覆逐字進來時 7.07 毫秒，一次捲一列時 6.64 毫秒，門檻是 16 毫秒。這次用的是 `ui-chat` 真的列，每個 turn 有推理、兩個唯讀呼叫、一個改檔、一個命令、一段 markdown 和結尾。在 macOS 上用 release build 量，包含 GPU 畫完並讀回圖片的時間：`cargo run -p ui-chat --release --features measure --example frames`。沒有在 Linux 上量，也沒有量從資料庫打開這個 session 要多久。
+- 測試找到三個會傷到使用者的問題，都修了：
+  - 在核准卡片的說明欄位裡按 Enter，原本同時被卡片當成「允許一次」。現在卡片只在自己有焦點時才收 Enter 和 Esc。
+  - 剛建立的 session 可能比清單早出現在畫面上，清單原本把它當成被刪掉的，把畫面切回新的 session。現在只有收到 `Removed` 才切走。
+  - Turn 進行中、輸入框裡有字時，原本沒有 Stop 可以按。現在 turn 在跑就一定有 Stop。
+- 跟 [ui.md](ui.md) 寫的不一樣的地方，都還沒做：
+  - 設定頁的列是自己排的，沒有用 GPUI Kit 的 `setting` 元件。搜尋只比對頁的標題，因為外框不知道頁裡面有什麼。
+  - `edit_file` 的 diff 是自己畫的增減行，沒有用 GPUI Kit 的 `diff` 元件。那個元件是一整個檢視器，留給步驟 7 的 Review。
+  - 輸入框打 `/` 還不會列出 Command；新 session 還不能選 agent 定義；模型選單沒有搜尋。
+  - Models and accounts 那一頁沒有「新 session 的模型和強度」：輸入框記住上次選的，開新 session 時就用它。
+  - 別的插件用 `insert` 交給輸入框的內容，現在直接接在文字後面，還沒有顯示成小卡片。
+  - 版面的開關是文字，沒有圖示。
+- 多出來的介面：`UiShell` 多了 `set_prefs`，因為設定頁不只在 `ui-shell` 裡；JS 插件的 Command 可以帶 `name`。
+- 測試讀的是無障礙樹，看不到排版和顏色。所以另外把真的視窗畫成圖片看過一次：`cargo run -p mh-cli --example screens -- target/screens`，模型照劇本回答，畫出新的 session、對話、核准卡片、排著的訊息和四頁設定。版面是對的，沒有重疊或被切掉的字。看到的小毛病還沒修：列跟列之間的空白偏大，設定頁導覽的字是置中的。沒有對著 mockup 一項一項比，也沒有在螢幕上開過這一版真的 `mh`。
+- 沒有在 Linux 上跑這一版的 `ci/check.sh`。
 
 ## 7. 工作區和終端機
 

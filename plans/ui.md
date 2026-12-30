@@ -2,7 +2,7 @@
 
 GUI 也是插件：`ui-shell` 開視窗並管理 slot，其他 UI 插件把自己的貢獻放進 slot。Agent 端的插件碰不到 `ui-shell`，它們的 Command 和 StatusItem 透過 `UiRegistry` 送過來。UI contract 不含任何 GUI 框架的型別，gpui 的型別只出現在 `ui-native-api` 和名稱以 ui- 開頭的插件裡。
 
-步驟 4 做的是三個 slot 的骨架。[視窗的版面](#視窗的版面)到[步驟 6 到 8 的 UI 插件](#步驟-6-到-8-的-ui-插件)這四節是 [2026-12-30 重新設計](decisions.md#2026-12-30-重新設計-gui-之後)之後的規格，還沒實作；其餘各節裡標了步驟的句子也一樣。
+步驟 4 做的是三個 slot 的骨架。[視窗的版面](#視窗的版面)到[步驟 6 到 8 的 UI 插件](#步驟-6-到-8-的-ui-插件)這四節是 [2026-12-30 重新設計](decisions.md#2026-12-30-重新設計-gui-之後)之後的規格。標了步驟 6 的部分做了，跟這裡寫的不一樣的地方列在[步驟 6 的結果](milestones.md#6-視窗和對話)；標了步驟 7 和 8 的還沒實作。
 
 ## Slot
 
@@ -245,6 +245,8 @@ pub enum Insert {
 /// 加在 UiShell 上。
 /// `window.toml` 的內容。設定頁改了之後會收到新的值。
 fn prefs(&self) -> watch::Receiver<Prefs>;
+/// 改設定並寫回 `window.toml`。設定頁用它，哪個插件的頁都一樣。
+fn set_prefs(&self, prefs: Prefs);
 /// `window.json` 裡 `key` 這一塊。一個插件用一個 key。
 fn state(&self, key: &str) -> Option<serde_json::Value>;
 fn set_state(&self, key: &str, value: serde_json::Value);
@@ -295,7 +297,10 @@ pub struct Alert {
 - 發出 `Alert` 的是 `ui-sessions`。它用 `watch_sessions` 看得到每個 session 的狀態：開始等核准、turn 完成、turn 失敗。子 session 完成時不通知。
 - 標題是 session 的標題，內文只說發生了什麼事，不帶對話的內容，因為通知會出現在鎖定畫面上。
 - 每一種都可以在設定頁關掉。
-- 沒有打包成 app 的 binary 在 macOS 上發不發得出通知還不知道，見[實驗](milestones.md#開工前的實驗)。發不出來時退回視窗裡的通知，不是錯誤。
+- 系統通知用 `notify-rust`。Linux 上走 session bus 的 `org.freedesktop.Notifications`；沒有 bus 或沒有通知服務時馬上得到錯誤，退回視窗裡的通知，不是錯誤。
+- macOS 上沒有打包成 app 的 binary 只能用舊的 API，借另一個 app 的名義發，見[實驗](milestones.md#系統通知的結果)。mh 借的是 Terminal：通知上的名稱和圖示是 Terminal 的。預設借的 Finder 會被系統拒絕，而且函式庫照樣回傳成功。
+- 所以在 macOS 上，回傳成功不代表使用者看得到。把 mh 打包成 app 之後才能改用 `UNUserNotificationCenter`，那時通知才是 mh 自己的。
+- 點了通知之後回到的是 mh 還是 Terminal，還沒有人實際點過。
 
 ## 步驟 6 到 8 的 UI 插件
 
