@@ -789,3 +789,44 @@ async fn provider_waits_until_the_services_of_its_consumers_are_released() {
         ["holder dropped with alpha 7", "provider effect"]
     );
 }
+
+/// A plugin hears that it stops before its consumers end.
+#[tokio::test]
+async fn the_stop_token_comes_before_the_end_of_the_consumers() {
+    let tokens = Arc::new(std::sync::Mutex::new(None));
+    let runtime = Runtime::new();
+    let for_provider = tokens.clone();
+    let provider = plugin(
+        Manifest::new("provider").provides::<dyn Alpha>(),
+        move |ctx| {
+            let tokens = for_provider.clone();
+            async move {
+                ctx.provide::<dyn Alpha>(Arc::new(Thing(7)))?;
+                *tokens.lock().unwrap() = Some((ctx.stop_token(), ctx.cancel_token()));
+                Ok(())
+            }
+        },
+    );
+    let record = Record::default();
+    let for_consumer = record.clone();
+    let consumer = plugin(
+        Manifest::new("consumer").requires::<dyn Alpha>(),
+        move |ctx| {
+            let (tokens, record) = (tokens.clone(), for_consumer.clone());
+            async move {
+                ctx.effect(async move {
+                    let tokens = tokens.lock().unwrap();
+                    let (stop, cancel) = tokens.as_ref().unwrap();
+                    let seen = (stop.is_cancelled(), cancel.is_cancelled());
+                    record.push(format!("{seen:?}"));
+                })?;
+                Ok(())
+            }
+        },
+    );
+    runtime.add(provider).unwrap();
+    runtime.add(consumer).unwrap();
+    runtime.start().await.unwrap();
+    runtime.disable("provider").await.unwrap();
+    assert_eq!(record.entries(), ["(true, false)"]);
+}

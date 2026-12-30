@@ -93,6 +93,13 @@ impl Context {
         self.scope.cancel_token()
     }
 
+    /// A token that is cancelled as soon as it is certain that this scope will end: for a
+    /// plugin, before the plugins that require its Services are disposed. The scope still
+    /// works until [`cancel_token`](Self::cancel_token) is cancelled.
+    pub fn stop_token(&self) -> CancellationToken {
+        self.scope.stop_token()
+    }
+
     /// Listens to an event with the default options.
     ///
     /// The handler gets events only after `apply` returned `Ok`. In a child scope it

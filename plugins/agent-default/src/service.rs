@@ -311,7 +311,7 @@ impl Service {
                 let token = self.session(&parent.session)?.token_of(&parent.turn);
                 token.ok_or(AgentError::SessionClosed)?.child_token()
             }
-            None => self.ctx.cancel_token().child_token(),
+            None => self.ctx.stop_token(),
         };
         {
             let data = session.data();

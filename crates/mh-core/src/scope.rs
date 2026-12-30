@@ -77,6 +77,8 @@ pub(crate) struct Scope {
     parent: Option<Weak<Scope>>,
     /// Cancelled when the dispose starts.
     token: CancellationToken,
+    /// Cancelled when it is certain that the scope will end.
+    stopping: CancellationToken,
     /// Handlers of this scope get events only after this is set. For the scope of a
     /// plugin the runtime sets it when `apply` succeeds.
     activated: AtomicBool,
@@ -136,8 +138,9 @@ impl Scope {
         manifest: Arc<Manifest>,
         path: String,
         name: String,
-        parent: Option<Weak<Scope>>,
+        parent: Option<&Arc<Scope>>,
     ) -> Self {
+        let stopping = parent.map(|parent| parent.stopping.child_token());
         Self {
             rt,
             handle,
@@ -146,6 +149,7 @@ impl Scope {
             path,
             name,
             token: CancellationToken::new(),
+            stopping: stopping.unwrap_or_default(),
             activated: AtomicBool::new(false),
             invocations: TaskTracker::new(),
             tasks: TaskTracker::new(),
@@ -162,7 +166,7 @@ impl Scope {
                 children: Vec::new(),
                 unclean_children: HashSet::new(),
             }),
-            parent,
+            parent: parent.map(Arc::downgrade),
             disposal: Mutex::new(None),
         }
     }
@@ -190,6 +194,15 @@ impl Scope {
             None => true,
             Some(parent) => parent.upgrade().is_some_and(|parent| parent.is_live()),
         }
+    }
+
+    /// Tells the scope that it will end soon.
+    pub(crate) fn announce_stop(&self) {
+        self.stopping.cancel();
+    }
+
+    pub(crate) fn stop_token(&self) -> CancellationToken {
+        self.stopping.child_token()
     }
 
     /// A token for the tasks of this scope. Cancelling the returned token does not
@@ -233,7 +246,7 @@ impl Scope {
             self.manifest.clone(),
             format!("{}/{name}", self.path),
             name.to_string(),
-            Some(Arc::downgrade(self)),
+            Some(self),
         ));
         state.children.push(child.clone());
         Ok(child)
@@ -390,6 +403,7 @@ impl Scope {
                 mem::take(&mut state.callbacks),
             )
         };
+        self.announce_stop();
         self.token.cancel();
         if let Some(rt) = self.rt.upgrade() {
             drop_guarded(rt.handlers.remove(&handlers), "a handler");
@@ -516,6 +530,7 @@ impl Scope {
                 ),
             )
         };
+        self.announce_stop();
         self.token.cancel();
         for abort in &aborts {
             abort.abort();

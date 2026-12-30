@@ -91,7 +91,7 @@ impl Service {
         let data = turn.session.data();
         let said = data.running.as_ref().and_then(|r| r.reason.clone());
         said.unwrap_or_else(|| {
-            let why = if self.ctx.cancel_token().is_cancelled() {
+            let why = if self.ctx.stop_token().is_cancelled() {
                 "mh stopped"
             } else if turn.agent.gone.is_cancelled() {
                 "the plugin of the agent definition stopped"

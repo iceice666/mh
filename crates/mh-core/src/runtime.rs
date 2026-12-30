@@ -638,6 +638,8 @@ impl RuntimeInner {
                 slot.state = PluginState::Disposing;
                 slot.after = Some(after);
                 let scope = slot.scope.clone().expect("an active plugin has a scope");
+                // Before its consumers end, so it does not take that for a failure.
+                scope.announce_stop();
                 // Step 1: the Services count as gone from here on.
                 for entry in state.services.values_mut() {
                     if entry.provider == index {
