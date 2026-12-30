@@ -422,14 +422,21 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 
 完成條件：
 
-- [ ] 三種協定各跑通一次有 tool call 的 turn；用 API key 和用 ChatGPT 登入各跑通一次。
-- [ ] Shell tool 和寫檔的 tool 在命令列出現核准提示，核准後執行；stdin 不是 TTY 時被拒絕。
-- [ ] 核准之後又被別的 handler 改寫的呼叫不會執行。
-- [ ] 核准插件在等使用者回答時被卸載，turn 以失敗結束，模型沒有收到「被拒絕」的結果。
-- [ ] 在 turn 中途殺掉 process，重啟後同一個 session 能繼續對話，包括當時正在等核准的情況。
-- [ ] 切換 provider 或模型之後，舊的推理區塊沒有被送出。
-- [ ] 模型呼叫重試時，client 不會看到重複的文字。
-- [ ] 方案額度用完時，turn 以失敗結束，不重試。
+- [x] 三種協定各跑通一次有 tool call 的 turn；用 API key 和用 ChatGPT 登入各跑通一次。
+- [x] Shell tool 和寫檔的 tool 在命令列出現核准提示，核准後執行；stdin 不是 TTY 時被拒絕。
+- [x] 核准之後又被別的 handler 改寫的呼叫不會執行。
+- [x] 核准插件在等使用者回答時被卸載，turn 以失敗結束，模型沒有收到「被拒絕」的結果。
+- [x] 在 turn 中途殺掉 process，重啟後同一個 session 能繼續對話，包括當時正在等核准的情況。
+- [x] 切換 provider 或模型之後，舊的推理區塊沒有被送出。
+- [x] 模型呼叫重試時，client 不會看到重複的文字。
+- [x] 方案額度用完時，turn 以失敗結束，不重試。
+
+2026-12-30 的結果：
+
+- 透過 OpenCode Go 用 API key 跑過五個模型：`gpt-6-luna`（Responses）、`glm-5.3-flash`（Chat Completions）、`claude-haiku-5-5`、`qwen3.8-flash` 和 `minimax-m3`（Messages）。每個都用 `list_dir` 和 `read_file` 完成任務，接著在同一個 session 用新的 process 再跑一輪。
+- 用真的 ChatGPT 帳號在 macOS 上跑過 `mh auth login openai`，再用方案額度的 `gpt-6-luna` 完成一個有兩次 tool call 的 turn。
+- `auth-siwc` 的 refresh、撤銷和匯入只對假的 server 測過。
+- 「推理屬於另一段對話」的 400、串流中途的錯誤和額度用完，都是照文件的形狀用假的 server 測的，沒有遇過真的。
 
 ## 3. Remote
 

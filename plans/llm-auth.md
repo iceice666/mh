@@ -60,6 +60,10 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 - 用量上限不重試。方案額度回傳 429 `subscription_sharing_usage_limit_exceeded` 時，turn 直接以失敗結束，訊息請使用者到 ChatGPT 設定的 Usage 頁查看。
 - API key 的讀取順序：環境變數優先，其次是設定目錄裡的檔案 `keys/<provider>`。每次請求都重讀，所以換 key 不用重啟。
 - `Usage` 的 `cost` 還沒有算，一律是 `None`。
+- 方案額度只有 provider `openai` 能設。`llm-core` 啟動時拒絕其他 provider，以及設成其他協定的模型。
+- Messages 的 `max_tokens` 是必填。用模型清單的 `limit.output`，最多 64000；清單沒有時用 32000。
+- Messages 的請求在最上層帶 `cache_control`，由 API 決定標在哪裡。Go 上的 Claude、Qwen 和 MiniMax 都接受，第二次請求就讀到 cache。
+- Key 放在哪個 header：`api.anthropic.com` 用 `x-api-key`，其他主機一律用 `Authorization: Bearer`。
 
 ## Sign in with ChatGPT
 
@@ -93,6 +97,9 @@ OpenAI 這個 provider 可以用使用者的 ChatGPT 方案額度，走 OpenAI �
 - Access token 的效期是一小時，快到期時 refresh。Refresh token 的效期是 30 天，每次 refresh 換一個新的，所以 server 閒置超過 30 天就要重新推一次憑證。
 - Refresh 之後，access token、到期時間、scope 和新的 refresh token 一起原子性寫入，檔案權限是 `0600`。
 - 同一份憑證的 refresh 一次只做一個。`auth-siwc` 在 process 內用一把鎖，process 之間靠[資料目錄的鎖](profiles.md#檔案位置)。兩邊同時 refresh 會讓其中一個 token 作廢。
+- Refresh 在自己的 task 裡做完，呼叫它的 turn 被取消也一樣。Server 回應之後舊的 refresh token 就作廢，新的沒存到就等於登出。
+- 提早 refresh 因為網路或 5xx 失敗，而舊的 access token 還有一分鐘以上時，繼續用舊的。
+- Callback 的 `state` 不對時回 404 並繼續等，不結束登入，因為本機的任何程式都能送東西到那個 port。
 - Refresh 回傳 `invalid_grant`、`refresh_token_reused` 這類表示 token 不能再用的錯誤，或推理請求回傳 401 `token_revoked` 時，清掉這份 token，讓 `AuthService::status` 回報需要重新登入，不重試。
 - 帳號用「核發的 `client_id` 加驗證過的 `sub`」識別，每一組一份記錄，不同組的記錄互不覆蓋。每個 provider 另外記一個使用中的鍵，`llm-core` 只用這一筆。第一版一次只用一個帳號，但儲存格式照這個鍵，之後加多帳號不用搬資料。
 - Token 和授權用的 URL 不寫進 log。
@@ -147,7 +154,9 @@ pub trait AuthService: Send + Sync {
 #[async_trait]
 pub trait Credentials: Send + Sync {
     /// 回傳還沒過期的 access token；快過期時先 refresh。
-    async fn access_token(&self, provider: ProviderId) -> Result<AccessToken>;
+    async fn access_token(&self, provider: ProviderId) -> Result<Secret>;
+    /// Provider 說這個 token 已經撤銷。已經有更新的 token 時什麼都不做。
+    async fn revoked(&self, provider: ProviderId, token: &Secret);
 }
 ```
 

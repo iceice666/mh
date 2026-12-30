@@ -132,14 +132,16 @@ default_model = "<provider>/<model>"
 | `mh run [--profile <name>] [--session <id>] <prompt>` | Profile 的插件，去掉名稱以 `ui-` 開頭的，加上 `cli-run` | 送一個 prompt，把事件印成文字，turn 結束後離開 |
 | `mh auth login <provider>` | `auth-siwc`、`cli-auth` | 在本機登入，憑證存在本機 |
 | `mh auth push` | `rpc-client`、`cli-auth` | 替 server 登入，把憑證交給它 |
-| `mh auth export --host-id <id>` | `cli-auth` | 替另一台機器登入，把憑證寫成檔案 |
+| `mh auth export --host-id <id> [--file <file>]` | `cli-auth` | 替另一台機器登入，把憑證寫成新的檔案，預設是 `mh-credentials.json` |
 | `mh auth import <file>` | `auth-siwc`、`cli-auth` | 匯入一份憑證檔 |
 | `mh auth host-id` | `cli-auth` | 印出這台機器的 host id |
 
 - `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
 - `mh run` 的 exit code：turn 完成是 0，失敗、取消或啟動不了是 1，被 SIGINT 中斷是 130，SIGTERM 是 143。模型的文字印到 stdout，其餘的都印到 stderr。印出來之前拿掉控制字元，讓模型和檔案的內容不能控制終端機。
-- `mh auth` 的命令不用 profile 的插件清單，只從 profile 取用到的插件的設定區塊。`push` 預設讀 `remote`，其餘預設讀 `desktop`，都可以用 `--profile` 換一份。
-- `cli-run` 遇到核准請求時，stdin 是 TTY 就印出呼叫內容並問 y/n；不是 TTY 就回答拒絕。
+- stdout 是 TTY 時，模型的文字邊收邊印。重試時從第一個不同的地方接著印；新的文字跟印過的對不上時，換行、在 stderr 說明，再從頭印。stdout 不是 TTY 時，每則回覆完成後才印，所以檔案裡不會有重試留下的文字。
+- `mh auth` 的命令不用 profile 的插件清單。`push` 要等步驟 3 的 `rpc-client`，它從 profile（預設 `remote`）讀那個插件的設定區塊。其餘的命令現在沒有設定可讀，所以沒有 `--profile`。
+- `mh auth login` 和 `import` 成功後印出要加進 profile 的設定，不自己改 profile。
+- `cli-run` 遇到核准請求時，stdin 是 TTY 就印出呼叫內容並問 y/n；不是 TTY 就回答拒絕。只有 `y` 和 `yes` 算核准，問之前就打好的字會丟掉。印出來之前除了控制字元，也拿掉會改變文字方向的字元，不然一個命令可以看起來像另一個。
 - Session 資料庫或登入憑證已經被另一個 mh process 鎖住時，要載入對應插件的命令直接失敗，見[檔案位置](#檔案位置)。那個 process 是 server 的話，可以加 `--profile remote` 連過去。
 - `ui-shell` 連不上顯示伺服器時，`mh --profile <name>` 也直接失敗並印出原因，見[執行緒](ui.md#執行緒)。`mh run` 不載入 `ui-shell`，所以沒有顯示伺服器也能用。
 

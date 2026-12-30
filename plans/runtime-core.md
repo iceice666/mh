@@ -177,6 +177,8 @@ impl<A, R> Callback<A, R> {
 1. 觸發 token，等 task 自己結束。寬限時間建議 1 秒，算在 dispose 的時限裡。
 2. 還沒結束的 task 直接 abort。Abort 只會在 `.await` 的地方生效。
 
+`ctx.stop_token()` 更早觸發：runtime 一決定要停這個插件就觸發，這時依賴它的插件都還沒 dispose。插件用它分辨「我要停了」和「我用到的東西壞了」。例如使用者在等核准時按 Ctrl-C，`approval-default` 會比 `agent-default` 先停；turn 的 token 掛在 `stop_token` 底下，所以記成取消，不是失敗。
+
 需要收尾的 task 要監聽 token，例如 agent loop 在這段時間寫入 `TurnEnded`。會長時間佔住執行緒的工作也要自己檢查 token。
 
 ### 子 scope

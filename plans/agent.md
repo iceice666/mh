@@ -270,6 +270,9 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 - 一則回覆裡有多個 tool call 時，第一版依序執行，不並發。
 - Tool 的輸出有大小上限，建議 64 KB。超過的部分截斷，完整輸出存成資料目錄下的檔案，`ToolResult` 裡留下輸出的 id。模型用 `tools-core` 內建的 `read_output` 讀回其餘的部分；它沒有副作用，只讀得到同一個 session 的輸出。
 - `tool-fs` 只能碰 session 的 `cwd` 底下的路徑，比對前先解析 symlink。mh 自己的設定、資料、state、cache 四個目錄一律拒絕，即使它們在 `cwd` 底下，因為裡面有登入憑證和遠端連線的 token。`tool-shell` 不受這些限制，所以它永遠要核准。
+- `tool-shell` 的 `shell` 用 `/bin/sh -c` 執行，stdin 是空的，stdout 和 stderr 走同一個 pipe。預設最多跑 120 秒，模型可以用 `timeout` 改，上限 3600 秒；時間到時已經有的輸出照樣回傳。
+- 命令有自己的 process group。Shell 結束、時間到或 turn 取消時，整組都被殺掉，所以模型不能留下背景的程式。自己開新 session 的程式例外。
+- 輸出最多留 16 MiB，之後的讀掉但不留，命令不會卡住。
 - 只解析和比對不夠，[實驗](milestones.md#路徑限制的結果)找到三個洞，`tool-fs` 這樣補：
   - 比對之後用路上不准有 symlink 的方式打開解析出來的路徑，Linux 上是 `openat2`，macOS 上是 `openat` 加 `O_NOFOLLOW_ANY`。這樣檢查之後才被換成 symlink 的目錄進不去，往 `cwd` 外面和往 mh 自己的目錄都一樣。
   - 寫新檔時，路上有一個指到不存在目標的 symlink 就拒絕，不然檔案會建在 symlink 指的地方。

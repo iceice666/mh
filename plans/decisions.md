@@ -235,6 +235,19 @@ LLM：
 | 用量的金額 | 還沒算，`cost` 是 `None` | 建議 |
 | 內建的 `desktop` | 只列已經做好的插件；`anthropic` 等 `llm-anthropic-messages` 做好再加 | 建議 |
 
+## 2026-12-30 做完步驟 2b 之後
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| 協定插件共用的程式 | `crates/llm-http`：HTTP、SSE、錯誤分類。協定插件自己加 key 的 header | 建議 |
+| 檔案鎖 | 從 `session-sqlite` 搬到 `crates/data-lock`，`auth-siwc` 也用它 | 建議 |
+| 插件怎麼知道自己要停 | `mh-core` 加 `ctx.stop_token()`，在依賴它的插件 dispose 之前觸發 | 建議 |
+| Provider 撤銷 token | `Credentials` 多一個 `revoked`，帶著被拒絕的 token，所以晚到的回應不會清掉新的 token | 建議 |
+| 內建 profile 的 `openai` | 維持 API key。登入之後使用者自己在 profile 加 `openai = "siwc"` | 建議 |
+| `mh auth logout` 和 `status` | 沒有這兩個命令；`AuthService` 已經有對應的方法 | 未定 |
+| `mh auth push` | 等步驟 3 的 `rpc-client` | 決定 |
+| `shell` 的環境變數 | 跟 mh 的一樣，包括放在環境變數裡的 API key。每次呼叫都要使用者核准 | 未定 |
+
 ## 未決問題
 
 原本列的四個問題都有了建議的答案，在上面的表裡：
