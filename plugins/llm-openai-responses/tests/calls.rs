@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use contract_auth::AuthKind;
 use contract_llm::{
-    Block, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason, ToolSpec,
+    Block, Effort, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason,
+    ToolSpec,
 };
 use contract_session::ToolCallId;
 use llm_openai_responses::LlmOpenaiResponses;
@@ -43,7 +44,10 @@ async fn a_reply_is_put_together() {
         (100, 20, 60, 4)
     );
     let expected = [
-        Block::Reasoning { data: reasoning },
+        Block::Reasoning {
+            data: reasoning,
+            summary: String::new(),
+        },
         Block::Text {
             text: "I'll read".into(),
             phase: Some("commentary".into()),
@@ -55,6 +59,58 @@ async fn a_reply_is_put_together() {
         },
     ];
     assert_eq!(reply.content, expected);
+}
+
+/// The shape of a summary, see `plans/milestones.md`, "推理的強度和摘要的結果".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_summary_of_the_reasoning_can_be_read() {
+    let part = |index: u64| json!({"type": "response.reasoning_summary_part.added", "output_index": 0, "summary_index": index});
+    let delta = |text: &str| json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": text});
+    let reasoning = json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "x",
+        "summary": [{"type": "summary_text", "text": "First part."}, {"type": "summary_text", "text": "Second."}]});
+    let answer = sse(&[
+        part(0),
+        delta("First "),
+        delta("part."),
+        part(1),
+        delta("Second."),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning}),
+        json!({"type": "response.output_text.delta", "output_index": 1, "delta": "Hi"}),
+        json!({"type": "response.completed", "response": {}}),
+    ]);
+    let (result, shown, thought) =
+        llm_testkit::call_all(LlmOpenaiResponses, Protocol::OpenaiResponses, answer).await;
+    assert_eq!(shown, "Hi");
+    assert_eq!(thought, "First part.\n\nSecond.");
+    let expected = Block::Reasoning {
+        data: reasoning,
+        summary: "First part.\n\nSecond.".into(),
+    };
+    assert_eq!(result.unwrap().content, [expected]);
+}
+
+/// A model that does not reason refuses the field, so it gets none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_effort_is_sent() {
+    let (runtime, run) = start(LlmOpenaiResponses, Protocol::OpenaiResponses).await;
+    let mut sent = Vec::new();
+    for (reasoning, effort) in [(false, Some("high")), (true, None), (true, Some("high"))] {
+        let done = json!({"type": "response.completed", "response": {}});
+        let (url, server) = serve(sse(&[done]), false).await;
+        let mut request = request(url);
+        request.reasoning = reasoning;
+        request.effort = effort.map(|effort| Effort(effort.to_string()));
+        let result = run.call((request, LlmSink::new(|_| {}))).await;
+        result.unwrap().unwrap();
+        sent.push(server.await.unwrap().1["reasoning"].clone());
+    }
+    let expected = [
+        serde_json::Value::Null,
+        json!({"summary": "auto"}),
+        json!({"summary": "auto", "effort": "high"}),
+    ];
+    assert_eq!(sent, expected);
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -71,9 +127,11 @@ async fn the_history_is_sent_back() {
                 // From another protocol.
                 Block::Reasoning {
                     data: json!({"reasoning_content": "x"}),
+                    summary: "x".into(),
                 },
                 Block::Reasoning {
                     data: json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "x"}),
+                    summary: "for the user only".into(),
                 },
                 Block::Text {
                     text: "t".into(),

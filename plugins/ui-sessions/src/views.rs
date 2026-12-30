@@ -1,0 +1,828 @@
+//! The three views of the plugin.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use contract_agent::{
+    AgentError, AgentService, SessionId, SessionInfo, SessionListItem, Timestamp,
+};
+use contract_ui::{Alert, AlertKind, UiShell};
+use gpui::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, uniform_list,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use ui_native_api::{Followed, on_runtime};
+
+use crate::ARCHIVED;
+use crate::list::{self, Filter, List, Mark, Row, Seen};
+
+pub type Items = mpsc::Receiver<Followed<SessionListItem, AgentError>>;
+
+/// The key of this plugin in the state of the window.
+const STATE: &str = "sessions";
+
+/// What the list keeps between two starts of the window.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Kept {
+    seen: HashMap<SessionId, Seen>,
+    /// The directories whose sessions are hidden.
+    closed: Vec<PathBuf>,
+}
+
+fn now() -> Timestamp {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Timestamp(since.as_millis() as u64)
+}
+
+/// Gives the items of the list to a view, many at a time.
+fn read<V: 'static>(
+    mut items: Items,
+    cx: &mut Context<V>,
+    apply: fn(&mut V, Followed<SessionListItem, AgentError>, &mut Context<V>),
+    done: fn(&mut V, &mut Context<V>),
+) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let mut batch = Vec::new();
+        while items.recv_many(&mut batch, 512).await > 0 {
+            let applied = this.update(cx, |this: &mut V, cx| {
+                batch.drain(..).for_each(|item| apply(this, item, cx));
+                done(this, cx);
+            });
+            if applied.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Follows the session that the user looks at.
+fn follow_current<V: 'static>(
+    shell: &Arc<dyn UiShell>,
+    cx: &mut Context<V>,
+    set: fn(&mut V, Option<SessionId>, &mut Context<V>),
+) -> Task<()> {
+    let mut session = shell.session();
+    cx.spawn(async move |this, cx| {
+        loop {
+            let id = session.borrow_and_update().clone();
+            let shown = this.update(cx, |this: &mut V, cx| set(this, id, cx));
+            if shown.is_err() || session.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// What the three views do with a session.
+#[derive(Clone)]
+struct Calls {
+    plugin: mh_core::Context,
+    agent: Arc<dyn AgentService>,
+    shell: Arc<dyn UiShell>,
+}
+
+impl Calls {
+    /// Runs a call. The user hears when it fails.
+    fn run<F>(&self, what: &'static str, call: impl FnOnce(Arc<dyn AgentService>) -> F)
+    where
+        F: Future<Output = Result<(), AgentError>> + Send + 'static,
+    {
+        let (call, shell) = (call(self.agent.clone()), self.shell.clone());
+        drop(on_runtime(&self.plugin, async move {
+            if let Err(error) = call.await {
+                shell.notify(format!("The session was not {what}: {error}"));
+            }
+        }));
+    }
+
+    fn rename(&self, session: SessionId, title: String) {
+        let title = Some(title.trim().to_string()).filter(|title| !title.is_empty());
+        self.run("renamed", move |agent| async move {
+            agent.rename_session(session, title).await
+        });
+    }
+
+    fn archive(&self, session: SessionId, archived: bool) {
+        let what = if archived { "archived" } else { "restored" };
+        self.run(what, move |agent| async move {
+            agent.set_archived(session, archived).await
+        });
+    }
+
+    fn delete(&self, session: SessionId) {
+        self.run("deleted", move |agent| async move {
+            agent.delete_session(session).await
+        });
+    }
+}
+
+/// A name that the user is typing.
+struct Renaming {
+    session: SessionId,
+    input: Entity<InputState>,
+    _on_input: Subscription,
+}
+
+impl Renaming {
+    /// `done` gets the new name, or `None` when the user gave up.
+    fn start<V: 'static>(
+        info: &SessionInfo,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        done: fn(&mut V, Option<String>, &mut Context<V>),
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name of the session"));
+        input.update(cx, |input, cx| {
+            input.set_value(list::title(info), window, cx);
+            input.focus(window, cx);
+        });
+        let on_input = cx.subscribe(
+            &input,
+            move |this, input, event: &InputEvent, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let name = input.read(cx).value().to_string();
+                    done(this, Some(name), cx);
+                }
+                InputEvent::Blur => done(this, None, cx),
+                _ => {}
+            },
+        );
+        Self {
+            session: info.id.clone(),
+            input,
+            _on_input: on_input,
+        }
+    }
+}
+
+pub struct Sessions {
+    calls: Calls,
+    list: List,
+    rows: Vec<Row>,
+    current: Option<SessionId>,
+    error: Option<String>,
+    filter: Filter,
+    search: Entity<InputState>,
+    closed: HashSet<PathBuf>,
+    renaming: Option<Renaming>,
+    /// The session that the user is asked about once more.
+    deleting: Option<SessionId>,
+    _tasks: [Task<()>; 3],
+    _on_search: Subscription,
+}
+
+impl Sessions {
+    pub fn new(
+        plugin: mh_core::Context,
+        agent: Arc<dyn AgentService>,
+        shell: Arc<dyn UiShell>,
+        items: Items,
+        mut searches: mpsc::UnboundedReceiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let kept = shell.state(STATE);
+        let kept: Kept = kept
+            .and_then(|kept| serde_json::from_value(kept).ok())
+            .unwrap_or_default();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let on_search = cx.subscribe(&search, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.refresh(cx);
+            }
+        });
+        let focus = cx.spawn_in(window, async move |this, cx| {
+            while searches.recv().await.is_some() {
+                let focused = this.update_in(cx, |this: &mut Self, window, cx| {
+                    this.search.update(cx, |input, cx| input.focus(window, cx));
+                });
+                if focused.is_err() {
+                    return;
+                }
+            }
+        });
+        let tasks = [
+            read(items, cx, Self::apply, Self::refresh),
+            follow_current(&shell, cx, |this, id, cx| {
+                this.current = id;
+                this.refresh(cx);
+            }),
+            focus,
+        ];
+        Self {
+            calls: Calls {
+                plugin,
+                agent,
+                shell,
+            },
+            list: {
+                let mut list = List::default();
+                list.seen = kept.seen;
+                list
+            },
+            rows: Vec::new(),
+            current: None,
+            error: None,
+            filter: Filter::All,
+            search,
+            closed: kept.closed.into_iter().collect(),
+            renaming: None,
+            deleting: None,
+            _tasks: tasks,
+            _on_search: on_search,
+        }
+    }
+
+    fn apply(&mut self, item: Followed<SessionListItem, AgentError>, _: &mut Context<Self>) {
+        match item {
+            Followed::Start => {
+                self.error = None;
+                self.list.start();
+            }
+            Followed::Failed(error) => self.error = Some(error.to_string()),
+            Followed::Item(SessionListItem::Session(session)) => {
+                let (id, title) = (session.id.clone(), list::title(&session));
+                if let Some(kind) = self.list.set(session) {
+                    // Nothing of the conversation: it can show on a locked screen.
+                    let body = match kind {
+                        AlertKind::NeedsYou => "A call waits for your answer.",
+                        AlertKind::Done => "The turn is done.",
+                        AlertKind::Failed => "The turn failed.",
+                    };
+                    self.calls.shell.alert(Alert {
+                        kind,
+                        session: id,
+                        title,
+                        body: body.to_string(),
+                    });
+                }
+            }
+            Followed::Item(SessionListItem::SnapshotEnd) => {
+                let was_live = self.list.is_live();
+                self.list.end();
+                // The session of the last time can be gone. Only at the start: later, a
+                // session that was just made can be on the screen before it is in
+                // the list.
+                let is_gone = |id: &SessionId| self.list.get(id).is_none();
+                if !was_live && self.current.as_ref().is_some_and(is_gone) {
+                    self.calls.shell.show_session(None);
+                }
+            }
+            Followed::Item(SessionListItem::Removed(session)) => {
+                self.list.remove(&session);
+                // Somebody deleted it, here or on another client.
+                if self.current.as_ref() == Some(&session) {
+                    self.calls.shell.show_session(None);
+                }
+            }
+        }
+    }
+
+    /// Makes the rows again, and keeps what the next window needs.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.current.clone() {
+            self.list.look(&current);
+        }
+        let query = self.search.read(cx).value().to_string();
+        self.rows = self.list.rows(self.filter, &query, &self.closed);
+        let kept = Kept {
+            seen: self.list.seen.clone(),
+            closed: self.closed.iter().cloned().collect(),
+        };
+        if let Ok(kept) = serde_json::to_value(kept) {
+            self.calls.shell.set_state(STATE, kept);
+        }
+        cx.notify();
+    }
+
+    fn renamed(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        if let (Some(renaming), Some(name)) = (self.renaming.take(), name) {
+            self.calls.rename(renaming.session, name);
+        }
+        cx.notify();
+    }
+
+    /// What the user can do with a session, for the button of its row and for a click
+    /// with the other mouse button.
+    fn menu(
+        &self,
+        info: &SessionInfo,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<>
+    {
+        let (this, info, calls) = (cx.weak_entity(), info.clone(), self.calls.clone());
+        move |menu, _, _| {
+            let id = info.id.clone();
+            let rename = {
+                let (this, info) = (this.clone(), info.clone());
+                move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.deleting = None;
+                        this.renaming = Some(Renaming::start(&info, window, cx, Self::renamed));
+                        cx.notify();
+                    });
+                }
+            };
+            let archive = {
+                let (calls, id) = (calls.clone(), id.clone());
+                move |_: &gpui::ClickEvent, _: &mut Window, _: &mut App| {
+                    calls.archive(id.clone(), true);
+                }
+            };
+            let delete = {
+                let (this, id) = (this.clone(), id.clone());
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.renaming = None;
+                        this.deleting = Some(id.clone());
+                        cx.notify();
+                    });
+                }
+            };
+            let copy = {
+                let id = id.clone();
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(id.to_string()));
+                }
+            };
+            // A session below another one goes with that one.
+            let is_top = info.parent.is_none();
+            menu.item(PopupMenuItem::new("Rename").on_click(rename))
+                .item(
+                    PopupMenuItem::new("Archive")
+                        .disabled(!is_top)
+                        .on_click(archive),
+                )
+                .item(
+                    PopupMenuItem::new("Delete")
+                        .disabled(!is_top)
+                        .on_click(delete),
+                )
+                .separator()
+                .item(PopupMenuItem::new("Copy the id").on_click(copy))
+        }
+    }
+
+    fn group(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let Row::Group {
+            dir,
+            title,
+            count,
+            is_open,
+        } = row
+        else {
+            unreachable!("the caller has looked");
+        };
+        let toggle = {
+            let dir = dir.clone();
+            cx.listener(move |this: &mut Self, _, _, cx| {
+                if !this.closed.remove(&dir) {
+                    this.closed.insert(dir.clone());
+                }
+                this.refresh(cx);
+            })
+        };
+        let state = if *is_open { "open" } else { "closed" };
+        let name = format!("Directory {title}, {count} sessions, {state}");
+        let arrow = if *is_open { "\u{25be}" } else { "\u{25b8}" };
+        Button::new(("group", at))
+            .ghost()
+            .xsmall()
+            .w_full()
+            .justify_start()
+            .accessibility_label(name)
+            .tooltip(dir.to_string_lossy().into_owned())
+            .on_click(toggle)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(arrow)
+                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .when(!*is_open, |line| line.child(count.to_string())),
+            )
+            .into_any_element()
+    }
+
+    fn session(
+        &self,
+        at: usize,
+        info: &SessionInfo,
+        depth: usize,
+        mark: Mark,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = list::title(info);
+        let line = h_flex()
+            .w_full()
+            .gap_1()
+            .pl(gpui::px(12. * (depth as f32 + 1.)));
+        if let Some(renaming) = self.renaming.as_ref().filter(|r| r.session == info.id) {
+            let input = Input::new(&renaming.input).small();
+            return line
+                .child(input.aria_label("Name of the session"))
+                .into_any_element();
+        }
+        if self.deleting.as_ref() == Some(&info.id) {
+            let id = info.id.clone();
+            let delete = cx.listener(move |this: &mut Self, _, _, cx| {
+                this.deleting = None;
+                this.calls.delete(id.clone());
+                cx.notify();
+            });
+            let keep = cx.listener(|this: &mut Self, _, _, cx| {
+                this.deleting = None;
+                cx.notify();
+            });
+            let yes = Button::new(("delete", at))
+                .label("Delete")
+                .danger()
+                .xsmall();
+            let yes = yes.accessibility_label(format!("Delete {title} for good"));
+            let no = Button::new(("keep", at)).label("Keep").ghost().xsmall();
+            return line
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Delete {title}?")),
+                )
+                .child(yes.on_click(delete))
+                .child(
+                    no.accessibility_label(format!("Keep {title}"))
+                        .on_click(keep),
+                )
+                .into_any_element();
+        }
+
+        let theme = cx.theme();
+        let color = match mark {
+            Mark::NeedsYou => theme.warning,
+            Mark::Running => theme.primary,
+            Mark::Failed => theme.danger,
+            Mark::Unread => theme.info,
+            Mark::None => theme.transparent,
+        };
+        let muted = theme.muted_foreground;
+        let name = match mark.text() {
+            Some(mark) => format!("{title}, {mark}"),
+            None => title.clone(),
+        };
+        let id = info.id.clone();
+        let show = cx.listener(move |this: &mut Self, _, _, _| {
+            this.calls.shell.show_session(Some(id.clone()));
+        });
+        let open = Button::new(("session", at))
+            .ghost()
+            .small()
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .selected(self.current.as_ref() == Some(&info.id))
+            .accessibility_label(name)
+            .on_click(show)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().size_2().flex_none().rounded_full().bg(color))
+                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(list::ago(info.active_at, now())),
+                    ),
+            );
+        let more = Button::new(("more", at)).label("\u{2026}").ghost().xsmall();
+        let more = more.accessibility_label(format!("Actions for {title}"));
+        line.id(("row", at))
+            .child(open)
+            .child(more.dropdown_menu(self.menu(info, cx)))
+            .context_menu(self.menu(info, cx))
+            .into_any_element()
+    }
+
+    fn row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        match &self.rows[at] {
+            row @ Row::Group { .. } => self.group(at, row, cx),
+            Row::Session { info, depth, mark } => self.session(at, info, *depth, *mark, cx),
+        }
+    }
+
+    fn filters(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let all = [
+            ("All", Filter::All),
+            ("Waiting", Filter::NeedsYou),
+            ("Running", Filter::Running),
+        ];
+        let buttons = all.into_iter().enumerate().map(|(at, (label, filter))| {
+            let choose = cx.listener(move |this: &mut Self, _, _, cx| {
+                this.filter = filter;
+                this.refresh(cx);
+            });
+            let button = Button::new(("filter", at)).label(label).ghost().xsmall();
+            let button = button.accessibility_label(format!("Show {}", label.to_lowercase()));
+            button.selected(self.filter == filter).on_click(choose)
+        });
+        h_flex().gap_1().children(buttons)
+    }
+}
+
+impl Render for Sessions {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let new = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.show_session(None));
+        let rows = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+            range.map(|at| this.row(at, cx)).collect::<Vec<_>>()
+        });
+        let list = uniform_list("sessions", self.rows.len(), rows);
+        let muted = cx.theme().muted_foreground;
+        let nothing = (self.rows.is_empty() && self.list.is_live()).then(|| {
+            let text = match self.list.sessions().is_empty() {
+                true => "No session yet.",
+                false => "No session fits.",
+            };
+            let line = div().id("nothing").role(Role::Status).aria_label(text);
+            line.px_2().text_sm().text_color(muted).child(text)
+        });
+        let archived = self.list.archived().len();
+        let archived = (archived > 0).then(|| {
+            let open = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.reveal(ARCHIVED));
+            let label = match archived {
+                1 => "1 archived session".to_string(),
+                n => format!("{n} archived sessions"),
+            };
+            Button::new("archived")
+                .label(label)
+                .ghost()
+                .xsmall()
+                .on_click(open)
+        });
+        v_flex()
+            .id("ui-sessions")
+            .role(Role::Group)
+            .aria_label("Sessions")
+            .size_full()
+            .gap_1()
+            .p_2()
+            .child(
+                Button::new("new")
+                    .label("New session")
+                    .outline()
+                    .small()
+                    .selected(self.current.is_none())
+                    .on_click(new),
+            )
+            .child(
+                Input::new(&self.search)
+                    .small()
+                    .aria_label("Search the sessions"),
+            )
+            .child(self.filters(cx))
+            .children(self.error.clone().map(|error| {
+                let line = div()
+                    .id("error")
+                    .role(Role::Alert)
+                    .aria_label(error.clone());
+                line.text_sm().text_color(cx.theme().danger).child(error)
+            }))
+            .children(nothing)
+            .child(list.flex_1().min_h_0())
+            .children(archived)
+    }
+}
+
+/// The title of the session on the screen. A click gives it another name.
+pub struct Title {
+    calls: Calls,
+    titles: HashMap<SessionId, SessionInfo>,
+    current: Option<SessionId>,
+    renaming: Option<Renaming>,
+    _tasks: [Task<()>; 2],
+}
+
+impl Title {
+    pub fn new(
+        plugin: mh_core::Context,
+        agent: Arc<dyn AgentService>,
+        shell: Arc<dyn UiShell>,
+        items: Items,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let tasks = [
+            read(items, cx, Self::apply, |_, cx| cx.notify()),
+            follow_current(&shell, cx, |this, id, cx| {
+                this.current = id;
+                this.renaming = None;
+                cx.notify();
+            }),
+        ];
+        Self {
+            calls: Calls {
+                plugin,
+                agent,
+                shell,
+            },
+            titles: HashMap::new(),
+            current: None,
+            renaming: None,
+            _tasks: tasks,
+        }
+    }
+
+    fn apply(&mut self, item: Followed<SessionListItem, AgentError>, _: &mut Context<Self>) {
+        match item {
+            Followed::Item(SessionListItem::Session(session)) => {
+                self.titles.insert(session.id.clone(), session);
+            }
+            Followed::Item(SessionListItem::Removed(session)) => drop(self.titles.remove(&session)),
+            _ => {}
+        }
+    }
+
+    fn renamed(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        if let (Some(renaming), Some(name)) = (self.renaming.take(), name) {
+            self.calls.rename(renaming.session, name);
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Title {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let info = self.current.as_ref().and_then(|id| self.titles.get(id));
+        let line = h_flex().id("title").max_w(gpui::px(480.)).min_w_0();
+        let Some(info) = info.cloned() else {
+            return line;
+        };
+        if let Some(renaming) = self.renaming.as_ref().filter(|r| r.session == info.id) {
+            let input = Input::new(&renaming.input).small();
+            return line
+                .w(gpui::px(320.))
+                .child(input.aria_label("Name of the session"));
+        }
+        let title = list::title(&info);
+        let rename = cx.listener(move |this: &mut Self, _, window, cx| {
+            this.renaming = Some(Renaming::start(&info, window, cx, Self::renamed));
+            cx.notify();
+        });
+        let button = Button::new("rename").label(title.clone()).ghost().xsmall();
+        let button = button.accessibility_label(format!("Rename {title}"));
+        line.child(button.on_click(rename))
+    }
+}
+
+/// The settings page with the archived sessions.
+pub struct Archived {
+    calls: Calls,
+    list: List,
+    deleting: Option<SessionId>,
+    _task: Task<()>,
+}
+
+impl Archived {
+    pub fn new(
+        plugin: mh_core::Context,
+        agent: Arc<dyn AgentService>,
+        shell: Arc<dyn UiShell>,
+        items: Items,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            calls: Calls {
+                plugin,
+                agent,
+                shell,
+            },
+            list: List::default(),
+            deleting: None,
+            _task: read(items, cx, Self::apply, |_, cx| cx.notify()),
+        }
+    }
+
+    fn apply(&mut self, item: Followed<SessionListItem, AgentError>, _: &mut Context<Self>) {
+        match item {
+            Followed::Start => self.list.start(),
+            Followed::Failed(_) => {}
+            Followed::Item(SessionListItem::Session(session)) => drop(self.list.set(session)),
+            Followed::Item(SessionListItem::SnapshotEnd) => self.list.end(),
+            Followed::Item(SessionListItem::Removed(session)) => self.list.remove(&session),
+        }
+    }
+
+    fn row(&self, at: usize, info: &SessionInfo, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let title = list::title(info);
+        let muted = cx.theme().muted_foreground;
+        let on = |act: fn(&mut Self, SessionId)| {
+            let (this, id) = (this.clone(), info.id.clone());
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    act(this, id.clone());
+                    cx.notify();
+                });
+            }
+        };
+        let is_asked = self.deleting.as_ref() == Some(&info.id);
+        let buttons = match is_asked {
+            false => {
+                let restore = Button::new(("restore", at))
+                    .label("Restore")
+                    .outline()
+                    .xsmall();
+                let restore = restore.accessibility_label(format!("Restore {title}"));
+                let delete = Button::new(("delete", at)).label("Delete").ghost().xsmall();
+                let delete = delete.accessibility_label(format!("Delete {title}"));
+                h_flex()
+                    .gap_1()
+                    .child(restore.on_click(on(|this, id| this.calls.archive(id, false))))
+                    .child(delete.on_click(on(|this, id| this.deleting = Some(id))))
+            }
+            true => {
+                let yes = Button::new(("yes", at))
+                    .label("Delete for good")
+                    .danger()
+                    .xsmall();
+                let yes = yes.accessibility_label(format!("Delete {title} for good"));
+                let no = Button::new(("no", at)).label("Keep").ghost().xsmall();
+                let no = no.accessibility_label(format!("Keep {title}"));
+                h_flex()
+                    .gap_1()
+                    .child(yes.on_click(on(|this, id| {
+                        this.deleting = None;
+                        this.calls.delete(id);
+                    })))
+                    .child(no.on_click(on(|this, _| this.deleting = None)))
+            }
+        };
+        let about = format!(
+            "{}, {} ago",
+            info.cwd.to_string_lossy(),
+            list::ago(info.active_at, now())
+        );
+        h_flex()
+            .id(("archived", at))
+            .role(Role::Group)
+            .aria_label(format!("Archived session {title}"))
+            .w_full()
+            .gap_4()
+            .justify_between()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(title))
+                    .child(div().truncate().text_sm().text_color(muted).child(about)),
+            )
+            .child(buttons)
+            .into_any_element()
+    }
+}
+
+impl Render for Archived {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        let archived = self.list.archived();
+        let rows: Vec<AnyElement> = archived
+            .iter()
+            .enumerate()
+            .map(|(at, info)| self.row(at, info, &this, cx))
+            .collect();
+        let nothing = rows.is_empty().then(|| {
+            let text = "No session is archived.";
+            let line = div().id("nothing").role(Role::Status).aria_label(text);
+            line.text_color(cx.theme().muted_foreground).child(text)
+        });
+        v_flex()
+            .id("archived-sessions")
+            .role(Role::Group)
+            .aria_label("Archived sessions")
+            .w_full()
+            .max_w(gpui::px(720.))
+            .gap_4()
+            .p_6()
+            .child(div().text_xl().child("Archived sessions"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("An archived session is not in the list, but nothing of it is lost."),
+            )
+            .children(nothing)
+            .children(rows)
+    }
+}

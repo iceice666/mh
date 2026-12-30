@@ -9,19 +9,28 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use crate::price::Price;
 use crate::provider::Provider;
 
 /// How long a model list is used before it is read again.
 const MAX_AGE: Duration = Duration::from_secs(3600);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub name: String,
     pub protocol: Protocol,
     pub base_url: String,
     pub context_window: Option<u64>,
     pub max_output: Option<u64>,
+    /// The reasoning efforts that the model takes. Empty when it has no such setting,
+    /// or when nothing says which ones it has.
+    pub efforts: Vec<String>,
+    /// Something says that the model reasons. Only then a request asks for the
+    /// readable form of the reasoning: a model that does not reason can refuse that.
+    pub reasons: bool,
+    /// `None` when nothing says what a call costs.
+    pub price: Option<Price>,
 }
 
 /// The model list of one provider. Reads it when somebody needs it.
@@ -66,6 +75,9 @@ impl Catalog {
                 base_url: base_url(provider, protocol)?,
                 context_window: None,
                 max_output: None,
+                efforts: Vec::new(),
+                reasons: false,
+                price: None,
             })
         });
         other.ok_or_else(|| {
@@ -188,6 +200,9 @@ fn named(provider: &Provider) -> impl Iterator<Item = Model> + '_ {
             base_url: base_url(provider, model.protocol)?,
             context_window: model.context_window,
             max_output: model.max_output,
+            efforts: model.efforts.clone(),
+            reasons: !model.efforts.is_empty(),
+            price: model.price.map(Price::from),
         })
     })
 }
@@ -212,6 +227,10 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
         // Completions, which the gateway translates.
         let (api_name, protocol) = best.unwrap_or(&API_NAMES[2]);
         let listed = api(api_name).and_then(|api| api.get("base_url")?.as_str());
+        let reasoning = &entry["capabilities"]["reasoning"];
+        let efforts = reasoning["effort"].as_array().into_iter().flatten();
+        let efforts = efforts.filter_map(Value::as_str).map(str::to_string);
+        let efforts: Vec<String> = efforts.collect();
         Some(Model {
             name: entry["id"].as_str()?.to_string(),
             protocol: *protocol,
@@ -226,12 +245,17 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
             },
             context_window: entry["limit"]["context"].as_u64(),
             max_output: entry["limit"]["output"].as_u64(),
+            reasons: reasoning["supported"] == true || !efforts.is_empty(),
+            efforts,
+            price: Price::parse(&entry["cost"]),
         })
     })
     .collect()
 }
 
-/// Reads the models that a ChatGPT account can use.
+/// Reads the models that a ChatGPT account can use. The plan has no price for a call,
+/// and nothing was measured about the reasoning efforts in its list, so these models
+/// get neither an effort nor a request for a summary.
 fn parse_plan(provider: &Provider, body: &Value) -> Vec<Model> {
     let entries = body["models"].as_array().into_iter().flatten();
     let listed = entries.filter(|entry| entry["visibility"] == "list");
@@ -242,6 +266,9 @@ fn parse_plan(provider: &Provider, body: &Value) -> Vec<Model> {
             base_url: base_url(provider, Protocol::OpenaiResponses)?,
             context_window: entry["context_window"].as_u64(),
             max_output: None,
+            efforts: Vec::new(),
+            reasons: false,
+            price: None,
         })
     };
     listed.filter_map(model).collect()
@@ -255,6 +282,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::price::Rates;
     use crate::provider::{ProviderSettings, Settings, providers};
 
     #[test]
@@ -266,6 +294,8 @@ mod tests {
         let provider = &providers(&settings, Path::new("/")).unwrap()[0];
         let body = json!({"data": [
             {"id": "a", "type": "chat", "limit": {"context": 10, "output": 3}, "recommended_api": "responses",
+             "capabilities": {"reasoning": {"supported": true, "effort": ["low", "max"]}},
+             "cost": {"text": {"input": {"price": 2.0}, "output": {"price": 4.0}}},
              "api": {"responses": {"base_url": "https://opencode.ai/new/v1/"}}},
             {"id": "b", "type": "chat", "recommended_api": "chat-completions",
              "api": {"chat-completions": {"base_url": "https://elsewhere/v1"}, "messages": {"base_url": "https://m"}}},
@@ -281,6 +311,18 @@ mod tests {
             base_url: base_url.into(),
             context_window,
             max_output: context_window.map(|_| 3),
+            reasons: context_window.is_some(),
+            efforts: match context_window {
+                Some(_) => vec!["low".to_string(), "max".to_string()],
+                None => Vec::new(),
+            },
+            price: context_window.map(|_| {
+                Price::from(Rates {
+                    input: 2.0,
+                    output: 4.0,
+                    ..Rates::default()
+                })
+            }),
         };
         let go = "https://opencode.ai/inference/go/openai/v1";
         assert_eq!(

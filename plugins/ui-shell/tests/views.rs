@@ -11,7 +11,7 @@ use gpui::{
 use mh_core::{Context, Manifest, Plugin, PluginState, Runtime, async_trait};
 use tokio::sync::mpsc;
 use ui_native_api::testing::Screen;
-use ui_native_api::{ViewFactory, ViewHost};
+use ui_native_api::{ViewFactory, ViewHost, ViewInfo};
 use ui_shell::UiShellPlugin;
 
 struct NoFeed;
@@ -70,8 +70,9 @@ impl Plugin for Adds {
             assert_eq!(watch.strong_count(), 0, "the view is still there");
         })?;
         let view = ViewFactory::new(move |_, _| Label(held));
+        let info = ViewInfo::new(self.0, self.0);
         ctx.require::<dyn ViewHost>()?
-            .add_view(&ctx, self.1, view)?;
+            .add_view(&ctx, self.1, info, view)?;
         Ok(())
     }
 }
@@ -99,7 +100,8 @@ fn views_come_and_go_in_each_slot() {
     let runtime = Runtime::new();
     let (closed, _is_closed) = mpsc::unbounded_channel();
     runtime.add(Arc::new(Feed)).unwrap();
-    let shell = UiShellPlugin::new(screen.ui.clone(), closed);
+    let dir = tempfile::tempdir().unwrap();
+    let shell = UiShellPlugin::new(screen.ui.clone(), closed, dir.path(), dir.path());
     runtime.add(Arc::new(shell)).unwrap();
     for (name, slot) in slots {
         runtime.add(Arc::new(Adds(name, slot))).unwrap();

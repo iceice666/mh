@@ -110,6 +110,128 @@ impl ToolFilter {
     }
 }
 
+/// What a call can change. A call with an effect needs an approval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    None,
+    /// Only files below the working directory of the session, like `write_file`.
+    Files,
+    /// Anything else, like `shell`.
+    #[default]
+    Any,
+}
+
+impl Effect {
+    pub fn is_some(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// How much the user wants to be asked. It belongs to the session. The approval plugin
+/// decides what it means, and without one every call with an effect is refused in every
+/// mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Every call with an effect is asked about.
+    #[default]
+    Ask,
+    /// Calls with [`Effect::Files`] run without a question.
+    AcceptEdits,
+    /// Nothing is asked about.
+    Full,
+    /// Every call with an effect is refused.
+    Plan,
+}
+
+/// The name of the tool whose rules can have a [`Rule::prefix`], and of its argument
+/// with the command.
+pub const SHELL: &str = "shell";
+const COMMAND: &str = "command";
+
+/// Calls that the user allowed for the future.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rule {
+    pub tool: String,
+    /// Only for [`SHELL`]: how the command begins, for example `cargo test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+}
+
+impl Rule {
+    /// Whether the rule allows this call.
+    ///
+    /// A command with a control character of the shell fits no rule. Otherwise
+    /// `cargo test; rm -rf ~` would run with a rule for `cargo test`.
+    pub fn allows(&self, call: &ToolCall) -> bool {
+        if self.tool != call.name {
+            return false;
+        }
+        if call.name != SHELL {
+            return self.prefix.is_none();
+        }
+        let Some(command) = command_of(call) else {
+            return false;
+        };
+        let begins = |prefix: &str| {
+            let rest = command.trim_start().strip_prefix(prefix);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        };
+        !has_control(command) && self.prefix.as_deref().is_none_or(begins)
+    }
+}
+
+/// The command of a call of [`SHELL`], when it has no control character of the shell.
+/// Only such a command can get a rule.
+pub fn plain_command(call: &ToolCall) -> Option<&str> {
+    let command = command_of(call).filter(|_| call.name == SHELL)?;
+    (!has_control(command)).then_some(command)
+}
+
+fn command_of(call: &ToolCall) -> Option<&str> {
+    call.arguments.get(COMMAND)?.as_str()
+}
+
+/// Whether a command can run more than one program, or write to a file.
+fn has_control(command: &str) -> bool {
+    command.contains([';', '&', '|', '`', '<', '>', '\n', '\r']) || command.contains("$(")
+}
+
+/// The mode of a session and its rules, as they are at the moment of the question. Both
+/// can change while a call runs.
+#[derive(Clone)]
+pub struct Policy(Arc<dyn Fn() -> (Mode, Arc<[Rule]>) + Send + Sync>);
+
+impl Policy {
+    pub fn new(now: impl Fn() -> (Mode, Arc<[Rule]>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(now))
+    }
+
+    /// One that never changes.
+    pub fn fixed(mode: Mode, rules: impl Into<Arc<[Rule]>>) -> Self {
+        let rules = rules.into();
+        Self::new(move || (mode, rules.clone()))
+    }
+
+    pub fn now(&self) -> (Mode, Arc<[Rule]>) {
+        (self.0)()
+    }
+}
+
+impl Default for Policy {
+    /// Asks about everything.
+    fn default() -> Self {
+        Self::fixed(Mode::Ask, Vec::new())
+    }
+}
+
+impl fmt::Debug for Policy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Policy")
+    }
+}
+
 /// Takes the output of a tool while it still runs.
 #[derive(Clone)]
 pub struct ProgressSink(Arc<dyn Fn(String) + Send + Sync>);
@@ -145,6 +267,8 @@ pub struct ToolCx {
     pub progress: ProgressSink,
     /// The call that made this one. `None` means that the model did.
     pub parent: Option<ToolCallId>,
+    /// For the approval plugin, see [`ToolBefore`].
+    pub policy: Policy,
 }
 
 pub struct ToolDef {
@@ -152,8 +276,8 @@ pub struct ToolDef {
     pub description: String,
     /// A JSON Schema.
     pub parameters: Value,
-    /// A call with a side effect needs an approval.
-    pub side_effect: bool,
+    /// A call with an effect needs an approval.
+    pub effect: Effect,
     pub run: Callback<(ToolCall, ToolCx), ToolOutput>,
 }
 
@@ -163,7 +287,7 @@ pub struct ToolInfo {
     pub name: String,
     pub description: String,
     pub parameters: Value,
-    pub side_effect: bool,
+    pub effect: Effect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -209,6 +333,10 @@ pub trait ToolRegistry: Send + Sync {
     ///
     /// Dropping the returned future cancels the call.
     async fn call(&self, call: ToolCall, cx: ToolCx) -> Result<ToolOutput, CallError>;
+
+    /// Removes what was kept for a session that is deleted: its outputs that were too
+    /// long for the log. A registry that keeps nothing has nothing to do.
+    async fn forget(&self, _session: &SessionId) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -229,9 +357,19 @@ pub struct ToolBefore {
     pub turn: TurnId,
     pub call: ToolCall,
     pub parent: Option<ToolCallId>,
-    pub side_effect: bool,
+    pub effect: Effect,
     #[serde(default)]
     pub approval: Approval,
+    /// The mode of the session.
+    #[serde(default)]
+    pub mode: Mode,
+    /// What the user allowed for this session and for its directory.
+    #[serde(default = "no_rules")]
+    pub rules: Arc<[Rule]>,
+}
+
+fn no_rules() -> Arc<[Rule]> {
+    Arc::new([])
 }
 
 impl ToolBefore {
@@ -268,4 +406,68 @@ pub struct ToolAfter {
 impl Event for ToolAfter {
     const NAME: &'static str = "tool.after";
     type Mode = Notification;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: ToolCallId::new("c"),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    fn rule(tool: &str, prefix: Option<&str>) -> Rule {
+        Rule {
+            tool: tool.to_string(),
+            prefix: prefix.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_rule_for_a_command_looks_at_its_start() {
+        let test = rule(SHELL, Some("cargo test"));
+        let shell = |command: &str| call(SHELL, json!({"command": command}));
+        for (command, allowed) in [
+            ("cargo test", true),
+            ("cargo test --all", true),
+            ("  cargo test\t-p x", true),
+            ("cargo testing", false),
+            ("cargo build", false),
+            ("cargo", false),
+            ("cargo test; rm -rf ~", false),
+            ("cargo test && rm -rf ~", false),
+            ("cargo test | sh", false),
+            ("cargo test $(rm -rf ~)", false),
+            ("cargo test `rm -rf ~`", false),
+            ("cargo test > ~/.profile", false),
+            ("cargo test < /etc/passwd", false),
+            ("cargo test\nrm -rf ~", false),
+        ] {
+            assert_eq!(test.allows(&shell(command)), allowed, "{command:?}");
+        }
+        assert!(!test.allows(&call(SHELL, json!({"command": 1}))));
+        assert!(!test.allows(&call("other", json!({"command": "cargo test"}))));
+        assert_eq!(plain_command(&shell("ls -l")), Some("ls -l"));
+        assert_eq!(plain_command(&shell("ls; ls")), None);
+        assert_eq!(
+            plain_command(&call("other", json!({"command": "ls"}))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rule_for_another_tool_looks_only_at_the_name() {
+        let write = rule("write_file", None);
+        assert!(write.allows(&call("write_file", json!({"path": "a"}))));
+        assert!(!write.allows(&call("edit_file", json!({"path": "a"}))));
+        // A prefix means nothing for a tool that has no command.
+        let odd = rule("write_file", Some("a"));
+        assert!(!odd.allows(&call("write_file", json!({"path": "a"}))));
+    }
 }

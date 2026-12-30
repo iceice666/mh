@@ -8,6 +8,9 @@ use serde_json::{Map, Value, json};
 
 use crate::REASONING;
 
+/// The fields of [`REASONING`] that are text for a person.
+const READABLE: [&str; 2] = ["reasoning_content", "reasoning"];
+
 /// Puts a stream together.
 #[derive(Default)]
 pub struct Reader {
@@ -53,6 +56,11 @@ impl Reader {
         }
         for field in REASONING {
             self.think(field, &delta[field]);
+        }
+        // The same text can come in two fields. The first one that has it counts.
+        let readable = READABLE.iter().find_map(|field| delta[*field].as_str());
+        if let Some(text) = readable.filter(|text| !text.is_empty()) {
+            sink.send(LlmEvent::Reasoning(text.to_string()));
         }
         for part in delta["tool_calls"].as_array().into_iter().flatten() {
             self.call(part);
@@ -110,7 +118,9 @@ impl Reader {
         let mut content = Vec::new();
         if !self.reasoning.is_empty() {
             let data = Value::Object(std::mem::take(&mut self.reasoning));
-            content.push(Block::Reasoning { data });
+            let readable = READABLE.iter().find_map(|field| data[*field].as_str());
+            let summary = readable.unwrap_or_default().to_string();
+            content.push(Block::Reasoning { data, summary });
         }
         if !self.text.is_empty() {
             content.push(Block::Text {

@@ -91,6 +91,8 @@ pub fn request(base_url: String) -> ProtocolRequest {
         system: "sys".into(),
         messages: Vec::new(),
         tools: Vec::new(),
+        reasoning: false,
+        effort: None,
     }
 }
 
@@ -112,17 +114,28 @@ pub async fn call(
     protocol: Protocol,
     answer: String,
 ) -> (Result<ProtocolReply, LlmError>, String) {
+    let (result, text, _) = call_all(plugin, protocol, answer).await;
+    (result, text)
+}
+
+/// Like [`call`], and the reasoning that was streamed.
+pub async fn call_all(
+    plugin: impl Plugin,
+    protocol: Protocol,
+    answer: String,
+) -> (Result<ProtocolReply, LlmError>, String, String) {
     let (runtime, run) = start(plugin, protocol).await;
     let (url, server) = serve(answer, false).await;
-    let text = Arc::new(Mutex::new(String::new()));
-    let seen = text.clone();
+    let streamed = Arc::new(Mutex::new((String::new(), String::new())));
+    let seen = streamed.clone();
     let sink = LlmSink::new(move |event| match event {
-        LlmEvent::Text(text) => seen.lock().unwrap().push_str(&text),
+        LlmEvent::Text(text) => seen.lock().unwrap().0.push_str(&text),
+        LlmEvent::Reasoning(text) => seen.lock().unwrap().1.push_str(&text),
         LlmEvent::Retry { .. } => unreachable!("only llm-core retries"),
     });
     let result = run.call((request(url), sink)).await.unwrap();
     server.await.unwrap();
     runtime.shutdown().await;
-    let text = text.lock().unwrap().clone();
-    (result, text)
+    let (text, reasoning) = streamed.lock().unwrap().clone();
+    (result, text, reasoning)
 }

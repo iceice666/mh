@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use contract_auth::{AuthKind, ProviderId};
-use contract_llm::{LlmError, LlmErrorKind, ModelId, Protocol, Secret};
+use contract_llm::{KeySource, LlmError, LlmErrorKind, ModelId, Protocol, Secret};
 use serde::Deserialize;
+
+use crate::price::Rates;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -37,13 +39,18 @@ pub struct ProviderSettings {
     pub session_header: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSettings {
     pub protocol: Protocol,
     pub context_window: Option<u64>,
     /// The most tokens that the model can write.
     pub max_output: Option<u64>,
+    /// The reasoning efforts that the model takes. Without them it has no such setting.
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    /// In US dollars for a million tokens. Without it the cost of a call is not known.
+    pub price: Option<Rates>,
 }
 
 #[derive(Clone, Debug)]
@@ -199,29 +206,87 @@ impl ProviderSettings {
 }
 
 impl Provider {
+    /// The key in the environment. It comes before the one in the file.
+    fn key_in_env(&self) -> Option<String> {
+        let variable = self.settings.api_key_env.as_deref()?;
+        let key = std::env::var(variable).ok()?.trim().to_string();
+        (!key.is_empty()).then_some(key)
+    }
+
+    fn key_in_file(&self) -> Option<String> {
+        let key = std::fs::read_to_string(&self.key_file).ok()?;
+        let key = key.trim().to_string();
+        (!key.is_empty()).then_some(key)
+    }
+
+    /// Where the key of the next call comes from.
+    pub fn key_source(&self) -> KeySource {
+        if self.auth != AuthKind::ApiKey {
+            KeySource::None
+        } else if self.key_in_env().is_some() {
+            KeySource::Env
+        } else if self.key_in_file().is_some() {
+            KeySource::File
+        } else {
+            KeySource::None
+        }
+    }
+
+    /// Writes the key file, or removes it with `None`. Only the user can read it.
+    pub fn set_key(&self, key: Option<&Secret>) -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+        let Some(key) = key else {
+            return match std::fs::remove_file(&self.key_file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        };
+        let dir = self.key_file.parent().unwrap_or(Path::new("."));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700).create(dir)?;
+        // A reader sees the old key or the new one, never a half.
+        // No provider has a name that begins with a dot.
+        let name = self
+            .key_file
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let new = self.key_file.with_file_name(format!(".{name}.new"));
+        let _ = std::fs::remove_file(&new);
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new)?;
+        let written = file
+            .write_all(key.expose().trim().as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::rename(&new, &self.key_file));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
+        written
+    }
+
     /// The key of the API. Reads it each time, so a new one works without a restart.
     pub fn key(&self) -> Result<Secret, LlmError> {
         let variable = self.settings.api_key_env.as_deref();
-        let from_env = variable.and_then(|name| std::env::var(name).ok());
-        let key = match from_env.filter(|key| !key.trim().is_empty()) {
-            Some(key) => Some(key),
-            None => std::fs::read_to_string(&self.key_file).ok(),
-        };
-        let key = key.map(|key| key.trim().to_string());
-        key.filter(|key| !key.is_empty())
-            .map(Secret::new)
-            .ok_or_else(|| {
-                let or_variable = match variable {
-                    Some(name) => format!("set {name}, or "),
-                    None => String::new(),
-                };
-                let message = format!(
-                    "there is no key for the provider `{}`: {or_variable}put it in the file {}",
-                    self.id,
-                    self.key_file.display()
-                );
-                LlmError::new(LlmErrorKind::Auth, message)
-            })
+        let key = self.key_in_env().or_else(|| self.key_in_file());
+        key.map(Secret::new).ok_or_else(|| {
+            let or_variable = match variable {
+                Some(name) => format!("set {name}, or "),
+                None => String::new(),
+            };
+            let message = format!(
+                "there is no key for the provider `{}`: {or_variable}put it in the file {}",
+                self.id,
+                self.key_file.display()
+            );
+            LlmError::new(LlmErrorKind::Auth, message)
+        })
     }
 }
 

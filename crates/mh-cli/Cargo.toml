@@ -78,6 +78,11 @@ ui-native-api = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }
 
+# Draws the window into pictures.
+[[example]]
+name = "screens"
+required-features = ["gui"]
+
 # Its tests are nothing without the window.
 [[test]]
 name = "gui"

@@ -2,13 +2,16 @@
 //!
 //! The specification is `plans/ui.md`.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use contract_session::SessionId;
 use futures_util::stream::BoxStream;
 use mh_core::{Callback, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 /// The names of the Services in the config, in JS and in RPC.
 pub const UI_SHELL: &str = "ui.shell";
@@ -24,6 +27,8 @@ pub enum Slot {
     SidebarRight,
     PanelBottom,
     Statusbar,
+    /// The pages of the settings. They cover the other slots while they are open.
+    Settings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -53,6 +58,10 @@ impl Action {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Command {
+    /// A name that stays the same, like `sessions.new`. The user can give another
+    /// shortcut only to a command that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub title: String,
     /// Like `secondary-shift-l`. `secondary` is Command on macOS and Ctrl elsewhere.
     pub shortcut: Option<String>,
@@ -104,6 +113,137 @@ pub enum UiError {
     NotExported(String),
 }
 
+/// Something for the input of a conversation, from another plugin of the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Insert {
+    Text(String),
+    /// The path of a file.
+    File(PathBuf),
+    /// What the user says about some lines of a file.
+    Comment {
+        path: PathBuf,
+        /// The first and the last line, counted from 1.
+        lines: (u32, u32),
+        text: String,
+    },
+}
+
+/// Something that the user should know about a session that is not on the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    pub kind: AlertKind,
+    pub session: SessionId,
+    /// The title of the session.
+    pub title: String,
+    /// What happened. Nothing of the conversation: it can show on a locked screen.
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    /// A call waits for an answer.
+    NeedsYou,
+    Done,
+    Failed,
+}
+
+/// The settings of the window, from `window.toml`. They belong to the machine of the
+/// window, whatever machine the agent runs on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Prefs {
+    pub general: General,
+    pub appearance: Appearance,
+    /// The name of a command, and the keys for it. An empty text takes the shortcut
+    /// away.
+    pub shortcuts: BTreeMap<String, String>,
+    pub notifications: Notifications,
+    pub models: Models,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct General {
+    /// Shows the session of the last time when the window opens.
+    pub restore_session: bool,
+    /// What Enter does while a turn runs. The other one is `secondary-enter`.
+    pub enter_while_busy: WhileBusy,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            restore_session: true,
+            enter_while_busy: WhileBusy::Queue,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhileBusy {
+    /// The message waits for the end of the turn.
+    #[default]
+    Queue,
+    /// The message goes into the turn.
+    Steer,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Appearance {
+    pub theme: ThemeChoice,
+    /// In pixels. `None` is the size of the component library.
+    pub font_size: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeChoice {
+    /// Like the system, also when it changes.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Which alerts become a notification of the system.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notifications {
+    pub needs_you: bool,
+    pub done: bool,
+    pub failed: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            needs_you: true,
+            done: true,
+            failed: true,
+        }
+    }
+}
+
+impl Notifications {
+    pub fn wants(&self, kind: AlertKind) -> bool {
+        match kind {
+            AlertKind::NeedsYou => self.needs_you,
+            AlertKind::Done => self.done,
+            AlertKind::Failed => self.failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Models {
+    /// The models that the menu leaves out, as `provider/model`.
+    pub hidden: Vec<String>,
+}
+
 /// For plugins on the side of the window.
 pub trait UiShell: Send + Sync {
     /// It is removed when the scope of `ctx` ends.
@@ -122,6 +262,30 @@ pub trait UiShell: Send + Sync {
     /// The session that the user looks at. `None` is a new one that does not exist yet.
     fn session(&self) -> watch::Receiver<Option<SessionId>>;
     fn show_session(&self, session: Option<SessionId>);
+
+    /// Opens the side or the panel that has the view with this name, and brings the
+    /// view to the front. Does nothing when there is no such view.
+    fn reveal(&self, name: &str);
+
+    /// Gives something to the input of a conversation. It goes with the next message
+    /// of `session`.
+    fn insert(&self, session: Option<SessionId>, item: Insert);
+    fn inserts(&self) -> broadcast::Receiver<(Option<SessionId>, Insert)>;
+
+    /// The settings of the window. A change arrives here, whoever made it.
+    fn prefs(&self) -> watch::Receiver<Prefs>;
+    /// Changes the settings and writes them to `window.toml`.
+    fn set_prefs(&self, prefs: Prefs);
+
+    /// What a plugin keeps about the window between two starts, in `window.json`. Each
+    /// plugin has one key.
+    fn state(&self, key: &str) -> Option<Value>;
+    fn set_state(&self, key: &str, value: Value);
+
+    /// Tells the user about a session. The window decides how: with a notification of
+    /// the system when it is not in front, with one in the window when the user looks
+    /// at another session, and not at all when the user looks at this one.
+    fn alert(&self, alert: Alert);
 }
 
 /// For plugins on the side of the agent, which can be a server without a window.

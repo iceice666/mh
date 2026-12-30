@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use contract_auth::{AuthError, AuthKind, Credentials};
+use contract_auth::{AuthError, AuthKind, Credentials, ProviderId};
 use contract_llm::{
-    Block, Llm, LlmError, LlmErrorKind, LlmEvent, LlmProtocols, LlmRequest, LlmSink, Message,
-    ModelId, ModelInfo, Origin, Protocol, ProtocolFn, ProtocolRequest, RegisterError, Reply,
-    Secret,
+    Block, Effort, Llm, LlmError, LlmErrorKind, LlmEvent, LlmProtocols, LlmRequest, LlmSink,
+    Message, ModelId, ModelInfo, Origin, Protocol, ProtocolFn, ProtocolRequest, ProviderInfo,
+    RegisterError, Reply, Secret,
 };
 use mh_core::{Context, async_trait};
 
@@ -99,6 +99,10 @@ impl Service {
             auth: provider.auth,
         };
         let secret = self.secret(provider).await?;
+        // Some providers refuse a level that the model does not have, and others do
+        // something else with it without a word. So only a listed level is sent.
+        let effort = request.effort.clone();
+        let effort = effort.filter(|effort| model.efforts.contains(&effort.0));
         let request = ProtocolRequest {
             session: request.session.clone(),
             base_url: model.base_url,
@@ -110,6 +114,8 @@ impl Service {
             system: request.system.clone(),
             messages: without_foreign_reasoning(&request.messages, &origin),
             tools: request.tools.clone(),
+            reasoning: model.reasons,
+            effort,
         };
         let reply = run.call((request, sink.clone())).await;
         let reply = reply.map_err(|_| {
@@ -131,11 +137,17 @@ impl Service {
             }
             reply => reply?,
         };
+        let mut usage = reply.usage;
+        // The plan of ChatGPT has no price for a call.
+        if provider.auth == AuthKind::ApiKey {
+            let price = model.price.as_ref();
+            usage.cost = price.and_then(|price| price.cost(&usage, SystemTime::now()));
+        }
         Ok(Reply {
             origin,
             content: reply.content,
             stop: reply.stop,
-            usage: reply.usage,
+            usage,
         })
     }
 }
@@ -233,6 +245,7 @@ impl Llm for Service {
                         model: model.name,
                     },
                     context_window: model.context_window,
+                    efforts: model.efforts.into_iter().map(Effort).collect(),
                 });
             }
         }
@@ -241,6 +254,40 @@ impl Llm for Service {
 
     fn default_model(&self) -> Option<ModelId> {
         self.default_model.clone()
+    }
+
+    fn providers(&self) -> Vec<ProviderInfo> {
+        let info = |(provider, _): &(Provider, Catalog)| ProviderInfo {
+            id: provider.id.clone(),
+            auth: provider.auth,
+            key: provider.key_source(),
+        };
+        self.providers.iter().map(info).collect()
+    }
+
+    async fn set_api_key(&self, id: ProviderId, key: Option<Secret>) -> Result<(), LlmError> {
+        let refused = |message: String| LlmError::new(LlmErrorKind::Refused, message);
+        let provider = self.providers.iter().find(|(p, _)| p.id == id);
+        let (provider, _) =
+            provider.ok_or_else(|| refused(format!("the provider `{id}` is not enabled")))?;
+        if provider.auth != AuthKind::ApiKey {
+            let message = format!("the provider `{id}` uses a sign-in, not a key");
+            return Err(refused(message));
+        }
+        if key
+            .as_ref()
+            .is_some_and(|key| key.expose().trim().is_empty())
+        {
+            return Err(refused("the key is empty".to_string()));
+        }
+        let provider = provider.clone();
+        let write = move || provider.set_key(key.as_ref());
+        let written = tokio::task::spawn_blocking(write).await;
+        let failed = |error: &dyn std::fmt::Display| {
+            let message = format!("cannot write the key of the provider `{id}`: {error}");
+            LlmError::new(LlmErrorKind::Unavailable, message)
+        };
+        written.map_err(|e| failed(&e))?.map_err(|e| failed(&e))
     }
 }
 

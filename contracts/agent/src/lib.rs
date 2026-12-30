@@ -8,14 +8,22 @@ mod event;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-pub use contract_llm::{Message, ModelId, ModelInfo, Usage};
-pub use contract_session::{AgentId, ApprovalId, Seq, SessionId, Timestamp, ToolCallId, TurnId};
-pub use contract_tools::{ToolCall, ToolFilter};
+pub use contract_auth::{AuthKind, ProviderId};
+pub use contract_llm::{
+    Effort, KeySource, Message, ModelId, ModelInfo, ProviderInfo, Secret, Usage,
+};
+pub use contract_session::{
+    AgentId, ApprovalId, QueuedId, Seq, SessionId, Timestamp, ToolCallId, TurnId,
+};
+pub use contract_tools::{Mode, Rule, ToolCall, ToolFilter};
 use futures_util::stream::BoxStream;
 use mh_core::{Context, Event, Interception};
 use serde::{Deserialize, Serialize};
 
-pub use crate::event::{InvalidEvent, LiveEvent, SessionEvent, SubsessionOutcome, TurnOutcome};
+pub use crate::event::{
+    InvalidEvent, LiveEvent, QueueKind, RenamedBy, SessionEvent, SubsessionOutcome, TurnOutcome,
+    UnqueueReason,
+};
 
 /// The names of the Services in the config, in JS and in RPC.
 pub const AGENT_SERVICE: &str = "agent.service";
@@ -30,6 +38,12 @@ pub const MAX_PAGE: u32 = 200;
 
 /// The most names in a [`Listing`].
 pub const MAX_NAMES: usize = 2000;
+
+/// The most inputs that can wait for the turn of one session.
+pub const MAX_QUEUE: usize = 32;
+
+/// The longest title that `rename_session` takes, in characters.
+pub const MAX_TITLE: usize = 200;
 
 /// Chosen by the client. A request that is sent again with the same key has no second
 /// effect.
@@ -50,6 +64,25 @@ pub struct SessionOpts {
     /// `None` uses the default directory of the server.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// The reasoning effort. `None` leaves it to the provider.
+    #[serde(default)]
+    pub effort: Option<Effort>,
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+impl SessionOpts {
+    /// A session of the user with the defaults of this agent definition.
+    pub fn new(agent: AgentId) -> Self {
+        Self {
+            agent,
+            model: None,
+            parent: None,
+            cwd: None,
+            effort: None,
+            mode: Mode::default(),
+        }
+    }
 }
 
 /// The directories in a directory, on the machine of the agent.
@@ -79,11 +112,40 @@ pub struct SessionInfo {
     pub model: Option<ModelId>,
     pub parent: Option<ParentTurn>,
     pub cwd: PathBuf,
-    /// The start of the first user message.
+    /// The name that the user gave it. Without one, the start of the first user message.
     pub title: String,
     pub state: SessionState,
     pub last_seq: Seq,
+    /// The time of the last event, whatever it is.
     pub updated_at: Timestamp,
+    /// An archived session is still in the lists. The client decides whether to show it.
+    pub archived: bool,
+    pub effort: Option<Effort>,
+    pub mode: Mode,
+    /// How the last turn ended. `None` before the first turn has ended.
+    pub outcome: Option<Outcome>,
+    /// The time of the last event of a turn. A new name does not change it, so lists
+    /// are sorted by it.
+    pub active_at: Timestamp,
+}
+
+/// How a turn ended, without the reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl From<&TurnOutcome> for Outcome {
+    fn from(outcome: &TurnOutcome) -> Self {
+        match outcome {
+            TurnOutcome::Completed => Self::Completed,
+            TurnOutcome::Cancelled { .. } => Self::Cancelled,
+            TurnOutcome::Failed { .. } => Self::Failed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +159,7 @@ pub enum SessionState {
 /// Where the next page of `list_sessions` starts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCursor {
-    pub updated_at: Timestamp,
+    pub active_at: Timestamp,
     pub id: SessionId,
 }
 
@@ -120,12 +182,139 @@ pub struct UserInput {
     pub text: String,
 }
 
-/// The answer to an approval request.
+/// What `prompt` does when the session runs a turn. Without a running turn, all three
+/// start one at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenBusy {
+    /// Returns [`AgentError::SessionBusy`].
+    Reject,
+    /// The input waits. When the turn is completed, the oldest input that waits starts
+    /// the next one.
+    Queue,
+    /// The input goes into the conversation of the running turn, before the next call of
+    /// the model. It stops neither a tool nor a reply. When the turn ends first, it is
+    /// handled like [`WhenBusy::Queue`].
+    Steer,
+}
+
+/// What became of a `prompt`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Prompted {
+    Turn(TurnId),
+    Queued(QueuedId),
+}
+
+impl Prompted {
+    /// The turn that the input started or went into. `None` while it waits.
+    pub fn turn(self) -> Option<TurnId> {
+        match self {
+            Self::Turn(turn) => Some(turn),
+            Self::Queued(_) => None,
+        }
+    }
+}
+
+/// The answer to an approval request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "AnswerInLog")]
 pub enum Answer {
+    Approve {
+        /// Calls like this one are not asked about again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remember: Option<Remember>,
+    },
+    Reject {
+        /// What the model should do instead. It gets this as the reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+}
+
+impl Answer {
+    /// Allows this one call.
+    pub const fn approve() -> Self {
+        Self::Approve { remember: None }
+    }
+
+    /// Without a word for the model.
+    pub const fn reject() -> Self {
+        Self::Reject { note: None }
+    }
+
+    pub fn is_approve(&self) -> bool {
+        matches!(self, Self::Approve { .. })
+    }
+}
+
+/// Logs from before the answer had fields have only its name.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnswerInLog {
+    Name(AnswerName),
+    Whole(AnswerFields),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnswerName {
     Approve,
     Reject,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnswerFields {
+    Approve {
+        #[serde(default)]
+        remember: Option<Remember>,
+    },
+    Reject {
+        #[serde(default)]
+        note: Option<String>,
+    },
+}
+
+impl From<AnswerInLog> for Answer {
+    fn from(answer: AnswerInLog) -> Self {
+        match answer {
+            AnswerInLog::Name(AnswerName::Approve) => Self::approve(),
+            AnswerInLog::Name(AnswerName::Reject) => Self::reject(),
+            AnswerInLog::Whole(AnswerFields::Approve { remember }) => Self::Approve { remember },
+            AnswerInLog::Whole(AnswerFields::Reject { note }) => Self::Reject { note },
+        }
+    }
+}
+
+/// A rule to keep, and for how long.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remember {
+    /// One of the `offers` of the request.
+    pub rule: Rule,
+    pub scope: RuleScope,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleScope {
+    /// Only this session. The rule is in its log and nowhere else.
+    Session,
+    /// Also the later sessions of the same directory. The rule is in a file on the
+    /// machine of the agent.
+    Directory,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RuleId(pub String);
+
+/// A rule for all sessions of a directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRule {
+    pub id: RuleId,
+    pub dir: PathBuf,
+    pub rule: Rule,
 }
 
 /// What a subscription to a session delivers.
@@ -134,6 +323,8 @@ pub enum Answer {
 pub enum SessionItem {
     Durable {
         seq: Seq,
+        /// When the event was written.
+        at: Timestamp,
         event: SessionEvent,
     },
     Live(LiveEvent),
@@ -141,7 +332,8 @@ pub enum SessionItem {
     /// if there is one. It also comes after live events were lost.
     Snapshot(Option<ReplySnapshot>),
     /// The cursor does not fit the log. The client drops what it knows about the
-    /// session. All events follow from the start.
+    /// session. All events follow from the start. When the session was deleted, the
+    /// subscription ends here.
     Reset,
 }
 
@@ -153,7 +345,8 @@ pub struct ReplySnapshot {
     pub reply: u32,
     /// Counts the attempts for this reply from 0.
     pub attempt: u32,
-    /// The next delta starts at `text.len()`.
+    /// The next delta starts at `text.len()`. The reasoning of the reply is not here:
+    /// a subscriber that comes late shows it from where it is now.
     pub text: String,
 }
 
@@ -168,6 +361,8 @@ pub enum SessionListItem {
     /// The snapshot is complete. The client drops the sessions that were not in it. If
     /// changes were lost, another snapshot follows.
     SnapshotEnd,
+    /// The session was deleted.
+    Removed(SessionId),
 }
 
 pub type EventStream = BoxStream<'static, SessionItem>;
@@ -196,6 +391,20 @@ pub enum AgentError {
     NoDirectory,
     #[error("the approval request was already answered")]
     AlreadyResolved(Answer),
+    #[error("{MAX_QUEUE} inputs already wait for this session")]
+    QueueFull,
+    /// The input waited, and went back to the user before a turn took it.
+    #[error("this input was taken out of the queue")]
+    Unqueued,
+    #[error("the model has no reasoning effort `{0}`")]
+    InvalidEffort(Effort),
+    #[error("the answer cannot be used: {0}")]
+    InvalidAnswer(String),
+    #[error("the title cannot be used: {0}")]
+    InvalidTitle(String),
+    /// This server does not do this for this client.
+    #[error("{0}")]
+    Refused(String),
     #[error("the log of the session is shorter than the cursor")]
     CursorAhead,
     /// The log could not be read or written, or the agent plugin is being unloaded.
@@ -226,22 +435,61 @@ pub trait AgentService: Send + Sync {
     /// [`SessionOpts::cwd`].
     async fn list_directories(&self, path: Option<PathBuf>) -> Result<Listing>;
 
-    /// The sessions from the newest `updated_at` to the oldest. `limit` is at most
+    /// The sessions from the newest `active_at` to the oldest. `limit` is at most
     /// [`MAX_PAGE`].
     async fn list_sessions(&self, after: Option<SessionCursor>, limit: u32) -> Result<SessionPage>;
 
     /// All sessions, then every change.
     async fn watch_sessions(&self) -> Result<SessionListStream>;
 
-    /// `None` goes back to the model of the agent definition.
-    async fn set_model(&self, session: SessionId, model: Option<ModelId>) -> Result<()>;
+    /// The model and the reasoning effort of the next turns. No model goes back to the
+    /// model of the agent definition, and no effort leaves it to the provider.
+    async fn set_model(
+        &self,
+        session: SessionId,
+        model: Option<ModelId>,
+        effort: Option<Effort>,
+    ) -> Result<()>;
 
-    /// Starts a turn and returns when it is in the log.
-    async fn prompt(&self, session: SessionId, input: UserInput, key: RequestKey)
-    -> Result<TurnId>;
+    /// Can be changed during a turn. The next call of a tool has the new mode.
+    async fn set_mode(&self, session: SessionId, mode: Mode) -> Result<()>;
 
-    /// Asks a turn to end. `TurnEnded` follows in the log.
+    /// Starts a turn, or puts the input into the queue when a turn runs and `busy` says
+    /// so. Returns when that is in the log.
+    async fn prompt(
+        &self,
+        session: SessionId,
+        input: UserInput,
+        key: RequestKey,
+        busy: WhenBusy,
+    ) -> Result<Prompted>;
+
+    /// Takes an input out of the queue. One that is not there any more is no error.
+    async fn unqueue(&self, session: SessionId, queued: QueuedId) -> Result<()>;
+
+    /// Asks a turn to end. `TurnEnded` follows in the log. The inputs that wait go back
+    /// to the user.
     async fn cancel(&self, turn: TurnId) -> Result<()>;
+
+    /// `None` goes back to the start of the first user message.
+    async fn rename_session(&self, session: SessionId, title: Option<String>) -> Result<()>;
+
+    async fn set_archived(&self, session: SessionId, archived: bool) -> Result<()>;
+
+    /// Removes a session with its child sessions and its long tool outputs. It cannot be
+    /// undone. A session that does not exist is no error.
+    async fn delete_session(&self, session: SessionId) -> Result<()>;
+
+    /// The rules for all sessions of a directory. `None` lists them for every directory.
+    async fn list_rules(&self, dir: Option<PathBuf>) -> Result<Vec<StoredRule>>;
+
+    async fn remove_rule(&self, rule: RuleId) -> Result<()>;
+
+    async fn list_providers(&self) -> Result<Vec<ProviderInfo>>;
+
+    /// Puts the key of a provider on the machine of the agent, or removes it with
+    /// `None`. The next model call uses it.
+    async fn set_api_key(&self, provider: ProviderId, key: Option<Secret>) -> Result<()>;
 
     /// Answers an approval request.
     async fn respond(&self, session: SessionId, approval: ApprovalId, answer: Answer)
@@ -287,6 +535,8 @@ pub struct ApprovalRequest {
     pub turn: TurnId,
     pub call: ToolCall,
     pub parent: Option<ToolCallId>,
+    /// The rules that the user can keep with the answer. The UI shows a button for each.
+    pub offers: Vec<Rule>,
 }
 
 #[async_trait]

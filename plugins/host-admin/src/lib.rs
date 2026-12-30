@@ -70,6 +70,7 @@ fn command(plugin: &PluginStatus) -> DataContribution {
     let name = &plugin.name;
     let verb = if is_off(plugin) { "Start" } else { "Stop" };
     DataContribution::Command(Command {
+        name: None,
         title: format!("{verb} the plugin {name}"),
         shortcut: None,
         action: Action::new(name),

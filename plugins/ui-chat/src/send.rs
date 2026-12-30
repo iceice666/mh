@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use contract_agent::{
-    AgentError, AgentId, AgentService, Answer, ApprovalId, ModelId, RequestKey, SessionId,
-    SessionOpts, UserInput,
+    AgentError, AgentId, AgentService, Answer, ApprovalId, Effort, Mode, ModelId, Prompted,
+    RequestKey, SessionId, SessionOpts, UserInput, WhenBusy,
 };
 use uuid::Uuid;
 
@@ -16,12 +16,23 @@ const RETRY: Duration = Duration::from_secs(1);
 pub struct Prompt {
     /// `None` makes a new session.
     pub session: Option<SessionId>,
-    pub model: Option<ModelId>,
-    /// The working directory of a new session.
-    pub cwd: Option<PathBuf>,
+    /// What a new session starts with.
+    pub start: Start,
     pub text: String,
+    /// What happens when the session runs a turn.
+    pub busy: WhenBusy,
     session_key: RequestKey,
-    key: RequestKey,
+    pub key: RequestKey,
+}
+
+/// The settings of a new session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Start {
+    pub model: Option<ModelId>,
+    pub effort: Option<Effort>,
+    pub mode: Mode,
+    /// The working directory.
+    pub cwd: Option<PathBuf>,
 }
 
 fn new_key() -> RequestKey {
@@ -29,47 +40,47 @@ fn new_key() -> RequestKey {
 }
 
 impl Prompt {
-    pub fn new(
-        session: Option<SessionId>,
-        model: Option<ModelId>,
-        cwd: Option<PathBuf>,
-        text: String,
-    ) -> Self {
+    pub fn new(session: Option<SessionId>, start: Start, text: String, busy: WhenBusy) -> Self {
         Self {
             session,
-            model,
-            cwd,
+            start,
             text,
+            busy,
             session_key: new_key(),
             key: new_key(),
         }
     }
 
     pub fn is_same(&self, other: &Self) -> bool {
-        let what = |p: &Self| (p.session.clone(), p.model.clone(), p.cwd.clone());
+        let what = |p: &Self| (p.session.clone(), p.start.clone(), p.busy);
         what(self) == what(other) && self.text == other.text
     }
 
-    /// Returns the session. It can be there also when the prompt was not accepted.
-    pub async fn send(self, agent: &dyn AgentService) -> (Option<SessionId>, Option<AgentError>) {
+    /// Returns the session, and what became of the prompt. The session can be there also
+    /// when the prompt was not accepted.
+    pub async fn send(
+        self,
+        agent: &dyn AgentService,
+    ) -> (Option<SessionId>, Result<Prompted, AgentError>) {
         let session = match self.session {
             Some(session) => session,
             None => {
                 let opts = SessionOpts {
-                    agent: AgentId::new("default"),
-                    model: self.model,
-                    parent: None,
-                    cwd: self.cwd,
+                    model: self.start.model,
+                    effort: self.start.effort,
+                    mode: self.start.mode,
+                    cwd: self.start.cwd,
+                    ..SessionOpts::new(AgentId::new("default"))
                 };
                 match agent.create_session(opts, self.session_key).await {
                     Ok(session) => session,
-                    Err(error) => return (None, Some(error)),
+                    Err(error) => return (None, Err(error)),
                 }
             }
         };
         let input = UserInput { text: self.text };
-        let sent = agent.prompt(session.clone(), input, self.key).await;
-        (Some(session), sent.err())
+        let sent = agent.prompt(session.clone(), input, self.key, self.busy);
+        (Some(session), sent.await)
     }
 }
 

@@ -2,9 +2,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use contract_agent::{
-    AgentInfo, AgentService, Answer, ApprovalId, EventStream, Listing, ModelId, ModelInfo,
-    RequestKey, Result as AgentResult, Seq, SessionCursor, SessionId, SessionListStream,
-    SessionOpts, SessionPage, TurnId, UserInput,
+    AgentInfo, AgentService, Answer, ApprovalId, Effort, EventStream, Listing, Mode, ModelId,
+    ModelInfo, Prompted, ProviderInfo, QueuedId, RequestKey, Result as AgentResult, RuleId, Secret,
+    Seq, SessionCursor, SessionId, SessionListStream, SessionOpts, SessionPage, StoredRule, TurnId,
+    UserInput, WhenBusy,
 };
 use contract_auth::{AccountInfo, AuthError, AuthService, CredentialRecord, HostId, ProviderId};
 use contract_ui::{Action, ContributionId, UiError, UiFeed, UiFeedStream};
@@ -53,8 +54,22 @@ impl AgentService for Remote {
         follow(self.0.clone(), Sessions).await
     }
 
-    async fn set_model(&self, session: SessionId, model: Option<ModelId>) -> AgentResult<()> {
-        self.call(agent::SetModel { session, model }).await
+    async fn set_model(
+        &self,
+        session: SessionId,
+        model: Option<ModelId>,
+        effort: Option<Effort>,
+    ) -> AgentResult<()> {
+        let params = agent::SetModel {
+            session,
+            model,
+            effort,
+        };
+        self.call(params).await
+    }
+
+    async fn set_mode(&self, session: SessionId, mode: Mode) -> AgentResult<()> {
+        self.call(agent::SetMode { session, mode }).await
     }
 
     async fn prompt(
@@ -62,13 +77,47 @@ impl AgentService for Remote {
         session: SessionId,
         input: UserInput,
         key: RequestKey,
-    ) -> AgentResult<TurnId> {
+        busy: WhenBusy,
+    ) -> AgentResult<Prompted> {
         let params = agent::Prompt {
             session,
             input,
             key,
+            busy,
         };
         self.call(params).await
+    }
+
+    async fn unqueue(&self, session: SessionId, queued: QueuedId) -> AgentResult<()> {
+        self.call(agent::Unqueue { session, queued }).await
+    }
+
+    async fn rename_session(&self, session: SessionId, title: Option<String>) -> AgentResult<()> {
+        self.call(agent::RenameSession { session, title }).await
+    }
+
+    async fn set_archived(&self, session: SessionId, archived: bool) -> AgentResult<()> {
+        self.call(agent::SetArchived { session, archived }).await
+    }
+
+    async fn delete_session(&self, session: SessionId) -> AgentResult<()> {
+        self.call(agent::DeleteSession { session }).await
+    }
+
+    async fn list_rules(&self, dir: Option<PathBuf>) -> AgentResult<Vec<StoredRule>> {
+        self.call(agent::ListRules { dir }).await
+    }
+
+    async fn remove_rule(&self, rule: RuleId) -> AgentResult<()> {
+        self.call(agent::RemoveRule { rule }).await
+    }
+
+    async fn list_providers(&self) -> AgentResult<Vec<ProviderInfo>> {
+        self.call(agent::ListProviders {}).await
+    }
+
+    async fn set_api_key(&self, provider: ProviderId, key: Option<Secret>) -> AgentResult<()> {
+        self.call(agent::SetApiKey { provider, key }).await
     }
 
     async fn cancel(&self, turn: TurnId) -> AgentResult<()> {

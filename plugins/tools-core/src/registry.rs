@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use contract_session::{ToolCallId, TurnId};
+use contract_session::{SessionId, ToolCallId, TurnId};
 use contract_tools::{
     Approval, CallError, RegisterError, ToolAfter, ToolBefore, ToolCall, ToolCx, ToolDef,
     ToolFilter, ToolInfo, ToolOutput, ToolRegistry,
@@ -54,21 +54,25 @@ impl Registry {
             return Ok(ToolOutput::error("the arguments are nested too deeply"));
         }
         let id = call.id.clone();
+        // As they are now: the user can have changed them since the turn began.
+        let (mode, rules) = cx.policy.now();
         let before = ToolBefore {
             session: cx.session.clone(),
             agent: cx.agent.clone(),
             turn: cx.turn.clone(),
             call,
             parent: cx.parent.clone(),
-            side_effect: tool.side_effect,
+            effect: tool.effect,
             approval: Approval::Undecided,
+            mode,
+            rules,
         };
         let before = self.ctx.emit(before).await.map_err(CallError::Rejected)?;
 
         // A handler can have changed the call, also to another tool. Only the name and
         // the arguments of the event count.
         let tool = self.find(&before.call.name, &cx.allowed)?;
-        if tool.side_effect && !before.is_approved() {
+        if tool.effect.is_some() && !before.is_approved() {
             let reason = match before.approval {
                 Approval::Undecided => {
                     "this tool changes something, and nobody can approve that here"
@@ -153,9 +157,13 @@ impl ToolRegistry for Registry {
                 name: tool.name.clone(),
                 description: tool.description.clone(),
                 parameters: tool.parameters.clone(),
-                side_effect: tool.side_effect,
+                effect: tool.effect,
             })
             .collect()
+    }
+
+    async fn forget(&self, session: &SessionId) {
+        self.outputs.forget(session).await;
     }
 
     async fn call(&self, call: ToolCall, cx: ToolCx) -> Result<ToolOutput, CallError> {

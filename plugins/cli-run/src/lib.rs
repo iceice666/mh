@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use contract_agent::{
-    AgentError, AgentId, AgentService, Answer, RequestKey, SessionEvent, SessionId, SessionItem,
-    SessionOpts, TurnId, TurnOutcome, UserInput,
+    AgentError, AgentId, AgentService, Answer, Prompted, RequestKey, SessionEvent, SessionId,
+    SessionItem, SessionOpts, TurnId, TurnOutcome, UserInput, WhenBusy,
 };
 use contract_remote::LinkChanged;
 use futures_util::StreamExt as _;
@@ -136,10 +136,8 @@ async fn begin(
         Some(session) => session,
         None => {
             let opts = SessionOpts {
-                agent: AgentId::new("default"),
-                model: None,
-                parent: None,
                 cwd: request.cwd,
+                ..SessionOpts::new(AgentId::new("default"))
             };
             let key = new_key();
             let make = || agent.create_session(opts.clone(), key.clone());
@@ -154,10 +152,14 @@ async fn begin(
         text: request.prompt,
     };
     let key = new_key();
-    let send = || agent.prompt(session.clone(), input.clone(), key.clone());
-    let turn = again(Some(PATIENCE), send).await;
-    let turn = turn.context("cannot send the prompt")?;
-    Ok((session, turn))
+    // This command shows one turn, so it does not wait behind another one.
+    let busy = WhenBusy::Reject;
+    let send = || agent.prompt(session.clone(), input.clone(), key.clone(), busy);
+    let sent = again(Some(PATIENCE), send).await;
+    match sent.context("cannot send the prompt")? {
+        Prompted::Turn(turn) => Ok((session, turn)),
+        Prompted::Queued(_) => bail!("the session runs another turn"),
+    }
 }
 
 /// Tries again while there is no connection to the server. `call` must be safe to
@@ -286,7 +288,7 @@ async fn ask(call: String) -> Answer {
         print::note(&format!(
             "rejected, because stdin is not a terminal: {call}"
         ));
-        return Answer::Reject;
+        return Answer::reject();
     }
     let (send, line) = oneshot::channel();
     // Not a thread of tokio: mh could not stop before the user pressed a key.
@@ -300,8 +302,8 @@ async fn ask(call: String) -> Answer {
         let _ = send.send(read.map(|_| line));
     });
     match line.await {
-        Ok(Ok(line)) if is_yes(&line) => Answer::Approve,
-        _ => Answer::Reject,
+        Ok(Ok(line)) if is_yes(&line) => Answer::approve(),
+        _ => Answer::reject(),
     }
 }
 

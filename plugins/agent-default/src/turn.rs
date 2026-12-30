@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contract_agent::{
-    Answer, ContextBuild, LiveEvent, Message, ModelId, ReplySnapshot, Result, Seq, SessionEvent,
-    SessionId, SubsessionOutcome, TurnId, TurnOutcome, Usage,
+    Answer, ContextBuild, Effort, LiveEvent, Message, ModelId, QueueKind, ReplySnapshot, Result,
+    Seq, SessionEvent, SessionId, SubsessionOutcome, TurnId, TurnOutcome, UnqueueReason, Usage,
 };
 use contract_llm::{Block, LlmEvent, LlmRequest, LlmSink, Reply, StopReason, ToolSpec};
+use contract_session::SessionStore;
 use contract_tools::{ProgressSink, ToolCall, ToolCx, ToolOutput};
 use futures_util::FutureExt as _;
 use mh_core::CancellationToken;
@@ -29,7 +30,30 @@ pub struct Turn {
     pub session: Arc<Session>,
     pub agent: Agent,
     pub model: ModelId,
+    pub effort: Option<Effort>,
     pub cancel: CancellationToken,
+}
+
+/// The events of a session after `after`, with their `seq`. Those that this version
+/// cannot read are left out.
+pub async fn read_log(
+    store: &dyn SessionStore,
+    session: &SessionId,
+    mut after: Seq,
+) -> Result<Vec<(Seq, SessionEvent)>> {
+    let mut events = Vec::new();
+    loop {
+        let page = store.read(session, after, PAGE).await.map_err(internal)?;
+        let Some(last) = page.last() else {
+            return Ok(events);
+        };
+        after = last.seq;
+        let read = page.into_iter().filter_map(|stored| {
+            let seq = stored.seq;
+            Some((seq, decode(stored)?))
+        });
+        events.extend(read);
+    }
 }
 
 /// Why a turn ends before the model is done.
@@ -55,14 +79,22 @@ impl Turn {
 }
 
 impl Service {
-    /// Runs a turn that is already in the log, up to its `TurnEnded`.
-    pub async fn run(&self, turn: Turn) {
-        let steps = AssertUnwindSafe(self.steps(&turn)).catch_unwind().await;
+    /// Runs a turn that is already in the log, up to its `TurnEnded`, and then the
+    /// turns that the inputs in the queue start.
+    pub async fn run(&self, mut turn: Turn) {
+        while let Some(next) = self.run_one(&turn).await {
+            turn = next;
+        }
+    }
+
+    /// Returns the turn that follows this one, when its end started one.
+    async fn run_one(&self, turn: &Turn) -> Option<Turn> {
+        let steps = AssertUnwindSafe(self.steps(turn)).catch_unwind().await;
         let outcome = match steps {
             Ok(Ok(())) => TurnOutcome::Completed,
             Ok(Err(Stop::Failed(reason))) => TurnOutcome::Failed { reason },
             Ok(Err(Stop::Cancelled)) => TurnOutcome::Cancelled {
-                reason: self.why_cancelled(&turn),
+                reason: self.why_cancelled(turn),
             },
             Err(panic) => TurnOutcome::Failed {
                 reason: format!("a plugin panicked: {}", text_of(&*panic)),
@@ -76,15 +108,48 @@ impl Service {
                 let _ = child.busy.subscribe().wait_for(|busy| !busy).await;
             }
         }
-        while let Err(error) = self.finish(&turn.session, outcome.clone()).await {
+        loop {
+            let error = match self.finish(&turn.session, outcome.clone()).await {
+                Ok(next) => return next,
+                Err(error) => error,
+            };
+            // Nothing is left to end.
+            if turn.session.deleted.is_cancelled() {
+                return None;
+            }
             tracing::error!(turn = %turn.id, %error, "cannot write the end of a turn");
             let stopping = self.ctx.cancel_token();
             tokio::select! {
                 () = tokio::time::sleep(WRITE_AGAIN) => {}
                 // The next start writes it.
-                () = stopping.cancelled() => return,
+                () = stopping.cancelled() => return None,
             }
         }
+    }
+
+    /// Puts the inputs that the user sent into this turn into the conversation.
+    async fn take_steers(&self, turn: &Turn) -> Result<Vec<SessionEvent>, Stop> {
+        let session = &turn.session;
+        let _log = session.log.lock().await;
+        let steers: Vec<SessionEvent> = {
+            let data = session.data();
+            let started = data.open_turn.as_ref().map_or(0, |(_, seq)| *seq);
+            // One from an earlier turn waits for its own turn, like any other input.
+            let of_turn = data
+                .queue
+                .iter()
+                .filter(|waiting| waiting.how == QueueKind::Steer && waiting.seq > started);
+            of_turn
+                .map(|waiting| SessionEvent::UserMessage {
+                    input: waiting.input.clone(),
+                    queued: Some(waiting.id.clone()),
+                })
+                .collect()
+        };
+        if !steers.is_empty() {
+            self.append(session, &steers).await.map_err(failed)?;
+        }
+        Ok(steers)
     }
 
     fn why_cancelled(&self, turn: &Turn) -> String {
@@ -113,6 +178,8 @@ impl Service {
         let events = self.read_from(&session.id, 0).await.map_err(failed)?;
         let mut history: Vec<Message> = events.iter().filter_map(message).collect();
         for reply in 0.. {
+            let steers = self.take_steers(turn).await?;
+            history.extend(steers.iter().filter_map(message));
             let content = self.reply(turn, reply, &history).await?;
             history.extend(message(&content));
             let SessionEvent::AssistantMessage { content, .. } = content else {
@@ -185,14 +252,19 @@ impl Service {
                     parameters: tool.parameters,
                 })
                 .collect(),
+            effort: turn.effort.clone(),
         };
 
-        session.data().reply = Some(ReplySnapshot {
-            turn: turn.id.clone(),
-            reply,
-            attempt: 0,
-            text: String::new(),
-        });
+        {
+            let mut data = session.data();
+            data.reasoned = 0;
+            data.reply = Some(ReplySnapshot {
+                turn: turn.id.clone(),
+                reply,
+                attempt: 0,
+                text: String::new(),
+            });
+        }
         let sink = {
             let (session, of_turn) = (session.clone(), turn.id.clone());
             LlmSink::new(move |event| show(&session, &of_turn, reply, event))
@@ -260,6 +332,7 @@ impl Service {
             cancel: turn.cancel.clone(),
             progress: ProgressSink::new(progress),
             parent: None,
+            policy: self.policy(&turn.session),
         };
         match turn.unless_cancelled(self.tools.call(call, cx)).await? {
             Ok(output) => Ok(output),
@@ -269,25 +342,21 @@ impl Service {
         }
     }
 
-    async fn read_from(&self, session: &SessionId, mut after: Seq) -> Result<Vec<SessionEvent>> {
-        let mut events = Vec::new();
-        loop {
-            let page = self.store.read(session, after, PAGE).await;
-            let page = page.map_err(internal)?;
-            let Some(last) = page.last() else {
-                return Ok(events);
-            };
-            after = last.seq;
-            events.extend(page.into_iter().filter_map(decode));
-        }
+    async fn read_from(&self, session: &SessionId, after: Seq) -> Result<Vec<SessionEvent>> {
+        let events = read_log(&*self.store, session, after).await?;
+        Ok(events.into_iter().map(|(_, event)| event).collect())
     }
 
     /// Writes the end of the open turn, and before it everything that the log needs to
     /// be complete. After a crash this is the only thing that is left to do.
-    async fn finish(&self, session: &Session, outcome: TurnOutcome) -> Result<()> {
+    ///
+    /// When the turn is completed and an input waits, the same batch starts the next
+    /// turn with it, and that turn is returned. So no moment is without a turn, and a
+    /// process that dies in between leaves the input in neither place.
+    async fn finish(&self, session: &Arc<Session>, outcome: TurnOutcome) -> Result<Option<Turn>> {
         let _log = session.log.lock().await;
         let Some((turn, started)) = session.data().open_turn.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         let mut events = self.read_from(&session.id, started).await?;
         let known = events.len();
@@ -323,19 +392,45 @@ impl Service {
             SessionEvent::AssistantMessage { usage, .. } => Some(*usage),
             _ => None,
         });
+        let usage = usage.reduce(Usage::plus).unwrap_or_default();
+        let next = match outcome {
+            TurnOutcome::Completed => self.next_turn(session),
+            _ => None,
+        };
+        if next.is_none() {
+            // Nothing starts a turn for them. The user decides whether to send them again.
+            let waiting: Vec<_> = session.data().queue.iter().map(|w| w.id.clone()).collect();
+            events.extend(
+                waiting
+                    .into_iter()
+                    .map(|queued| SessionEvent::InputUnqueued {
+                        queued,
+                        reason: UnqueueReason::TurnStopped,
+                    }),
+            );
+        }
         events.push(SessionEvent::TurnEnded {
             turn,
             outcome,
-            usage: usage.reduce(Usage::plus).unwrap_or_default(),
+            usage,
+        });
+        let next = next.map(|(next, started)| {
+            events.extend(started);
+            next
         });
         // Who still waits for an answer gets an error: the user did not reject anything.
         let is_resolved = |state: &ApprovalState| matches!(state, ApprovalState::Resolved(_));
         session.data().approvals.retain(|_, s| is_resolved(s));
         self.append(session, &events[known..]).await?;
-        session.data().running = None;
-        session.busy.send_replace(false);
+        match &next {
+            Some(next) => self.turn_started(next),
+            None => {
+                session.data().running = None;
+                session.busy.send_replace(false);
+            }
+        }
         self.changed(&session.id);
-        Ok(())
+        Ok(next)
     }
 
     /// Ends the turns that were running when the last process died.
@@ -353,7 +448,7 @@ impl Service {
         }
     }
 
-    fn depth(&self, session: &Session) -> usize {
+    pub fn depth(&self, session: &Session) -> usize {
         let above = |parent: Arc<Session>| {
             let next = parent.parent.as_ref()?;
             self.session(&next.session).ok()
@@ -368,6 +463,7 @@ impl Service {
 /// A call that was cancelled can still send something for a moment.
 fn show(session: &Session, of_turn: &TurnId, of_reply: u32, event: LlmEvent) {
     let mut data = session.data();
+    let data = &mut *data;
     let Some(reply) = data
         .reply
         .as_mut()
@@ -375,27 +471,46 @@ fn show(session: &Session, of_turn: &TurnId, of_reply: u32, event: LlmEvent) {
     else {
         return;
     };
-    let (offset, text) = match event {
+    let (turn, reply_number) = (reply.turn.clone(), reply.reply);
+    let live = match event {
         LlmEvent::Text(text) => {
             let offset = reply.text.len() as u64;
             reply.text.push_str(&text);
-            (offset, text)
+            LiveEvent::AssistantDelta {
+                turn,
+                reply: reply_number,
+                attempt: reply.attempt,
+                offset,
+                text,
+            }
         }
-        LlmEvent::Retry { .. } => {
+        LlmEvent::Reasoning(text) => {
+            let offset = data.reasoned;
+            data.reasoned += text.len() as u64;
+            LiveEvent::ReasoningDelta {
+                turn,
+                reply: reply_number,
+                attempt: reply.attempt,
+                offset,
+                text,
+            }
+        }
+        // The clients drop what they have of the attempt before.
+        LlmEvent::Retry { error, wait } => {
             reply.attempt += 1;
             reply.text.clear();
-            // Tells the clients to drop the text of the attempt before.
-            (0, String::new())
+            data.reasoned = 0;
+            LiveEvent::Retrying {
+                turn,
+                reply: reply_number,
+                attempt: reply.attempt,
+                error,
+                wait_ms: wait.as_millis().try_into().unwrap_or(u64::MAX),
+            }
         }
     };
     // An error means that nobody watches.
-    let _ = session.live.send(LiveEvent::AssistantDelta {
-        turn: reply.turn.clone(),
-        reply: reply.reply,
-        attempt: reply.attempt,
-        offset,
-        text,
-    });
+    let _ = session.live.send(live);
 }
 
 /// The outcome of a turn whose process died.
@@ -415,7 +530,7 @@ fn text_in(block: &Block) -> Option<&str> {
 /// What the model sees of an event.
 fn message(event: &SessionEvent) -> Option<Message> {
     match event {
-        SessionEvent::UserMessage { input } => Some(Message::User {
+        SessionEvent::UserMessage { input, .. } => Some(Message::User {
             text: input.text.clone(),
         }),
         SessionEvent::AssistantMessage {
@@ -475,7 +590,7 @@ fn missing(
         .into_iter()
         .map(|id| SessionEvent::ApprovalResolved {
             approval: id.clone(),
-            answer: Answer::Reject,
+            answer: Answer::reject(),
         });
     let children = children
         .into_iter()

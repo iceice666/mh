@@ -46,6 +46,21 @@ pub struct Client {
     next: AtomicU64,
 }
 
+#[cfg(test)]
+impl Client {
+    /// A client at this address, and what the server sends to it.
+    pub fn at(peer: SocketAddr) -> (Self, mpsc::Receiver<String>) {
+        let (out, sent) = mpsc::channel(WAITING);
+        let client = Self {
+            peer,
+            out,
+            subs: Mutex::default(),
+            next: AtomicU64::new(0),
+        };
+        (client, sent)
+    }
+}
+
 impl Server {
     pub fn exports(&self, service: &str) -> bool {
         (service == AGENT_SERVICE && self.agent.is_some())

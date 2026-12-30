@@ -1,9 +1,13 @@
 //! The app loop for tests: without a display, on the thread of the test. The test reads
 //! the window and uses it like a screen reader does.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Modifiers, Role, TestAppContext, TestDispatcher, VisualTestContext};
+use gpui::{
+    Modifiers, MouseButton, Role, TestAppContext, TestDispatcher, VisualTestContext, point, px,
+    size,
+};
 use gpui_base::test_support::{ElementSnapshot, snapshots};
 use serde_json::Value;
 
@@ -11,6 +15,81 @@ use crate::{UiThread, ui_thread};
 
 /// How long a test waits for something that should happen.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// An app that draws into a picture with the GPU, without a window. A measurement of
+/// frames uses it. It must be made on the main thread.
+pub fn drawing_app() -> gpui::HeadlessAppContext {
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let renderer = || gpui_platform::current_headless_renderer();
+    let mut cx = gpui::HeadlessAppContext::with_platform(text_system, Arc::new(()), renderer);
+    cx.update(gpui_component::init);
+    cx
+}
+
+/// The app loop for pictures: the window of mh, drawn with the GPU into a file. Tests
+/// read what the window says. This is for a person who wants to see how it looks. It
+/// must be made on the main thread.
+pub struct Drawing {
+    cx: gpui::HeadlessAppContext,
+    pub ui: UiThread,
+}
+
+impl Default for Drawing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drawing {
+    pub fn new() -> Self {
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let renderer = || gpui_platform::current_headless_renderer();
+        let assets = Arc::new(gpui_kit_assets::AllAssets);
+        let mut cx = gpui::HeadlessAppContext::with_platform(text_system, assets, renderer);
+        // The threads of tokio wake the tasks of this one.
+        cx.allow_parking();
+        let (ui, app) = ui_thread();
+        cx.update(|cx| app.attach_to_test(cx));
+        let ui = ui.without_displays();
+        Self { cx, ui }
+    }
+
+    /// Runs the app loop until `is_done`, or panics when that takes too long.
+    pub fn until(&mut self, what: &str, mut is_done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        loop {
+            self.cx.run_until_parked();
+            if is_done() {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "no {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Runs the app loop for this long, for what has no end to wait for.
+    pub fn settle(&mut self, time: Duration) {
+        let start = Instant::now();
+        self.until("end of the wait", || start.elapsed() >= time);
+    }
+
+    /// Does something with the app, like a job from a plugin.
+    pub fn update<R>(&mut self, change: impl FnOnce(&mut gpui::App) -> R) -> R {
+        self.cx.update(change)
+    }
+
+    /// Draws the window and writes it as a PNG file.
+    pub fn picture(&mut self, file: &std::path::Path) -> anyhow::Result<()> {
+        let window = self.cx.update(|cx| cx.windows().pop());
+        let window = window.ok_or_else(|| anyhow::anyhow!("there is no window"))?;
+        self.cx.run_until_parked();
+        self.cx
+            .update_window(window, |_, window, cx| window.draw(cx).clear(cx))?;
+        let image = self.cx.capture_screenshot(window)?;
+        image.save(file)?;
+        Ok(())
+    }
+}
 
 pub struct Screen {
     cx: TestAppContext,
@@ -95,7 +174,7 @@ impl Screen {
         self.text().iter().any(|text| text.contains(part))
     }
 
-    /// Waits for a button or an input and clicks on it.
+    /// Waits for a button, an input or an item of a menu, and clicks on it.
     pub fn click(&mut self, label: &str) {
         let mut at = None;
         self.until(label, |screen| {
@@ -106,7 +185,17 @@ impl Screen {
                     window.draw(cx).clear(cx);
                     let mut all = snapshots(window).into_iter();
                     let is_it = |e: &ElementSnapshot| {
-                        let is_control = matches!(e.role(), Some(Role::Button | Role::TextInput));
+                        let controls = [
+                            Role::Button,
+                            Role::TextInput,
+                            Role::MultilineTextInput,
+                            Role::PasswordInput,
+                            Role::MenuItem,
+                            Role::MenuItemCheckBox,
+                            Role::Tab,
+                            Role::Switch,
+                        ];
+                        let is_control = e.role().is_some_and(|role| controls.contains(&role));
                         is_control && e.label() == Some(label) && e.visible()
                     };
                     all.find(is_it).map(|element| element.bounds().center())
@@ -118,6 +207,46 @@ impl Screen {
         let mut window = self.window().expect("the button is in a window");
         let at = at.expect("the button was found");
         window.simulate_click(at, Modifiers::none());
+    }
+
+    /// Presses the mouse at one place of the window and lets it go at another one, in
+    /// pixels from the top left corner.
+    pub fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let mut window = self.window().expect("a window");
+        window.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let at = |(x, y): (f32, f32)| point(px(x), px(y));
+        let none = Modifiers::none();
+        window.simulate_mouse_move(at(from), None, none);
+        window.simulate_mouse_down(at(from), MouseButton::Left, none);
+        // In two steps: a drag starts only after the mouse has moved a little.
+        let middle = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+        for step in [middle, to] {
+            window.simulate_mouse_move(at(step), MouseButton::Left, none);
+            window.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        }
+        window.simulate_mouse_up(at(to), MouseButton::Left, none);
+    }
+
+    /// Makes the window as large as this, in pixels.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        let window = self.window().expect("a window");
+        window.simulate_resize(size(px(width), px(height)));
+    }
+
+    /// The user goes to another program, or comes back.
+    pub fn set_in_front(&mut self, is_in_front: bool) {
+        let mut window = self.window().expect("a window");
+        match is_in_front {
+            true => window.update(|window, _| window.activate_window()),
+            false => window.deactivate_window(),
+        }
+        self.cx.run_until_parked();
     }
 
     /// Types into the element with the focus. The window only gets it when it is active.

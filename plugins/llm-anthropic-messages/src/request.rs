@@ -10,7 +10,9 @@ const MOST_TOKENS: u64 = 64_000;
 /// before it, instead of refusing the request. It is not the default, because it would
 /// hide our own mistakes.
 ///
-/// `thinking` is not sent otherwise: some models refuse each of its values.
+/// `thinking` is not sent to a model that is not known to reason: some models refuse
+/// each of its values. With it, the thinking comes as a text that a person can read.
+/// Without `display`, Claude sends only the signature.
 pub fn body(request: &ProtocolRequest, drop_thinking: bool) -> Value {
     let max_tokens = request.max_output.unwrap_or(MAX_TOKENS).min(MOST_TOKENS);
     let mut body = json!({
@@ -34,11 +36,15 @@ pub fn body(request: &ProtocolRequest, drop_thinking: bool) -> Value {
         };
         body["tools"] = request.tools.iter().map(tool).collect();
     }
+    if request.reasoning {
+        body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+        if let Some(effort) = &request.effort {
+            body["output_config"] = json!({"effort": effort});
+        }
+    }
     if drop_thinking {
-        body["thinking"] = json!({
-            "type": "adaptive",
-            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-        });
+        body["thinking"]["type"] = json!("adaptive");
+        body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
     }
     body
 }
@@ -94,7 +100,7 @@ fn block(block: &Block) -> Option<Value> {
         }
         // Exactly as it came, also when its text is empty. The settings can send the
         // same model over another protocol now, so it can be something else.
-        Block::Reasoning { data } => {
+        Block::Reasoning { data, .. } => {
             let kind = data["type"].as_str().unwrap_or_default();
             matches!(kind, "thinking" | "redacted_thinking").then(|| data.clone())
         }

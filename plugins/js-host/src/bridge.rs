@@ -13,7 +13,7 @@ use contract_agent::{AGENT_REGISTRY, AgentDef, ContextBuild};
 use contract_llm::{Message, ModelId};
 use contract_session::{AgentId, ToolCallId};
 use contract_tools::{
-    TOOL_REGISTRY, ToolAfter, ToolBefore, ToolCall, ToolCx, ToolDef, ToolFilter, ToolOutput,
+    Effect, TOOL_REGISTRY, ToolAfter, ToolBefore, ToolCall, ToolCx, ToolDef, ToolFilter, ToolOutput,
 };
 use contract_ui::{
     Action, ActionResult, Command, ContributionId, DataContribution, StatusItem, UI_REGISTRY,
@@ -22,8 +22,8 @@ use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 use js_engine::{Engine, Host, InvokeError, InvokeOpts, OnCall};
 use mh_core::{Context, Event, HandlerOpts, Intercept};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Shared;
@@ -66,8 +66,42 @@ struct Tool {
     name: String,
     description: String,
     parameters: Value,
-    side_effect: bool,
+    side_effect: SideEffect,
     run: String,
+}
+
+/// `sideEffect` of a tool: `true`, `false` or `"files"`.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(untagged)]
+enum SideEffect {
+    Any(bool),
+    Named(Named),
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Named {
+    Files,
+}
+
+impl From<SideEffect> for Effect {
+    fn from(effect: SideEffect) -> Self {
+        match effect {
+            SideEffect::Any(false) => Self::None,
+            SideEffect::Any(true) => Self::Any,
+            SideEffect::Named(Named::Files) => Self::Files,
+        }
+    }
+}
+
+impl From<Effect> for SideEffect {
+    fn from(effect: Effect) -> Self {
+        match effect {
+            Effect::None => Self::Any(false),
+            Effect::Any => Self::Any(true),
+            Effect::Files => Self::Named(Named::Files),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -85,6 +119,7 @@ struct Agent {
 enum Item {
     #[serde(rename_all = "camelCase")]
     Command {
+        name: Option<String>,
         title: String,
         shortcut: Option<String>,
     },
@@ -97,7 +132,12 @@ impl Item {
         // Each item has a function of its own, so the id says nothing.
         let action = Action::new("run");
         match self {
-            Self::Command { title, shortcut } => DataContribution::Command(Command {
+            Self::Command {
+                name,
+                title,
+                shortcut,
+            } => DataContribution::Command(Command {
+                name,
                 title,
                 shortcut,
                 action,
@@ -192,7 +232,7 @@ impl Bridge {
             name: tool.name,
             description: tool.description,
             parameters: tool.parameters,
-            side_effect: tool.side_effect,
+            effect: tool.side_effect.into(),
             run,
         };
         self.shared.tools.register(ctx, tool).map_err(text)
@@ -396,8 +436,10 @@ async fn tool_before(
     by: String,
 ) -> anyhow::Result<Intercept<ToolBefore>> {
     let args = tool_event!(event, {
-        "sideEffect": event.side_effect,
+        "sideEffect": SideEffect::from(event.effect),
         "approved": event.is_approved(),
+        "mode": event.mode,
+        "rules": event.rules,
     });
     let answer = function.call(args, InvokeOpts::default()).await?;
     let answer: Answer<ChangedCall> = serde_json::from_value(answer)?;

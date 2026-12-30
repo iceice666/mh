@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use contract_agent::{
-    AgentId, AgentRegistry, AgentService, Approvals, EventStream, RequestKey, SessionEvent,
-    SessionId, SessionItem, SessionOpts, TurnId, TurnOutcome, UserInput,
+    AgentError, AgentId, AgentRegistry, AgentService, Approvals, EventStream, Prompted, RequestKey,
+    SessionEvent, SessionId, SessionItem, SessionOpts, TurnId, TurnOutcome, UserInput, WhenBusy,
 };
-use contract_auth::AuthKind;
+use contract_auth::{AuthKind, ProviderId, Secret};
 use contract_llm::{
-    Block, Llm, LlmError, LlmEvent, LlmRequest, LlmSink, ModelId, ModelInfo, Origin, Reply,
-    StopReason, Usage,
+    Block, KeySource, Llm, LlmError, LlmErrorKind, LlmEvent, LlmRequest, LlmSink, ModelId,
+    ModelInfo, Origin, ProviderInfo, Reply, StopReason, Usage,
 };
 use contract_session::{SessionStore, ToolCallId};
 use contract_tools::ToolRegistry;
@@ -39,6 +39,12 @@ pub enum Step {
     CutInText(&'static str, &'static str),
     /// Streams each text that comes, and is done when the sender is gone.
     Slow(mpsc::UnboundedReceiver<String>),
+    /// Streams the reasoning and then the reply.
+    Think(&'static str, Vec<Block>),
+    /// Fails once with this error, tells the sink, and then gives the reply.
+    Retry(&'static str, Vec<Block>),
+    /// A reply of a model with a price: the call cost this many dollars.
+    Priced(Vec<Block>, f64),
 }
 
 pub fn text(text: &str) -> Block {
@@ -56,11 +62,18 @@ pub fn call(id: &str, name: &str, arguments: serde_json::Value) -> Block {
     }
 }
 
+/// A provider, and the key that it got. `None` took the key away.
+pub type SetKey = (String, Option<String>);
+
 #[derive(Clone, Default)]
 pub struct FakeLlm {
     pub steps: Arc<Mutex<VecDeque<Step>>>,
     pub requests: Arc<Mutex<Vec<LlmRequest>>>,
     pub no_default_model: bool,
+    /// What `models` returns.
+    pub models: Arc<Mutex<Vec<ModelInfo>>>,
+    /// The keys that were set, the newest last.
+    pub keys: Arc<Mutex<Vec<SetKey>>>,
 }
 
 impl FakeLlm {
@@ -82,8 +95,27 @@ impl Llm for FakeLlm {
         };
         self.requests.lock().unwrap().push(request);
         let step = self.steps.lock().unwrap().pop_front();
+        let mut cost = None;
         let (content, stop) = match step.expect("the script has another step") {
             Step::Reply(content) => (content, StopReason::Done),
+            Step::Priced(content, usd) => {
+                cost = Some(contract_llm::Cost { usd });
+                (content, StopReason::Done)
+            }
+            Step::Think(reasoning, content) => {
+                for part in reasoning.split_inclusive(' ') {
+                    sink.send(LlmEvent::Reasoning(part.into()));
+                }
+                (content, StopReason::Done)
+            }
+            Step::Retry(error, content) => {
+                sink.send(LlmEvent::Text("lost".into()));
+                sink.send(LlmEvent::Retry {
+                    error: error.into(),
+                    wait: Duration::from_millis(1500),
+                });
+                (content, StopReason::Done)
+            }
             Step::Cut(content, stop) => (content, stop),
             Step::Fail(error) => return Err(error),
             Step::CutInText(finished, rest) => {
@@ -138,17 +170,41 @@ impl Llm for FakeLlm {
             usage: Usage {
                 input: 10,
                 output: 1,
+                cost,
                 ..Usage::default()
             },
         })
     }
 
     async fn models(&self) -> Vec<ModelInfo> {
-        Vec::new()
+        self.models.lock().unwrap().clone()
     }
 
     fn default_model(&self) -> Option<ModelId> {
         (!self.no_default_model).then(|| "fake/default".parse().unwrap())
+    }
+
+    fn providers(&self) -> Vec<ProviderInfo> {
+        let has_key = matches!(self.keys.lock().unwrap().last(), Some((_, Some(_))));
+        vec![ProviderInfo {
+            id: ProviderId::new("fake"),
+            auth: AuthKind::ApiKey,
+            key: match has_key {
+                true => KeySource::File,
+                false => KeySource::None,
+            },
+        }]
+    }
+
+    async fn set_api_key(&self, provider: ProviderId, key: Option<Secret>) -> Result<(), LlmError> {
+        if provider.as_str() != "fake" {
+            let message = format!("the provider `{provider}` is not enabled");
+            return Err(LlmError::new(LlmErrorKind::Refused, message));
+        }
+        let key = key.map(|key| key.expose().to_string());
+        let mut keys = self.keys.lock().unwrap();
+        keys.push((provider.to_string(), key));
+        Ok(())
     }
 }
 
@@ -246,7 +302,7 @@ pub async fn app(dir: &Path, llm: FakeLlm, more: Vec<Arc<dyn Plugin>>) -> App {
         Arc::new(llm.clone()),
         Arc::new(tools_core::ToolsCore::new(paths.data.clone())),
         Arc::new(tool_fs::ToolFs::new(own.into())),
-        Arc::new(agent_default::AgentDefault::new(work)),
+        Arc::new(agent_default::AgentDefault::new(work, paths.data.clone())),
         probe,
     ];
     plugins.extend(more);
@@ -265,11 +321,33 @@ pub fn key(key: &str) -> RequestKey {
 }
 
 pub fn opts() -> SessionOpts {
-    SessionOpts {
-        agent: AgentId::new("default"),
-        model: None,
-        parent: None,
-        cwd: None,
+    SessionOpts::new(AgentId::new("default"))
+}
+
+/// `prompt` for a session that is expected to run no turn: it starts one.
+#[async_trait]
+pub trait PromptNow {
+    async fn prompt_now(
+        &self,
+        session: SessionId,
+        input: UserInput,
+        key: RequestKey,
+    ) -> Result<TurnId, AgentError>;
+}
+
+#[async_trait]
+impl PromptNow for dyn AgentService {
+    async fn prompt_now(
+        &self,
+        session: SessionId,
+        input: UserInput,
+        key: RequestKey,
+    ) -> Result<TurnId, AgentError> {
+        let prompted = self.prompt(session, input, key, WhenBusy::Reject).await?;
+        match prompted {
+            Prompted::Turn(turn) => Ok(turn),
+            Prompted::Queued(queued) => panic!("the input waits as {queued}"),
+        }
     }
 }
 
@@ -283,7 +361,17 @@ impl App {
     }
 
     pub async fn prompt(&self, session: &SessionId, name: &str) -> TurnId {
-        let prompt = self.agent.prompt(session.clone(), input(name), key(name));
+        let prompt = self
+            .agent
+            .prompt_now(session.clone(), input(name), key(name));
+        prompt.await.unwrap()
+    }
+
+    /// Sends an input to a session that runs a turn.
+    pub async fn queue(&self, session: &SessionId, name: &str, busy: WhenBusy) -> Prompted {
+        let prompt = self
+            .agent
+            .prompt(session.clone(), input(name), key(name), busy);
         prompt.await.unwrap()
     }
 
@@ -359,9 +447,22 @@ pub fn check_log(log: &[SessionEvent]) {
     let mut calls = Vec::new();
     let mut approvals = Vec::new();
     let mut children = Vec::new();
+    let mut waiting = Vec::new();
     let mut open = None;
     for event in log {
         match event {
+            SessionEvent::InputQueued { queued, .. } => {
+                assert!(open.is_some(), "an input waits without a turn");
+                waiting.push(queued);
+            }
+            SessionEvent::InputUnqueued { queued, .. }
+            | SessionEvent::UserMessage {
+                queued: Some(queued),
+                ..
+            } => {
+                let at = waiting.iter().position(|id| *id == queued);
+                waiting.remove(at.expect("the input waited"));
+            }
             SessionEvent::TurnStarted { turn, .. } => {
                 assert_eq!(open, None, "a turn starts in another one");
                 open = Some(turn);
@@ -391,8 +492,11 @@ pub fn check_log(log: &[SessionEvent]) {
             }
             SessionEvent::ChildSessionStarted { session, .. } => children.push(session),
             SessionEvent::ChildSessionEnded { session, .. } => children.retain(|c| *c != session),
-            SessionEvent::TurnEnded { turn, .. } => {
+            SessionEvent::TurnEnded { turn, outcome, .. } => {
                 assert_eq!(open.take(), Some(turn));
+                if *outcome != TurnOutcome::Completed {
+                    assert!(waiting.is_empty(), "inputs wait after a turn that stopped");
+                }
                 assert!(calls.is_empty(), "calls without a result: {calls:?}");
                 assert!(approvals.is_empty(), "requests without an answer");
                 assert!(children.is_empty(), "children without an end");
@@ -401,4 +505,5 @@ pub fn check_log(log: &[SessionEvent]) {
         }
     }
     assert_eq!(open, None, "the last turn has no end");
+    assert!(waiting.is_empty(), "inputs wait, and no turn runs");
 }

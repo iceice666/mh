@@ -47,6 +47,8 @@ ids! {
     /// The id that the model gave to a tool call. It goes back to the model unchanged.
     ToolCallId,
     ApprovalId,
+    /// An input that waits for the turn of its session to end.
+    QueuedId,
 }
 
 impl SessionId {
@@ -66,6 +68,13 @@ impl TurnId {
 impl ApprovalId {
     pub fn random() -> Self {
         Self(uuid::Uuid::new_v4().to_string())
+    }
+}
+
+impl QueuedId {
+    /// A new id. Ids made later sort later.
+    pub fn random() -> Self {
+        Self(uuid::Uuid::now_v7().to_string())
     }
 }
 
@@ -150,6 +159,10 @@ pub trait SessionStore: Send + Sync {
 
     /// All sessions that have an event.
     async fn heads(&self) -> Result<Vec<SessionHead>, StoreError>;
+
+    /// Removes the whole log of a session. A session without a log is not an error.
+    /// It cannot be undone.
+    async fn delete(&self, session: &SessionId) -> Result<(), StoreError>;
 
     /// The commits from now on, in their order. A commit is announced before its
     /// `append` returns.

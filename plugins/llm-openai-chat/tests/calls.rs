@@ -1,7 +1,8 @@
 //! Calls against a server in this process that sends recorded shapes.
 
 use contract_llm::{
-    Block, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason, ToolSpec,
+    Block, Effort, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason,
+    ToolSpec,
 };
 use contract_session::ToolCallId;
 use llm_openai_chat::LlmOpenaiChat;
@@ -62,21 +63,60 @@ async fn a_reply_is_put_together() {
         json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20,
             "prompt_tokens_details": {"cached_tokens": 60}}}),
     ]);
-    let (result, shown) = call(answer).await;
+    let (result, shown, thought) =
+        llm_testkit::call_all(LlmOpenaiChat, Protocol::OpenaiChat, answer).await;
     let reply = result.unwrap();
     assert_eq!(shown, "I'll read");
+    assert_eq!(thought, "Let me");
     assert_eq!(reply.stop, StopReason::Done);
     let u = reply.usage;
     assert_eq!((u.input, u.output, u.cache_read), (100, 20, 60));
     let expected = [
         Block::Reasoning {
             data: json!({"reasoning_content": "Let me", "reasoning_details": [{"n": 1}, {"n": 2}]}),
+            summary: "Let me".into(),
         },
         text("I'll read"),
         tool("a", "read_file", "{\"path\": 1"),
         tool("b", "list_dir", "{}"),
     ];
     assert_eq!(reply.content, expected);
+}
+
+/// Some gateways send the same reasoning in two fields. The user reads it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn reasoning_in_two_fields_is_shown_once() {
+    let answer = sse(&[
+        delta(json!({"reasoning": "Hm", "reasoning_content": "Hm"})),
+        delta(json!({"reasoning": ".", "reasoning_content": "."})),
+        delta(json!({"content": "ok"})),
+        finish("stop"),
+    ]);
+    let (result, _, thought) =
+        llm_testkit::call_all(LlmOpenaiChat, Protocol::OpenaiChat, answer).await;
+    assert_eq!(thought, "Hm.");
+    let expected = Block::Reasoning {
+        data: json!({"reasoning": "Hm.", "reasoning_content": "Hm."}),
+        summary: "Hm.".into(),
+    };
+    assert_eq!(result.unwrap().content, [expected, text("ok")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_effort_is_sent() {
+    let (runtime, run) = start(LlmOpenaiChat, Protocol::OpenaiChat).await;
+    let mut sent = Vec::new();
+    for effort in [None, Some("high")] {
+        let (url, server) = serve(sse(&[finish("stop")]), false).await;
+        let mut request = request(url);
+        request.reasoning = true;
+        request.effort = effort.map(|effort| Effort(effort.to_string()));
+        let result = run.call((request, LlmSink::new(|_| {}))).await;
+        result.unwrap().unwrap();
+        sent.push(server.await.unwrap().1["reasoning_effort"].clone());
+    }
+    assert_eq!(sent, [Value::Null, json!("high")]);
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -100,7 +140,10 @@ async fn the_history_is_sent_back() {
     let (runtime, run) = start(LlmOpenaiChat, Protocol::OpenaiChat).await;
     let (url, server) = serve(sse(&[finish("stop")]), false).await;
     let mut request = request(url);
-    let reasoning = |data| Block::Reasoning { data };
+    let reasoning = |data| Block::Reasoning {
+        data,
+        summary: "for the user only".into(),
+    };
     request.messages = vec![
         Message::User { text: "hi".into() },
         Message::Assistant {

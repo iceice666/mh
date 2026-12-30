@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use contract_session::ToolCallId;
-use contract_tools::{ToolCall, ToolCx, ToolDef, ToolOutput, ToolRegistry};
+use contract_tools::{Effect, ToolCall, ToolCx, ToolDef, ToolOutput, ToolRegistry};
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, join_all};
 use js_engine::{Engine, Host, InvokeError, InvokeOpts, Modules, OnCall, Program};
@@ -101,7 +101,7 @@ impl Plugin for PtcQuickjs {
                 "additionalProperties": false
             }),
             // What a script changes, it changes with the calls of other tools.
-            side_effect: false,
+            effect: Effect::None,
             run,
         };
         tools.register(&ctx, tool)?;

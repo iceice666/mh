@@ -3,6 +3,7 @@
 //! The specification is `plans/agent.md`.
 
 mod follow;
+mod rules;
 mod service;
 mod session;
 mod turn;
@@ -29,14 +30,16 @@ briefly what you did and what you did not check.";
 
 pub struct AgentDefault {
     default_cwd: Option<PathBuf>,
+    data_dir: PathBuf,
 }
 
 impl AgentDefault {
     /// `default_cwd` is for sessions that do not name a working directory. Without one,
-    /// they have to.
-    pub fn new(default_cwd: impl Into<Option<PathBuf>>) -> Self {
+    /// they have to. `data_dir` gets the rules that the user keeps for a directory.
+    pub fn new(default_cwd: impl Into<Option<PathBuf>>, data_dir: PathBuf) -> Self {
         Self {
             default_cwd: default_cwd.into(),
+            data_dir,
         }
     }
 }
@@ -61,7 +64,8 @@ impl Plugin for AgentDefault {
             let gone = gone.clone();
             async move { gone.cancel() }
         })?;
-        let service = Service::load(&ctx, self.default_cwd.clone(), gone).await?;
+        let (cwd, data_dir) = (self.default_cwd.clone(), self.data_dir.clone());
+        let service = Service::load(&ctx, cwd, data_dir, gone).await?;
         let service = Handle(service);
         service.repair().await;
         service.register(

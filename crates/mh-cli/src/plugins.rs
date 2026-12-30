@@ -32,6 +32,8 @@ pub struct Window {
     pub ui: ui_native_api::UiThread,
     /// Gets a message when the user closes the window.
     pub closed: tokio::sync::mpsc::UnboundedSender<()>,
+    /// Shows the notifications in place of the system. `None` is the system.
+    pub notifier: Option<Arc<dyn ui_shell::Notifier>>,
 }
 
 impl Host {
@@ -95,7 +97,7 @@ impl Table {
     pub fn built_in() -> Self {
         let mut table = Self::empty();
         table.add("agent-default", |host| {
-            agent_default::AgentDefault::new(host.cwd.clone())
+            agent_default::AgentDefault::new(host.cwd.clone(), host.paths.data.clone())
         });
         table.add("approval-default", |_| approval_default::ApprovalDefault);
         table.add_with("auth-siwc", |host, config| {
@@ -158,7 +160,12 @@ impl Table {
             config.parse::<NoSettings>()?;
             let window = host.window.clone();
             let window = window.ok_or_else(|| config.error("there is no window here"))?;
-            Ok(ui_shell::UiShellPlugin::new(window.ui, window.closed))
+            let (config, state) = (&host.paths.config, &host.paths.state);
+            let shell = ui_shell::UiShellPlugin::new(window.ui, window.closed, config, state);
+            Ok(match window.notifier {
+                Some(notifier) => shell.with_notifier(notifier),
+                None => shell,
+            })
         });
         self.add("ui-status", |_| ui_status::UiStatus);
     }

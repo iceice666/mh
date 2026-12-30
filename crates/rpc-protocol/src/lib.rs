@@ -14,7 +14,7 @@ pub use crate::token::TokenFile;
 
 /// Both sides must have the same one. A change of a contract that the other side cannot
 /// read needs a new version.
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 
 /// Headers of the upgrade to WebSocket. The client and the server send their version,
 /// and the server the names of its Services.

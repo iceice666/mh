@@ -11,6 +11,8 @@ pub struct Reader {
     /// The finished items by `output_index`. Two items can be open at the same time, so
     /// they can finish in another order.
     items: BTreeMap<u64, Block>,
+    /// Readable reasoning went to the sink already.
+    has_reasoned: bool,
 }
 
 impl Reader {
@@ -25,6 +27,21 @@ impl Reader {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
                     sink.send(LlmEvent::Text(text.to_string()));
+                }
+                return Ok(None);
+            }
+            // A summary, or the reasoning itself from a model that shows it. A reply
+            // can have many parts, and the item at the end joins them like this.
+            "response.reasoning_summary_part.added" | "response.reasoning_text.added"
+                if self.has_reasoned =>
+            {
+                sink.send(LlmEvent::Reasoning(PARTS.to_string()));
+                return Ok(None);
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(text) = event["delta"].as_str().filter(|text| !text.is_empty()) {
+                    self.has_reasoned = true;
+                    sink.send(LlmEvent::Reasoning(text.to_string()));
                 }
                 return Ok(None);
             }
@@ -53,6 +70,24 @@ impl Reader {
     }
 }
 
+/// Between two parts of the readable reasoning.
+const PARTS: &str = "\n\n";
+
+/// The readable text of a reasoning item: its summary, or its content when the model
+/// shows the reasoning itself.
+fn summary(item: &Value) -> String {
+    let texts = |field: &str| -> Vec<&str> {
+        let parts = item[field].as_array().into_iter().flatten();
+        let texts = parts.filter_map(|part| part["text"].as_str());
+        texts.filter(|text| !text.is_empty()).collect()
+    };
+    let summary = texts("summary");
+    match summary.is_empty() {
+        true => texts("content").join(PARTS),
+        false => summary.join(PARTS),
+    }
+}
+
 fn block(item: &Value) -> Option<Block> {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     match item["type"].as_str()? {
@@ -72,7 +107,10 @@ fn block(item: &Value) -> Option<Block> {
             name: text(&item["name"]),
             arguments: text(&item["arguments"]),
         }),
-        "reasoning" => Some(Block::Reasoning { data: item.clone() }),
+        "reasoning" => Some(Block::Reasoning {
+            data: item.clone(),
+            summary: summary(item),
+        }),
         kind => {
             tracing::warn!(kind, "the reply has an item of an unknown kind");
             None

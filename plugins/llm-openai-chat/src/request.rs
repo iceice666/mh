@@ -25,6 +25,9 @@ pub fn body(request: &ProtocolRequest) -> Value {
         };
         body["tools"] = request.tools.iter().map(tool).collect();
     }
+    if let Some(effort) = &request.effort {
+        body["reasoning_effort"] = json!(effort);
+    }
     body
 }
 
@@ -65,7 +68,7 @@ fn assistant(content: &[Block]) -> Option<Value> {
                 "type": "function",
                 "function": {"name": name, "arguments": arguments},
             })),
-            Block::Reasoning { data } => {
+            Block::Reasoning { data, .. } => {
                 for field in REASONING {
                     if let Some(value) = data.get(field) {
                         message[field] = value.clone();

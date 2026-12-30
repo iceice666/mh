@@ -1,14 +1,27 @@
-use contract_agent::{Answer, ApprovalId, SessionId};
+//! One entry of the conversation, as the user sees it.
+
+use contract_agent::{Answer, ApprovalId, Remember, Rule, RuleScope, SessionId};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::text::{TextView, TextViewState};
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 
-use crate::transcript::{Entry, Tool, ToolState};
+use crate::transcript::{
+    self, Entry, Footer, Kind, Sign, Tool, ToolState, diff_lines, duration, reads_headline, tokens,
+};
+
+/// The most lines of a change that a row shows.
+const MAX_DIFF: usize = 400;
+/// How many lines of its output a command shows while it runs.
+const TAIL: usize = 6;
 
 /// What the user did in a row.
 pub enum RowEvent {
@@ -24,21 +37,43 @@ pub struct Row {
     entry: Entry,
     /// The parsed text of the model.
     markdown: Option<Entity<TextViewState>>,
-    /// Shows the output of the tool.
+    /// Shows what a short row leaves out.
     is_open: bool,
     /// The user has answered this request.
     answered: Option<ApprovalId>,
+    /// How long a rule of the answer is kept.
+    scope: RuleScope,
+    /// What the model should do in place of a call that the user rejects.
+    note: Option<(Entity<InputState>, Subscription)>,
+    /// Gets the keys of a request: Enter allows it once, and Escape rejects it.
+    focus: FocusHandle,
+    /// The request should get the keys with the next frame.
+    wants_keys: bool,
 }
 
 impl EventEmitter<RowEvent> for Row {}
 
+fn is_asking(entry: &Entry) -> Option<&ApprovalId> {
+    match entry {
+        Entry::Tool(Tool {
+            state: ToolState::Asking { approval, .. },
+            ..
+        }) => Some(approval),
+        _ => None,
+    }
+}
+
 impl Row {
     pub fn new(entry: Entry, cx: &mut Context<Self>) -> Self {
         let mut row = Self {
-            entry: Entry::User(String::new()),
+            entry: Entry::Gone,
             markdown: None,
             is_open: false,
             answered: None,
+            scope: RuleScope::Session,
+            note: None,
+            focus: cx.focus_handle(),
+            wants_keys: false,
         };
         row.set(entry, cx);
         row
@@ -53,21 +88,254 @@ impl Row {
                 }
             }
         }
+        if is_asking(&entry).is_none() {
+            self.note = None;
+        }
         self.entry = entry;
         cx.notify();
     }
 
-    fn tool(&self, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether the row waits for an answer of the user.
+    pub fn asks(&self) -> bool {
+        is_asking(&self.entry).is_some_and(|approval| self.answered.as_ref() != Some(approval))
+    }
+
+    /// Lets the request take the keys, so that Enter and Escape answer it.
+    pub fn take_keys(&mut self, cx: &mut Context<Self>) {
+        self.wants_keys = true;
+        cx.notify();
+    }
+
+    fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.is_open = !self.is_open;
+        cx.emit(RowEvent::Resized);
+        cx.notify();
+    }
+
+    fn answer(&mut self, approval: ApprovalId, answer: Answer, cx: &mut Context<Self>) {
+        self.answered = Some(approval.clone());
+        cx.emit(RowEvent::Answer(approval, answer));
+        cx.notify();
+    }
+
+    /// The field for what the model should do in place of the call.
+    fn note_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.note {
+            return input.clone();
+        }
+        let hint = "Tell the model what to do in place of this";
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        let on_input = cx.subscribe(&input, |row: &mut Self, input, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = event
+                && let Some(approval) = is_asking(&row.entry).cloned()
+            {
+                let note = input.read(cx).value().trim().to_string();
+                let note = Some(note).filter(|note| !note.is_empty());
+                row.answer(approval, Answer::Reject { note }, cx);
+            }
+        });
+        self.note = Some((input.clone(), on_input));
+        input
+    }
+
+    /// A block of text in the fixed font, which scrolls when it is long.
+    fn block(&self, id: &'static str, text: &str, cx: &Context<Self>) -> AnyElement {
+        div()
+            .id(id)
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .child(SharedString::from(text.to_string()))
+            .into_any_element()
+    }
+
+    /// The lines that a change removes and adds.
+    fn diff(&self, old: &str, new: &str, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (added, removed, muted) = (theme.success, theme.danger, theme.muted_foreground);
+        let lines = diff_lines(old, new);
+        let more = lines.len().saturating_sub(MAX_DIFF);
+        let shown = lines.into_iter().take(MAX_DIFF).map(|(sign, text)| {
+            let (mark, color) = match sign {
+                Sign::Same => (" ", muted),
+                Sign::Added => ("+", added),
+                Sign::Removed => ("-", removed),
+            };
+            div()
+                .text_color(color)
+                .child(SharedString::from(format!("{mark} {text}")))
+        });
+        let rest = (more > 0).then(|| {
+            let line = div().text_color(muted);
+            line.child(format!("… and {more} more lines"))
+        });
+        v_flex()
+            .id("diff")
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .children(shown)
+            .children(rest)
+            .into_any_element()
+    }
+
+    /// What a call does, in the form that fits its tool.
+    fn body(&self, tool: &Tool, cx: &Context<Self>) -> AnyElement {
+        match (tool.kind(), tool.change()) {
+            (Kind::Edit, Some((old, new))) => self.diff(&old, &new, cx),
+            (Kind::Shell, _) => {
+                let command = tool.input["command"].as_str().unwrap_or_default();
+                self.block("command", &transcript::readable(command), cx)
+            }
+            (Kind::Script, _) => {
+                let code = tool.input["code"].as_str().unwrap_or_default();
+                self.block("code", &transcript::readable(code), cx)
+            }
+            _ => self.block("arguments", &tool.arguments, cx),
+        }
+    }
+
+    /// The question about a call, and the ways to answer it.
+    fn request(
+        &mut self,
+        tool: &Tool,
+        approval: &ApprovalId,
+        offers: &[Rule],
+        from: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let question = match (tool.kind(), tool.name.as_str()) {
+            (Kind::Shell, _) => "Run this command?",
+            (Kind::Edit, "write_file") => "Write this file?",
+            (Kind::Edit, _) => "Edit this file?",
+            (Kind::Script, _) => "Run this script?",
+            _ => "Allow this call?",
+        };
+        let is_sent = self.answered.as_ref() == Some(approval);
+        let answer = |answer: Answer| {
+            let approval = approval.clone();
+            cx.listener(move |row: &mut Self, _, _, cx| {
+                row.answer(approval.clone(), answer.clone(), cx);
+            })
+        };
+        let once = Button::new("approve").label("Allow once").primary().small();
+        let once = once.accessibility_label("Approve");
+        let deny = Button::new("reject").label("Deny").outline().small();
+        let deny = deny.accessibility_label("Reject");
+        let mut buttons = h_flex().gap_2().flex_wrap();
+        buttons = buttons.child(once.disabled(is_sent).on_click(answer(Answer::approve())));
+        for (at, rule) in offers.iter().enumerate() {
+            let what = match &rule.prefix {
+                Some(prefix) => format!("`{prefix}`"),
+                None => rule.tool.clone(),
+            };
+            let keep = Answer::Approve {
+                remember: Some(Remember {
+                    rule: rule.clone(),
+                    scope: self.scope,
+                }),
+            };
+            let button = Button::new(("always", at)).outline().small();
+            let button = button.label(format!("Always allow {what}"));
+            buttons = buttons.child(button.disabled(is_sent).on_click(answer(keep)));
+        }
+        buttons = buttons.child(deny.disabled(is_sent).on_click(answer(Answer::reject())));
+
+        // How long a rule is kept. Without a rule to keep, there is nothing to choose.
+        let scopes = (!offers.is_empty()).then(|| {
+            let choice = |id: &'static str, label: &'static str, scope: RuleScope| {
+                let choose = cx.listener(move |row: &mut Self, _, _, cx| {
+                    row.scope = scope;
+                    cx.notify();
+                });
+                let button = Button::new(id).label(label).ghost().xsmall();
+                button.selected(self.scope == scope).on_click(choose)
+            };
+            h_flex()
+                .gap_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Always means:")
+                .child(choice("for-session", "this session", RuleScope::Session))
+                .child(choice(
+                    "for-directory",
+                    "this directory",
+                    RuleScope::Directory,
+                ))
+        });
+        let note = self.note_field(window, cx);
+        let from = from.map(|from| {
+            let line = div().text_xs().text_color(cx.theme().muted_foreground);
+            line.child(format!("Called by {from}"))
+        });
+        v_flex()
+            .gap_2()
+            .child(div().font_weight(gpui::FontWeight::MEDIUM).child(question))
+            .children(from)
+            .child(self.body(tool, cx))
+            .child(buttons)
+            .children(scopes)
+            .child(
+                Input::new(&note)
+                    .small()
+                    .aria_label("What to do in place of this"),
+            )
+            .into_any_element()
+    }
+
+    fn tool(&mut self, tool: &Tool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, danger) = (theme.muted_foreground, theme.border, theme.danger);
-        let mono = theme.mono_font_family.clone();
-        let is_asking = matches!(tool.state, ToolState::Asking(_));
-        let state = state(&tool.state);
-        let toggle = cx.listener(|row: &mut Self, _, _, cx| {
-            row.is_open = !row.is_open;
-            cx.emit(RowEvent::Resized);
-            cx.notify();
-        });
+        let card = v_flex()
+            .gap_2()
+            .p_2()
+            .border_1()
+            .border_color(border)
+            .rounded_md()
+            .text_sm();
+        if let ToolState::Asking {
+            approval,
+            offers,
+            from,
+        } = &tool.state
+        {
+            let request = self.request(tool, approval, offers, from.as_deref(), window, cx);
+            let approval = approval.clone();
+            let keys = cx.listener(move |row: &mut Self, event: &KeyDownEvent, window, cx| {
+                // Only the keys of the question itself. Enter in the field for the note
+                // sends the note, and must not allow the call.
+                let is_here = row.focus.is_focused(window);
+                if !is_here || row.answered.is_some() || event.keystroke.modifiers.modified() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "enter" => row.answer(approval.clone(), Answer::approve(), cx),
+                    "escape" => row.answer(approval.clone(), Answer::reject(), cx),
+                    _ => {}
+                }
+            });
+            if std::mem::take(&mut self.wants_keys) {
+                window.focus(&self.focus, cx);
+            }
+            return card
+                .track_focus(&self.focus)
+                .on_key_down(keys)
+                .border_color(cx.theme().warning)
+                .child(request)
+                .into_any_element();
+        }
+
+        let toggle = cx.listener(|row: &mut Self, _, _, cx| row.toggle(cx));
+        let time = tool.seconds.map(duration);
+        let state = match (&tool.state, time) {
+            (ToolState::Done, Some(time)) => time,
+            (ToolState::Failed, Some(time)) => format!("failed after {time}"),
+            _ => tool.state_text().to_string(),
+        };
+        let mark = if tool.kind() == Kind::Shell { "$ " } else { "" };
         let head = h_flex()
             .id("head")
             .gap_2()
@@ -75,72 +343,143 @@ impl Row {
             .on_click(toggle)
             .child(
                 div()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(tool.name.clone()),
-            )
-            .child(
-                div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(muted)
-                    .child(tool_line(&tool.arguments)),
+                    .child(format!("{mark}{}", tool.headline())),
             )
             .child(match tool.state {
-                ToolState::Failed => div().text_color(danger).child(state),
-                _ => div().text_color(muted).child(state),
+                ToolState::Failed => div().flex_none().text_color(danger).child(state),
+                _ => div().flex_none().text_color(muted).child(state),
             });
-        let block = |id: &'static str, text: &str| {
-            div()
-                .id(id)
-                .max_h(px(320.))
-                .overflow_y_scroll()
-                .font_family(mono.clone())
-                .text_xs()
-                .child(SharedString::from(text.to_string()))
-        };
-        let mut card = v_flex()
-            .gap_2()
-            .p_2()
-            .border_1()
-            .border_color(border)
-            .rounded_md()
-            .text_sm()
-            .child(head);
-        // The user has to see the whole call before the decision.
-        if self.is_open || is_asking {
-            card = card.child(block("arguments", &tool.arguments));
-        }
-        if self.is_open && !tool.output.is_empty() {
-            card = card.child(block("output", &tool.output));
-        }
-        if let ToolState::Asking(approval) = &tool.state {
-            let is_sent = self.answered.as_ref() == Some(approval);
-            let answer = |answer: Answer| {
-                let approval = approval.clone();
-                cx.listener(move |row: &mut Self, _, _, cx| {
-                    row.answered = Some(approval.clone());
-                    cx.emit(RowEvent::Answer(approval.clone(), answer.clone()));
-                    cx.notify();
-                })
-            };
-            let approve = Button::new("approve").label("Approve").primary().small();
-            let reject = Button::new("reject").label("Reject").outline().small();
-            card = card.child(
-                h_flex()
-                    .gap_2()
-                    .child(approve.disabled(is_sent).on_click(answer(Answer::Approve)))
-                    .child(reject.disabled(is_sent).on_click(answer(Answer::Reject))),
-            );
+        let mut card = card.child(head);
+        let is_running = tool.state == ToolState::Running;
+        if self.is_open {
+            card = card.child(self.body(tool, cx));
+            if !tool.output.is_empty() {
+                card = card.child(self.block("output", &tool.output, cx));
+            }
+        } else if tool.kind() == Kind::Shell && is_running && !tool.output.is_empty() {
+            // What the command prints now.
+            card = card.child(self.block("tail", &tool.tail(TAIL), cx));
+        } else if tool.state == ToolState::Failed && !tool.output.is_empty() {
+            let first = tool.output.lines().next().unwrap_or_default().to_string();
+            card = card.child(div().truncate().text_color(danger).child(first));
         }
         card.into_any_element()
     }
+
+    /// Calls that only look: one line, which opens to one line for each.
+    fn reads(&self, tools: &[Tool], cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let toggle = cx.listener(|row: &mut Self, _, _, cx| row.toggle(cx));
+        let failed = tools
+            .iter()
+            .filter(|t| t.state == ToolState::Failed)
+            .count();
+        let is_running = tools.iter().any(|tool| tool.state == ToolState::Running);
+        let state = match (is_running, failed) {
+            (true, _) => Some(div().text_color(muted).child("running")),
+            (false, 0) => None,
+            (false, n) => Some(div().text_color(danger).child(format!("{n} failed"))),
+        };
+        let head = h_flex()
+            .id("head")
+            .gap_2()
+            .cursor_pointer()
+            .text_color(muted)
+            .on_click(toggle)
+            .child(div().min_w_0().truncate().child(reads_headline(tools)))
+            .children(state);
+        let each = (self.is_open && tools.len() > 1).then(|| {
+            let lines = tools.iter().map(|tool| {
+                let color = match tool.state {
+                    ToolState::Failed => danger,
+                    _ => muted,
+                };
+                let line = div().pl_3().truncate().text_color(color);
+                line.child(tool.headline())
+            });
+            v_flex().children(lines)
+        });
+        v_flex()
+            .text_sm()
+            .child(head)
+            .children(each)
+            .into_any_element()
+    }
+
+    fn thought(&self, text: &str, seconds: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let toggle = cx.listener(|row: &mut Self, _, _, cx| row.toggle(cx));
+        let head = thought_title(seconds);
+        // While it comes, the user reads along.
+        let is_shown = !text.is_empty() && (self.is_open || seconds.is_none());
+        v_flex()
+            .text_sm()
+            .text_color(muted)
+            .child(
+                div()
+                    .id("head")
+                    .when(!text.is_empty(), |head| {
+                        head.cursor_pointer().on_click(toggle)
+                    })
+                    .child(head),
+            )
+            .when(is_shown, |all| {
+                let body = div().pl_3().border_l_1().border_color(cx.theme().border);
+                all.child(body.child(SharedString::from(text.to_string())))
+            })
+            .into_any_element()
+    }
+
+    fn footer(&self, footer: &Footer, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let reply = footer.reply.clone();
+        let copy = (!reply.is_empty()).then(|| {
+            let copy = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                cx.write_to_clipboard(ClipboardItem::new_string(reply.clone()));
+            };
+            let button = Button::new("copy").label("Copy").ghost().xsmall();
+            button.accessibility_label("Copy the reply").on_click(copy)
+        });
+        let problem = footer.problem.clone().map(|problem| {
+            let color = if footer.is_error { danger } else { muted };
+            div().text_color(color).child(problem)
+        });
+        v_flex()
+            .text_xs()
+            .text_color(muted)
+            .children(problem)
+            .child(h_flex().gap_2().child(footer_line(footer)).children(copy))
+            .into_any_element()
+    }
 }
 
-/// The arguments on one line. The element cuts the end, but the text is measured before.
-fn tool_line(arguments: &str) -> String {
-    let words: Vec<&str> = arguments.split_whitespace().collect();
-    words.join(" ").chars().take(300).collect()
+fn thought_title(seconds: Option<u64>) -> String {
+    match seconds {
+        Some(seconds) => format!("Thought for {}", duration(seconds)),
+        None => "Thinking".to_string(),
+    }
+}
+
+/// What a turn took: the time, the tokens, and the cost when it is known.
+fn footer_line(footer: &Footer) -> String {
+    let usage = &footer.usage;
+    let mut parts = vec![
+        duration(footer.seconds),
+        format!("{} in", tokens(usage.input)),
+        format!("{} out", tokens(usage.output)),
+    ];
+    if usage.cache_read > 0 {
+        parts.insert(2, format!("{} cached", tokens(usage.cache_read)));
+    }
+    if let Some(cost) = usage.cost {
+        parts.push(format!("${:.3}", cost.usd));
+    }
+    parts.join(" \u{b7} ")
 }
 
 /// What a screen reader says.
@@ -148,49 +487,84 @@ fn label(entry: &Entry) -> (Role, String) {
     match entry {
         Entry::User(text) => (Role::Article, format!("You: {text}")),
         Entry::Assistant(text) => (Role::Article, format!("Answer: {text}")),
+        Entry::Thought { text, seconds } => (
+            Role::Note,
+            format!("{} {text}", thought_title(*seconds))
+                .trim()
+                .to_string(),
+        ),
         Entry::Tool(tool) => {
-            let state = state(&tool.state);
-            // The arguments only when there is something to decide.
-            let arguments = match tool.state {
-                ToolState::Asking(_) => tool.arguments.as_str(),
-                _ => "",
+            // The whole call only when there is something to decide.
+            let about = match tool.state {
+                ToolState::Asking { .. } => tool.arguments.clone(),
+                _ => tool.headline(),
             };
-            let label = format!("Tool {}, {state} {arguments}", tool.name);
+            let label = format!("Tool {}, {} {about}", tool.name, tool.state_text());
             (Role::Group, label)
         }
+        Entry::Reads(tools) => (Role::Group, reads_headline(tools)),
         Entry::Child { agent, .. } => (Role::Group, format!("Session of {agent}")),
-        Entry::Note { text, .. } => (Role::Note, text.clone()),
-    }
-}
-
-fn state(state: &ToolState) -> &'static str {
-    match state {
-        ToolState::Running => "running",
-        ToolState::Asking(_) => "waits for you",
-        ToolState::Done => "done",
-        ToolState::Failed => "failed",
+        Entry::Retry { error, wait_ms } => {
+            let wait = duration(wait_ms.div_ceil(1000));
+            (
+                Role::Status,
+                format!("The model call failed: {error}. Trying again in {wait}"),
+            )
+        }
+        Entry::Divider(text) => (Role::Note, text.clone()),
+        Entry::Footer(footer) => {
+            let what = match (&footer.problem, footer.is_error) {
+                (None, _) => "The turn is done".to_string(),
+                (Some(problem), true) => format!("The turn failed. {problem}"),
+                (Some(problem), false) => format!("The turn was cancelled. {problem}"),
+            };
+            (Role::Note, format!("{what}. {}", footer_line(footer)))
+        }
+        Entry::Gone => (Role::Note, String::new()),
     }
 }
 
 impl Render for Row {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (role, label) = label(&self.entry);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entry = self.entry.clone();
+        if entry == Entry::Gone {
+            return div().id("row");
+        }
+        let (role, label) = label(&entry);
         let row = div().id("row").role(role).aria_label(label);
-        let row = row.w_full().px_4();
-        match &self.entry {
-            Entry::User(text) => row.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    .child(SharedString::from(text.clone())),
-            ),
+        let row = row.w_full().px_4().py_1();
+        match &entry {
+            Entry::User(text) => {
+                let said = text.clone();
+                let copy = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(said.clone()));
+                };
+                let button = Button::new("copy").label("Copy").ghost().xsmall();
+                let button = button.accessibility_label("Copy the message");
+                row.child(
+                    h_flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .p_3()
+                                .rounded_md()
+                                .bg(cx.theme().muted)
+                                .child(SharedString::from(text.clone())),
+                        )
+                        .child(button.on_click(copy)),
+                )
+            }
             Entry::Assistant(_) => row.children(
                 self.markdown
                     .as_ref()
                     .map(|s| TextView::new(s).selectable(true)),
             ),
-            Entry::Tool(tool) => row.child(self.tool(&tool.clone(), cx)),
+            Entry::Thought { text, seconds } => row.child(self.thought(text, *seconds, cx)),
+            Entry::Tool(tool) => row.child(self.tool(tool, window, cx)),
+            Entry::Reads(tools) => row.child(self.reads(tools, cx)),
             Entry::Child {
                 session,
                 agent,
@@ -208,15 +582,26 @@ impl Render for Row {
                         .on_click(show),
                 )
             }
-            Entry::Note { text, is_error } => {
-                let color = match is_error {
-                    true => cx.theme().danger,
-                    false => cx.theme().muted_foreground,
-                };
-                row.text_sm()
-                    .text_color(color)
-                    .child(SharedString::from(text.clone()))
+            Entry::Retry { error, wait_ms } => {
+                let wait = duration(wait_ms.div_ceil(1000));
+                let line = format!("The model call failed: {error}. Trying again in {wait}.");
+                row.text_sm().text_color(cx.theme().warning).child(line)
             }
+            Entry::Divider(text) => {
+                let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+                let rule = || div().flex_1().h(px(1.)).bg(border);
+                row.child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(rule())
+                        .child(SharedString::from(text.clone()))
+                        .child(rule()),
+                )
+            }
+            Entry::Footer(footer) => row.child(self.footer(footer, cx)),
+            Entry::Gone => row,
         }
     }
 }

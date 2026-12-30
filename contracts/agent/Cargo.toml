@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+contract-auth.workspace = true
 contract-llm.workspace = true
 contract-session.workspace = true
 contract-tools.workspace = true

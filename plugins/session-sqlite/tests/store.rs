@@ -86,6 +86,33 @@ async fn the_log_is_numbered_per_session_and_survives_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_session_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (SessionId::new("a"), SessionId::new("b"));
+    let (runtime, store) = open(dir.path()).await;
+    store.append(&a, events(&["x", "y"])).await.unwrap();
+    store.append(&b, events(&["x"])).await.unwrap();
+    store.delete(&a).await.unwrap();
+    // Twice, and for a session that never was, is not an error.
+    store.delete(&a).await.unwrap();
+    store.delete(&SessionId::new("none")).await.unwrap();
+    drop(store);
+    runtime.shutdown().await;
+
+    // Also after a restart.
+    let (runtime, store) = open(dir.path()).await;
+    assert!(store.read(&a, 0, 9).await.unwrap().is_empty());
+    assert_eq!(store.read(&b, 0, 9).await.unwrap().len(), 1);
+    let heads = store.heads().await.unwrap();
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].session, b);
+    assert_eq!(store.read_kinds(&["x", "y"]).await.unwrap().len(), 1);
+    assert_eq!(store.read_first("x").await.unwrap().len(), 1);
+    drop(store);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_data_directory_has_one_user() {
     let dir = tempfile::tempdir().unwrap();
     let (first, store) = open(dir.path()).await;

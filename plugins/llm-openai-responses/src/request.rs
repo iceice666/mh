@@ -13,6 +13,13 @@ pub fn body(request: &ProtocolRequest) -> Value {
     if !request.system.is_empty() {
         body["instructions"] = json!(request.system);
     }
+    // A model that does not reason refuses this field.
+    if request.reasoning {
+        body["reasoning"] = json!({"summary": "auto"});
+        if let Some(effort) = &request.effort {
+            body["reasoning"]["effort"] = json!(effort);
+        }
+    }
     if !request.tools.is_empty() {
         let tool = |tool: &contract_llm::ToolSpec| {
             json!({
@@ -86,8 +93,8 @@ fn item(block: &Block) -> Option<Value> {
             "arguments": arguments,
         }),
         // The settings can send the same model over another protocol now.
-        Block::Reasoning { data } if data["type"] != "reasoning" => return None,
-        Block::Reasoning { data } => {
+        Block::Reasoning { data, .. } if data["type"] != "reasoning" => return None,
+        Block::Reasoning { data, .. } => {
             // The id names an item that the provider did not keep.
             let mut item = data.clone();
             if let Some(item) = item.as_object_mut() {

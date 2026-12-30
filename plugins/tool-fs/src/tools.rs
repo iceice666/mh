@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
 
-use contract_tools::{ToolCall, ToolCx, ToolDef, ToolOutput};
+use contract_tools::{Effect, ToolCall, ToolCx, ToolDef, ToolOutput};
 use mh_core::Context;
 use rustix::fs::{Dir, FileType};
 use serde::Deserialize;
@@ -31,7 +31,7 @@ pub fn all(ctx: &Context, confine: &Arc<Confine>) -> Vec<ToolDef> {
                 "limit": {"type": "integer", "minimum": 1, "description": "The most lines to read. The default is all."},
             }),
             &["path"],
-            false,
+            Effect::None,
             read_file,
         ),
         tool(
@@ -41,7 +41,7 @@ pub fn all(ctx: &Context, confine: &Arc<Confine>) -> Vec<ToolDef> {
             "Lists a directory. Directories end with `/`, symlinks with `@`.",
             json!({"path": {"type": "string", "description": "The path, relative to the working directory. The default is the working directory."}}),
             &[],
-            false,
+            Effect::None,
             list_dir,
         ),
         tool(
@@ -54,7 +54,7 @@ pub fn all(ctx: &Context, confine: &Arc<Confine>) -> Vec<ToolDef> {
                 "content": {"type": "string"},
             }),
             &["path", "content"],
-            true,
+            Effect::Files,
             write_file,
         ),
         tool(
@@ -68,7 +68,7 @@ pub fn all(ctx: &Context, confine: &Arc<Confine>) -> Vec<ToolDef> {
                 "new": {"type": "string"},
             }),
             &["path", "old", "new"],
-            true,
+            Effect::Files,
             edit_file,
         ),
     ]
@@ -83,7 +83,7 @@ fn tool<A: DeserializeOwned + Send + 'static>(
     description: &str,
     properties: Value,
     required: &[&str],
-    side_effect: bool,
+    effect: Effect,
     run: fn(&Confine, A, &ToolCx) -> io::Result<String>,
 ) -> ToolDef {
     let confine = confine.clone();
@@ -96,7 +96,7 @@ fn tool<A: DeserializeOwned + Send + 'static>(
             "required": required,
             "additionalProperties": false,
         }),
-        side_effect,
+        effect,
         run: ctx.callback(move |(call, cx): (ToolCall, ToolCx)| {
             let confine = confine.clone();
             async move {
@@ -257,7 +257,7 @@ fn replace(file: &mut File, content: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use contract_session::{AgentId, SessionId, TurnId};
-    use contract_tools::{ProgressSink, ToolFilter};
+    use contract_tools::{Policy, ProgressSink, ToolFilter};
     use mh_core::CancellationToken;
 
     use super::*;
@@ -281,6 +281,7 @@ mod tests {
             cancel: CancellationToken::new(),
             progress: ProgressSink::new(|_| {}),
             parent: None,
+            policy: Policy::default(),
         };
         let read = |path: &str, offset, limit| {
             let args = ReadFile {

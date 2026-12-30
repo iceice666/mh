@@ -1,40 +1,135 @@
 //! The window. It shows the views of the other plugins, their commands and their status
 //! items, also those from the side of the agent.
 
+mod alert;
 mod commands;
+mod files;
+mod layout;
+mod settings;
 mod window;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use contract_session::SessionId;
 use contract_ui::{
-    Action, Contribution, ContributionId, DataContribution, OnAction, Slot, UiError, UiFeed,
-    UiShell,
+    Action, Alert, Command, Contribution, ContributionId, DataContribution, Insert, OnAction,
+    Prefs, Slot, UiError, UiFeed, UiShell,
 };
 use futures_util::StreamExt as _;
 use gpui::App;
 use mh_core::{Context, Manifest, Plugin, async_trait};
-use tokio::sync::{mpsc, oneshot, watch};
-use ui_native_api::{UiThread, ViewFactory, ViewHost};
+use serde_json::{Map, Value};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
+use ui_native_api::{UiThread, ViewFactory, ViewHost, ViewInfo};
 use uuid::Uuid;
 
+pub use crate::alert::{Clicked, Notifier};
 use crate::commands::Side;
+use crate::files::Files;
 
 /// Before the feed is asked for again.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// How long the state of the window waits for more changes before it is written.
+const WRITE_AFTER: Duration = Duration::from_secs(1);
+
+/// The key in `window.json` for the session that the user looked at.
+const SESSION: &str = "shell.session";
+
+/// How many things for the input a slow conversation can be behind.
+const INSERTS: usize = 64;
+
 pub struct UiShellPlugin {
     ui: UiThread,
     closed: mpsc::UnboundedSender<()>,
+    files: Files,
+    notifier: Arc<dyn Notifier>,
 }
 
 impl UiShellPlugin {
     /// `closed` gets a message when the user closes the window. The host should stop
-    /// then.
-    pub fn new(ui: UiThread, closed: mpsc::UnboundedSender<()>) -> Self {
-        Self { ui, closed }
+    /// then. `config` has `window.toml`, and `state` gets `window.json`.
+    pub fn new(
+        ui: UiThread,
+        closed: mpsc::UnboundedSender<()>,
+        config: &Path,
+        state: &Path,
+    ) -> Self {
+        Self {
+            ui,
+            closed,
+            files: Files::new(config, state),
+            notifier: Arc::new(alert::System::default()),
+        }
+    }
+
+    /// Shows the notifications in another way than the system does, for a test.
+    pub fn with_notifier(mut self, notifier: Arc<dyn Notifier>) -> Self {
+        self.notifier = notifier;
+        self
+    }
+}
+
+/// What the window and the plugins on tokio both use.
+pub(crate) struct Shared {
+    pub ui: UiThread,
+    files: Files,
+    state: Mutex<Map<String, Value>>,
+    /// The state has to be written.
+    dirty: Notify,
+    pub prefs: watch::Sender<Prefs>,
+    /// What is wrong with `window.toml`, for the user.
+    pub problem: Option<String>,
+    pub session: watch::Sender<Option<SessionId>>,
+    inserts: broadcast::Sender<(Option<SessionId>, Insert)>,
+    pub notifier: Arc<dyn Notifier>,
+}
+
+impl Shared {
+    pub fn state(&self, key: &str) -> Option<Value> {
+        lock(&self.state).get(key).cloned()
+    }
+
+    pub fn set_state(&self, key: &str, value: Value) {
+        let mut state = lock(&self.state);
+        if state.get(key) != Some(&value) {
+            state.insert(key.to_string(), value);
+            self.dirty.notify_one();
+        }
+    }
+
+    /// Changes the settings for everybody who watches, and writes the file.
+    pub fn set_prefs(&self, prefs: Prefs) {
+        let is_new = self.prefs.send_if_modified(|old| {
+            let is_new = *old != prefs;
+            *old = prefs.clone();
+            is_new
+        });
+        if is_new && let Err(error) = self.files.write_prefs(&prefs) {
+            let file = self.files.prefs.display().to_string();
+            tracing::warn!(file, %error, "cannot write the settings of the window");
+        }
+    }
+
+    fn write_state(&self) {
+        let state = lock(&self.state).clone();
+        if let Err(error) = self.files.write_state(&state) {
+            let file = self.files.state.display().to_string();
+            tracing::warn!(file, %error, "cannot write the state of the window");
+        }
+    }
+}
+
+/// Writes the state a moment after it changed, so that a drag is one write.
+async fn keep_state(shared: Arc<Shared>) {
+    loop {
+        shared.dirty.notified().await;
+        tokio::time::sleep(WRITE_AFTER).await;
+        let writer = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || writer.write_state()).await;
     }
 }
 
@@ -63,8 +158,34 @@ impl Plugin for UiShellPlugin {
         })?;
         ui.connect().await?;
 
+        let files = self.files.clone();
+        let read = move || (files.read_prefs(), files.read_state());
+        let ((prefs, problem), state) = tokio::task::spawn_blocking(read).await?;
+        // The session of the last time, if the user wants to go on there.
+        let last = state.get(SESSION).cloned();
+        let last = last.and_then(|id| serde_json::from_value::<SessionId>(id).ok());
+        let last = last.filter(|_| prefs.general.restore_session);
+        let shared = Arc::new(Shared {
+            ui: ui.clone(),
+            files: self.files.clone(),
+            state: Mutex::new(state),
+            dirty: Notify::new(),
+            prefs: watch::Sender::new(prefs),
+            problem,
+            session: watch::Sender::new(last),
+            inserts: broadcast::Sender::new(INSERTS),
+            notifier: self.notifier.clone(),
+        });
+        // What changed in the last second is written when the plugin stops.
+        ctx.effect({
+            let shared = shared.clone();
+            async move {
+                let _ = tokio::task::spawn_blocking(move || shared.write_state()).await;
+            }
+        })?;
+        ctx.spawn(keep_state(shared.clone()))?;
+
         let (invoke, invoked) = mpsc::unbounded_channel();
-        let session = watch::Sender::new(None);
         let (released, is_released) = oneshot::channel();
         ctx.effect({
             let ui = ui.clone();
@@ -75,15 +196,16 @@ impl Plugin for UiShellPlugin {
                 let _ = ui.run(|_| ()).await;
             }
         })?;
-        let (closed, current) = (self.closed.clone(), session.subscribe());
-        let open = |cx: &mut App| window::open(invoke, current, closed, released, cx);
+        let (closed, for_window) = (self.closed.clone(), shared.clone());
+        let open = |cx: &mut App| window::open(invoke, for_window, closed, released, cx);
         ui.run_task(open).await??;
 
         let host = Arc::new(Host {
             ui,
-            session,
+            shared,
             actions: Arc::default(),
         });
+        host.add_own(&ctx)?;
         ctx.spawn(run_actions(
             ctx.clone(),
             host.clone(),
@@ -164,7 +286,7 @@ async fn run_actions(
 /// main thread.
 struct Host {
     ui: UiThread,
-    session: watch::Sender<Option<SessionId>>,
+    shared: Arc<Shared>,
     actions: Arc<Mutex<HashMap<ContributionId, OnAction>>>,
 }
 
@@ -183,6 +305,45 @@ fn plugin(ctx: &Context) -> String {
 }
 
 impl Host {
+    /// The commands and the settings pages of the window itself.
+    fn add_own(&self, ctx: &Context) -> anyhow::Result<()> {
+        let keys = ["secondary-b", "secondary-alt-b", "secondary-j"];
+        for (slot, keys) in layout::PANES.into_iter().zip(keys) {
+            let command = Command {
+                name: Some(format!("shell.toggle_{}", layout::name(slot))),
+                title: format!("Show or hide the {}", layout::title(slot)),
+                shortcut: Some(keys.to_string()),
+                action: Action::new("toggle"),
+            };
+            let ui = self.ui.clone();
+            let toggle = ctx.callback(move |_: Action| {
+                ui.send(move |cx| window::update(cx, |shell, _, cx| shell.toggle(slot, cx)));
+                async { Ok(None) }
+            });
+            self.contribute(ctx, DataContribution::Command(command), toggle)?;
+        }
+        let command = Command {
+            name: Some("shell.settings".to_string()),
+            title: "Open the settings".to_string(),
+            shortcut: Some("secondary-,".to_string()),
+            action: Action::new("settings"),
+        };
+        let ui = self.ui.clone();
+        let open = ctx.callback(move |_: Action| {
+            ui.send(|cx| {
+                window::update(cx, |shell, window, cx| {
+                    shell.open_settings(None, window, cx)
+                });
+            });
+            async { Ok(None) }
+        });
+        self.contribute(ctx, DataContribution::Command(command), open)?;
+        for (info, page) in settings::pages(&self.shared) {
+            self.add_view(ctx, Slot::Settings, info, page)?;
+        }
+        Ok(())
+    }
+
     async fn run(&self, id: &ContributionId, action: Action) -> Result<Option<String>, UiError> {
         let on_action = lock(&self.actions).get(id).cloned();
         let result = on_action.ok_or(UiError::NotFound)?.call(action).await;
@@ -246,11 +407,51 @@ impl UiShell for Host {
     }
 
     fn session(&self) -> watch::Receiver<Option<SessionId>> {
-        self.session.subscribe()
+        self.shared.session.subscribe()
     }
 
     fn show_session(&self, session: Option<SessionId>) {
-        self.session.send_replace(session);
+        let id = serde_json::to_value(&session).unwrap_or_default();
+        self.shared.set_state(SESSION, id);
+        self.shared.session.send_replace(session);
+    }
+
+    fn reveal(&self, name: &str) {
+        let name = name.to_string();
+        self.ui.send(move |cx| {
+            window::update(cx, |shell, window, cx| shell.reveal(&name, window, cx));
+        });
+    }
+
+    fn insert(&self, session: Option<SessionId>, item: Insert) {
+        // An error means that no conversation listens.
+        let _ = self.shared.inserts.send((session, item));
+    }
+
+    fn inserts(&self) -> broadcast::Receiver<(Option<SessionId>, Insert)> {
+        self.shared.inserts.subscribe()
+    }
+
+    fn prefs(&self) -> watch::Receiver<Prefs> {
+        self.shared.prefs.subscribe()
+    }
+
+    fn set_prefs(&self, prefs: Prefs) {
+        self.shared.set_prefs(prefs);
+    }
+
+    fn state(&self, key: &str) -> Option<Value> {
+        self.shared.state(key)
+    }
+
+    fn set_state(&self, key: &str, value: Value) {
+        self.shared.set_state(key, value);
+    }
+
+    fn alert(&self, alert: Alert) {
+        self.ui.send(move |cx| {
+            window::update(cx, |shell, window, cx| shell.alert(alert, window, cx));
+        });
     }
 }
 
@@ -259,6 +460,7 @@ impl ViewHost for Host {
         &self,
         ctx: &Context,
         slot: Slot,
+        info: ViewInfo,
         view: ViewFactory,
     ) -> mh_core::Result<ContributionId> {
         let id = new_id();
@@ -267,7 +469,7 @@ impl ViewHost for Host {
         self.ui.send(move |cx| {
             window::update(cx, |shell, window, cx| {
                 let view = view.build(released, window, cx);
-                shell.add_view(new, plugin, slot, view, cx);
+                shell.add_view(new, plugin, slot, info, view, cx);
             });
         });
         let undo = ctx.effect({

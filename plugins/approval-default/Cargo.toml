@@ -14,3 +14,7 @@ async-trait.workspace = true
 contract-agent.workspace = true
 contract-tools.workspace = true
 mh-core.workspace = true
+
+[dev-dependencies]
+contract-session.workspace = true
+serde_json.workspace = true

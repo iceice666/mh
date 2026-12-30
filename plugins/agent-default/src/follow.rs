@@ -36,6 +36,8 @@ struct Events {
     /// Waits until the events before it are out.
     held: Option<LiveEvent>,
     done: Done,
+    /// The session was deleted, and the subscriber knows it.
+    has_ended: bool,
 }
 
 /// How far the log has been read. What is live about anything before that is old.
@@ -95,7 +97,9 @@ impl Done {
 
     fn has(&self, live: &LiveEvent) -> bool {
         match live {
-            LiveEvent::AssistantDelta { turn, reply, .. } => self.has_reply(turn, *reply),
+            LiveEvent::AssistantDelta { turn, reply, .. }
+            | LiveEvent::ReasoningDelta { turn, reply, .. }
+            | LiveEvent::Retrying { turn, reply, .. } => self.has_reply(turn, *reply),
             LiveEvent::ToolProgress { turn, call, .. } => {
                 self.has_turn(turn) || self.calls.contains(call)
             }
@@ -120,6 +124,7 @@ pub fn events(service: &Service, session: Arc<Session>, after: Seq) -> EventStre
         snapshot: Some(snapshot),
         held: None,
         done: Done::default(),
+        has_ended: false,
     };
     stream::unfold(events, |mut events| async move {
         let item = events.next().await?;
@@ -137,6 +142,14 @@ fn join_live(session: &Session) -> (broadcast::Receiver<LiveEvent>, Option<Reply
 impl Events {
     async fn next(&mut self) -> Option<SessionItem> {
         loop {
+            if self.has_ended {
+                return None;
+            }
+            // Nothing of a deleted session is of use, also what was read already.
+            if self.session.deleted.is_cancelled() {
+                self.has_ended = true;
+                return Some(SessionItem::Reset);
+            }
             if let Some(item) = self.ready.pop_front() {
                 return Some(item);
             }
@@ -176,6 +189,8 @@ impl Events {
                     Err(RecvError::Closed) => return None,
                 },
                 () = self.gone.cancelled() => return None,
+                // The top of the loop says so.
+                () = self.session.deleted.cancelled() => {}
             }
         }
     }
@@ -207,11 +222,12 @@ impl Events {
         };
         self.behind = page.len() == PAGE as usize;
         for stored in page {
-            let seq = stored.seq;
+            let (seq, at) = (stored.seq, stored.at);
             self.seq = seq;
             if let Some(event) = decode(stored) {
                 self.done.take(&event);
-                self.ready.push_back(SessionItem::Durable { seq, event });
+                self.ready
+                    .push_back(SessionItem::Durable { seq, at, event });
             }
         }
         Some(())
@@ -277,10 +293,13 @@ impl List {
                 change = self.changes.try_recv();
             }
             if self.ready.is_empty() {
-                let sessions = changed
-                    .iter()
-                    .filter_map(|id| self.service.session(id).ok());
-                let items = sessions.map(|s| SessionListItem::Session(self.service.info(&s)));
+                let items = changed
+                    .into_iter()
+                    .map(|id| match self.service.session(&id) {
+                        Ok(session) => SessionListItem::Session(self.service.info(&session)),
+                        // Only a deleted session is not there any more.
+                        Err(_) => SessionListItem::Removed(id),
+                    });
                 self.ready = items.collect();
             }
         }

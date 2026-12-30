@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use contract_auth::{AuthError, AuthKind, Credentials, ProviderId, Secret};
 use contract_llm::{
-    Block, Llm, LlmError, LlmErrorKind, LlmEvent, LlmProtocols, LlmRequest, LlmSink, Message,
-    Origin, Protocol, ProtocolReply, ProtocolRequest, Reply, StopReason, Usage,
+    Block, Effort, KeySource, Llm, LlmError, LlmErrorKind, LlmEvent, LlmProtocols, LlmRequest,
+    LlmSink, Message, Origin, Protocol, ProtocolReply, ProtocolRequest, Reply, StopReason, Usage,
 };
 use contract_session::SessionId;
 use llm_core::LlmCore;
@@ -89,7 +89,7 @@ impl Plugin for Tokens {
 }
 
 struct Setup {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     runtime: Runtime,
     script: Arc<Mutex<Script>>,
     llm: Arc<dyn Llm>,
@@ -106,6 +106,7 @@ headers = { X-Extra = "1" }
 session_header = "x-session"
 [plugin.llm-core.provider.p.models]
 m = { protocol = "openai-responses", context_window = 5 }
+priced = { protocol = "openai-responses", efforts = ["low", "max"], price = { input = 2.0, output = 10.0, cache_read = 0.5 } }
 chat = { protocol = "openai-chat" }
 claude-b = { protocol = "openai-responses" }
 [plugin.llm-core.provider.p.models."org/m"]
@@ -142,7 +143,7 @@ async fn setup_with(profile: &str, steps: Vec<Step>, tokens: Option<Tokens>) -> 
     runtime.start().await.unwrap();
     let llm = script.lock().unwrap().llm.clone().expect("the plugins run");
     Setup {
-        _dir: dir,
+        dir,
         runtime,
         script,
         llm,
@@ -155,6 +156,15 @@ impl Setup {
         model: &str,
         messages: Vec<Message>,
     ) -> (Result<Reply, LlmError>, Vec<LlmEvent>) {
+        self.call_with(model, messages, None).await
+    }
+
+    async fn call_with(
+        &self,
+        model: &str,
+        messages: Vec<Message>,
+        effort: Option<&str>,
+    ) -> (Result<Reply, LlmError>, Vec<LlmEvent>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let seen = events.clone();
         let request = LlmRequest {
@@ -163,6 +173,7 @@ impl Setup {
             system: "sys".into(),
             messages,
             tools: Vec::new(),
+            effort: effort.map(|effort| Effort(effort.to_string())),
         };
         let sink = LlmSink::new(move |event| seen.lock().unwrap().push(event));
         let result = self.llm.call(request, sink).await;
@@ -189,7 +200,7 @@ fn temporary(retry_after: Option<u64>) -> Step {
 fn retries(events: &[LlmEvent]) -> Vec<u64> {
     let wait = |event: &LlmEvent| match event {
         LlmEvent::Retry { wait, .. } => Some(wait.as_secs()),
-        LlmEvent::Text(_) => None,
+        LlmEvent::Text(_) | LlmEvent::Reasoning(_) => None,
     };
     events.iter().filter_map(wait).collect()
 }
@@ -244,7 +255,94 @@ async fn the_protocol_gets_what_the_provider_table_says() {
     }
     let models = s.llm.models().await;
     let window = models.iter().find(|m| m.id.model == "m").unwrap();
-    assert_eq!((models.len(), window.context_window), (4, Some(5)));
+    assert_eq!((models.len(), window.context_window), (5, Some(5)));
+    assert!(window.efforts.is_empty());
+    let priced = models.iter().find(|m| m.id.model == "priced").unwrap();
+    assert_eq!(priced.efforts, ["low", "max"].map(|e| Effort(e.into())));
+    s.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_effort_goes_only_to_a_model_that_lists_it() {
+    let s = setup((0..5).map(|_| Ok(reply())).collect()).await;
+    let mut sent = Vec::new();
+    for (model, effort) in [
+        ("p/priced", Some("max")),
+        ("p/priced", Some("medium")),
+        ("p/priced", None),
+        // Nothing says which levels these two have.
+        ("p/m", Some("max")),
+        ("p/org/m", Some("max")),
+    ] {
+        s.call_with(model, vec![], effort).await.0.unwrap();
+        let request = s.script.lock().unwrap().requests.remove(0);
+        sent.push(request.effort.map(|effort| effort.0));
+    }
+    assert_eq!(sent, [Some("max".to_string()), None, None, None, None]);
+    s.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_call_has_a_cost_when_the_model_has_a_price() {
+    let used = || ProtocolReply {
+        usage: Usage {
+            input: 1_000_000,
+            output: 100_000,
+            cache_read: 400_000,
+            cache_write: 0,
+            cost: None,
+        },
+        ..reply()
+    };
+    let s = setup(vec![Ok(used()), Ok(used())]).await;
+    let usage = s.call("p/priced", vec![]).await.0.unwrap().usage;
+    // 600,000 fresh tokens, 400,000 from the cache and 100,000 written.
+    let expected = 0.6 * 2.0 + 0.4 * 0.5 + 0.1 * 10.0;
+    assert!((usage.cost.unwrap().usd - expected).abs() < 1e-9);
+    assert_eq!(usage.input, 1_000_000);
+    let usage = s.call("p/m", vec![]).await.0.unwrap().usage;
+    assert_eq!(usage.cost, None);
+    s.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_key_can_be_set_and_removed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let s = setup(vec![Ok(reply()), Ok(reply())]).await;
+    let p = || ProviderId::new("p");
+    let source = || s.llm.providers()[0].key;
+    let file = s.dir.path().join("keys/p");
+    assert_eq!(s.llm.providers()[0].id, p());
+    assert_eq!(s.llm.providers()[0].auth, AuthKind::ApiKey);
+    assert_eq!(source(), KeySource::File);
+
+    // The next call has the new key.
+    s.call("p/m", vec![]).await.0.unwrap();
+    let new = Secret::new(" another-key\n");
+    s.llm.set_api_key(p(), Some(new)).await.unwrap();
+    s.call("p/m", vec![]).await.0.unwrap();
+    let requests = std::mem::take(&mut s.script.lock().unwrap().requests);
+    let keys: Vec<&str> = requests.iter().map(|r| r.secret.expose()).collect();
+    assert_eq!(keys, ["the-key", "another-key"]);
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let names = std::fs::read_dir(s.dir.path().join("keys")).unwrap();
+    assert_eq!(names.count(), 1, "nothing is left of the write");
+
+    s.llm.set_api_key(p(), None).await.unwrap();
+    assert!(!file.exists());
+    assert_eq!(source(), KeySource::None);
+    // Twice is not an error.
+    s.llm.set_api_key(p(), None).await.unwrap();
+    let error = s.call("p/m", vec![]).await.0.unwrap_err();
+    assert_eq!(error.kind, LlmErrorKind::Auth);
+
+    for (provider, key) in [("q", Some("k")), ("p", Some("  "))] {
+        let key = key.map(Secret::new);
+        let error = s.llm.set_api_key(ProviderId::new(provider), key).await;
+        assert_eq!(error.unwrap_err().kind, LlmErrorKind::Refused);
+    }
     s.runtime.shutdown().await;
 }
 
@@ -257,7 +355,10 @@ async fn reasoning_goes_back_only_to_its_origin() {
             auth,
         }),
         content: vec![
-            Block::Reasoning { data: json!(model) },
+            Block::Reasoning {
+                data: json!(model),
+                summary: String::new(),
+            },
             Block::Text {
                 text: "t".into(),
                 phase: None,
@@ -291,7 +392,10 @@ async fn the_claude_models_of_a_provider_share_their_reasoning() {
             model: model.parse().unwrap(),
             auth: AuthKind::ApiKey,
         }),
-        content: vec![Block::Reasoning { data: json!(1) }],
+        content: vec![Block::Reasoning {
+            data: json!(1),
+            summary: String::new(),
+        }],
     };
     let history = vec![from("p/claude-a"), from("q/claude-a"), from("p/m")];
     let kept = async |model: &str| {
@@ -341,6 +445,11 @@ async fn sign_in_with_chatgpt() {
     let request = s.script.lock().unwrap().requests.remove(0);
     assert_eq!(request.auth, AuthKind::Siwc);
     assert_eq!(request.secret.expose(), "one");
+    // A sign-in has no key to set.
+    let info = &s.llm.providers()[0];
+    assert_eq!((info.auth, info.key), (AuthKind::Siwc, KeySource::None));
+    let error = s.llm.set_api_key(provider(), Some(Secret::new("k"))).await;
+    assert_eq!(error.unwrap_err().kind, LlmErrorKind::Refused);
 
     // A plan that is used up is `Refused`.
     give(Ok("two"));

@@ -3,6 +3,7 @@
 //! The protocols are plugins of their own. They register in [`LlmProtocols`].
 
 mod catalog;
+mod price;
 mod provider;
 mod service;
 

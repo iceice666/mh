@@ -4,7 +4,9 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{App, FakeLlm, Step, app, call, check_log, find, key, opts, plugin, soon, text};
+use common::{
+    App, FakeLlm, PromptNow, Step, app, call, check_log, find, key, opts, plugin, soon, text,
+};
 use contract_agent::{
     Answer, ApprovalId, ContextBuild, LiveEvent, Message, SessionEvent, SessionId, SessionItem,
     SessionListItem, SessionState, TurnId, TurnOutcome, UserInput,
@@ -37,7 +39,10 @@ async fn a_task_with_several_tools() {
     let llm = FakeLlm::default();
     llm.push([
         Step::Reply(vec![
-            Block::Reasoning { data: json!("r") },
+            Block::Reasoning {
+                data: json!("r"),
+                summary: String::new(),
+            },
             text("I look."),
             call("1", "list_dir", json!({"path": null})),
         ]),
@@ -267,7 +272,7 @@ async fn a_subscription_has_no_gap() {
     let mut live = Vec::new();
     loop {
         match soon(early.next()).await.unwrap() {
-            SessionItem::Durable { seq, event } => {
+            SessionItem::Durable { seq, event, .. } => {
                 durable.push(seq);
                 if matches!(event, SessionEvent::TurnEnded { .. }) {
                     break;
@@ -325,13 +330,21 @@ async fn a_retry_starts_the_text_again() {
                 text,
                 ..
             }) if of_turn == turn => Some((attempt, offset, text)),
+            // The clients drop the text of the attempt before, and can say why.
+            SessionItem::Live(LiveEvent::Retrying {
+                turn: of_turn,
+                attempt,
+                error,
+                wait_ms,
+                ..
+            }) if of_turn == turn => Some((attempt, wait_ms, format!("retrying: {error}"))),
             _ => None,
         });
         deltas.push(delta.await);
     }
     let expected = [
         (0, 0, "lost"),
-        (1, 0, ""),
+        (1, 0, "retrying: busy"),
         (1, 0, "the "),
         (1, 4, "real "),
         (1, 9, "one"),
@@ -398,7 +411,10 @@ async fn arguments_that_the_log_could_not_take() {
     let nested = |depth| (0..depth).fold(json!(1), |inner, _| json!([inner]));
     // The log takes arguments as text. Reasoning goes in as it is.
     let deep = call("1", "list_dir", json!({"path": nested(100)}));
-    let reasoning = Block::Reasoning { data: nested(110) };
+    let reasoning = Block::Reasoning {
+        data: nested(110),
+        summary: String::new(),
+    };
     a.llm
         .push([Step::Reply(vec![deep]), Step::Reply(vec![reasoning])]);
     let turn = a.prompt(&session, "go").await;
@@ -507,6 +523,7 @@ async fn an_interrupted_turn_is_ended_at_the_next_start() {
     let events = [
         SessionEvent::UserMessage {
             input: UserInput { text: "x".into() },
+            queued: None,
         },
         SessionEvent::TurnStarted {
             turn: turn.clone(),
@@ -547,6 +564,7 @@ async fn one_broken_session_does_not_stop_the_others() {
     let started = [
         SessionEvent::UserMessage {
             input: UserInput { text: "x".into() },
+            queued: None,
         },
         SessionEvent::TurnStarted {
             turn: TurnId::new("dead"),
@@ -565,7 +583,7 @@ async fn one_broken_session_does_not_stop_the_others() {
     llm.push([Step::Reply(vec![text("ok")])]);
     let b = app(dir.path(), llm, vec![]).await;
     let input = UserInput { text: "y".into() };
-    let prompt = b.agent.prompt(session, input, key("y")).await;
+    let prompt = b.agent.prompt_now(session, input, key("y")).await;
     let error = prompt.unwrap_err().to_string();
     assert!(error.contains("could not be ended"), "{error}");
     let other = b.session("fine").await;
@@ -611,7 +629,7 @@ fn write_b() -> Step {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_call_runs() {
-    for (answer, runs) in [(Answer::Approve, true), (Answer::Reject, false)] {
+    for (answer, runs) in [(Answer::approve(), true), (Answer::reject(), false)] {
         let dir = tempfile::tempdir().unwrap();
         let llm = FakeLlm::default();
         llm.push([write_b(), Step::Reply(vec![text("ok")])]);
@@ -655,7 +673,7 @@ async fn a_call_that_changes_after_the_approval_does_not_run() {
     let session = a.session("s").await;
     let turn = a.prompt(&session, "go").await;
     let id = asked(&a, &session).await;
-    let answer = a.agent.respond(session.clone(), id, Answer::Approve);
+    let answer = a.agent.respond(session.clone(), id, Answer::approve());
     answer.await.unwrap();
     assert_eq!(a.ended(&session, &turn).await, TurnOutcome::Completed);
     let result = results(&a.log(&session).await).remove(0);

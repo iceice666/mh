@@ -1,7 +1,8 @@
 //! Calls against a server in this process that sends recorded shapes.
 
 use contract_llm::{
-    Block, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason, ToolSpec,
+    Block, Effort, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason,
+    ToolSpec,
 };
 use contract_session::{SessionId, ToolCallId};
 use llm_anthropic_messages::LlmAnthropicMessages;
@@ -86,15 +87,81 @@ async fn a_reply_is_put_together() {
     let expected = [
         Block::Reasoning {
             data: json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+            summary: String::new(),
         },
         Block::Reasoning {
             data: json!({"type": "redacted_thinking", "data": "x"}),
+            summary: String::new(),
         },
         text("I'll read"),
         tool("a", "read_file", "{\"path\": 1}"),
         tool("b", "list_dir", "{}"),
     ];
     assert_eq!(reply.content, expected);
+}
+
+/// The shape that Claude sends with `display: summarized`, see `plans/milestones.md`,
+/// "推理的強度和摘要的結果".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_thinking_can_be_read() {
+    let start = |index, block| json!({"type": "content_block_start", "index": index, "content_block": block});
+    let delta =
+        |index, delta| json!({"type": "content_block_delta", "index": index, "delta": delta});
+    let thinking = || json!({"type": "thinking", "thinking": "", "signature": ""});
+    let mut events = vec![
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}),
+        start(0, thinking()),
+        delta(
+            0,
+            json!({"type": "thinking_delta", "thinking": "The user "}),
+        ),
+        delta(0, json!({"type": "thinking_delta", "thinking": "asks."})),
+        delta(0, json!({"type": "signature_delta", "signature": "s1"})),
+        json!({"type": "content_block_stop", "index": 0}),
+        start(1, json!({"type": "text", "text": ""})),
+        delta(1, json!({"type": "text_delta", "text": "Hi"})),
+        start(2, thinking()),
+        delta(2, json!({"type": "thinking_delta", "thinking": "Again."})),
+    ];
+    events.extend(end("end_turn"));
+    let answer = sse(&events);
+    let (result, shown, thought) =
+        llm_testkit::call_all(LlmAnthropicMessages, Protocol::AnthropicMessages, answer).await;
+    assert_eq!(shown, "Hi");
+    assert_eq!(thought, "The user asks.\n\nAgain.");
+    let summaries: Vec<String> = result
+        .unwrap()
+        .content
+        .into_iter()
+        .filter_map(|block| match block {
+            Block::Reasoning { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(summaries, ["The user asks.", "Again."]);
+}
+
+/// Only a model that is known to reason gets `thinking`, and only with a level
+/// `output_config`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_effort_is_sent() {
+    let (runtime, run) = start(LlmAnthropicMessages, Protocol::AnthropicMessages).await;
+    let mut bodies = Vec::new();
+    for (reasoning, effort) in [(false, Some("high")), (true, None), (true, Some("high"))] {
+        let (url, server) = serve(sse(&end("end_turn")), false).await;
+        let mut request = request(url);
+        request.reasoning = reasoning;
+        request.effort = effort.map(|effort| Effort(effort.to_string()));
+        let sent = run.call((request, LlmSink::new(|_| {}))).await;
+        sent.unwrap().unwrap();
+        let (_, body) = server.await.unwrap();
+        bodies.push((body["thinking"].clone(), body["output_config"].clone()));
+    }
+    let thinking = json!({"type": "adaptive", "display": "summarized"});
+    assert_eq!(bodies[0], (Value::Null, Value::Null));
+    assert_eq!(bodies[1], (thinking.clone(), Value::Null));
+    assert_eq!(bodies[2], (thinking, json!({"effort": "high"})));
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -115,6 +182,7 @@ async fn the_history_is_sent_back() {
             content: vec![
                 Block::Reasoning {
                     data: thinking.clone(),
+                    summary: "for the user only".into(),
                 },
                 // The API refuses a text without anything in it.
                 text("\n\n"),
@@ -129,6 +197,7 @@ async fn the_history_is_sent_back() {
             origin: None,
             content: vec![Block::Reasoning {
                 data: json!({"reasoning": "r"}),
+                summary: String::new(),
             }],
         },
         Message::User { text: "go".into() },

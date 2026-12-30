@@ -1,15 +1,22 @@
-//! The command that signs in with ChatGPT, for the machine with the agent.
+//! The command that signs in with ChatGPT, for the machine with the agent, and the
+//! settings page for the models and the accounts.
 //!
 //! The browser is always on this machine. In the profile `remote`, `AuthService` is the
 //! one of the server, so the credentials go there and are never in a file here.
 
+mod page;
+
 use std::sync::Arc;
 
+use contract_agent::AgentService;
 use contract_auth::AuthService;
-use contract_ui::{Action, ActionResult, Command, DataContribution, UiShell};
+use contract_ui::{Action, ActionResult, Command, DataContribution, Slot, UiShell};
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use siwc::Siwc;
 use tokio::sync::Mutex;
+use ui_native_api::{ViewFactory, ViewHost, ViewInfo};
+
+use crate::page::Accounts;
 
 pub struct UiAuth {
     siwc: Siwc,
@@ -21,7 +28,7 @@ impl UiAuth {
     }
 }
 
-struct SignIn {
+pub(crate) struct SignIn {
     siwc: Siwc,
     auth: Arc<dyn AuthService>,
     shell: Arc<dyn UiShell>,
@@ -33,8 +40,10 @@ struct SignIn {
 impl Plugin for UiAuth {
     fn manifest(&self) -> Manifest {
         Manifest::new("ui-auth")
+            .requires::<dyn AgentService>()
             .requires::<dyn AuthService>()
             .requires::<dyn UiShell>()
+            .requires::<dyn ViewHost>()
     }
 
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
@@ -45,11 +54,23 @@ impl Plugin for UiAuth {
             shell: shell.clone(),
             running: Mutex::new(()),
         });
+        let agent = ctx.require::<dyn AgentService>()?;
+        let (plugin, auth, to, with) = (
+            ctx.clone(),
+            sign_in.auth.clone(),
+            shell.clone(),
+            sign_in.clone(),
+        );
+        let page = ViewFactory::new(move |_, cx| Accounts::new(plugin, agent, auth, to, with, cx));
+        let info = ViewInfo::new("settings.accounts", "Models and accounts").in_group("Agent");
+        ctx.require::<dyn ViewHost>()?
+            .add_view(&ctx, Slot::Settings, info, page)?;
         let on_action = ctx.callback(move |_: Action| {
             let sign_in = sign_in.clone();
             async move { sign_in.run().await }
         });
         let command = Command {
+            name: Some("auth.sign_in".into()),
             title: "Sign in with ChatGPT".into(),
             shortcut: None,
             action: Action::new("sign-in"),
@@ -60,7 +81,7 @@ impl Plugin for UiAuth {
 }
 
 impl SignIn {
-    async fn run(&self) -> ActionResult {
+    pub(crate) async fn run(&self) -> ActionResult {
         let Ok(_running) = self.running.try_lock() else {
             return Err("a sign-in is already waiting for the browser".into());
         };

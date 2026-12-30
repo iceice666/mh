@@ -67,8 +67,12 @@ declare module "mh" {
     description: string;
     /** A JSON Schema. mh does not check the arguments against it. */
     parameters: { [key: string]: Json };
-    /** Whether a call changes something, and so needs an approval. The default is `true`. */
-    sideEffect?: boolean;
+    /**
+     * Whether a call changes something, and so needs an approval. `"files"` is for a tool
+     * that changes only files below the working directory of the session: the user can
+     * allow all such calls at once. The default is `true`.
+     */
+    sideEffect?: boolean | "files";
     /**
      * The model gets a string as it is, and everything else as JSON. When this throws, the
      * model gets the message as an error.
@@ -109,6 +113,11 @@ declare module "mh" {
   }
 
   export interface Command {
+    /**
+     * A name that stays the same, like `my-plugin.count`. With it, the user can give the
+     * command another shortcut in the settings of the window.
+     */
+    name?: string;
     title: string;
     /** Like `secondary-shift-l`. `secondary` is Command on macOS and Ctrl elsewhere. */
     shortcut?: string;
@@ -154,9 +163,20 @@ declare module "mh" {
   }
 
   export interface ToolBefore extends ToolEvent {
-    readonly sideEffect: boolean;
+    readonly sideEffect: boolean | "files";
     /** Whether an earlier handler approved the call as it is now. */
     readonly approved: boolean;
+    /** How much the user of the session wants to be asked. */
+    readonly mode: "ask" | "accept_edits" | "full" | "plan";
+    /** The calls that the user allowed for this session and for its directory. */
+    readonly rules: readonly Rule[];
+  }
+
+  /** Allows the calls of a tool. */
+  export interface Rule {
+    tool: string;
+    /** Only for `shell`: the command begins with these words. */
+    prefix?: string;
   }
 
   export interface ToolAfter extends ToolEvent {

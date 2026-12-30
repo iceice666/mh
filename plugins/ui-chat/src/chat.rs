@@ -1,32 +1,57 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use contract_agent::{AgentError, AgentService, Answer, ModelId, SessionId, SessionItem};
-use contract_ui::UiShell;
+use contract_agent::{
+    AgentError, AgentService, Answer, Effort, Mode, ModelId, ModelInfo, QueueKind, RequestKey,
+    SessionId, SessionItem, UnqueueReason, WhenBusy,
+};
+use contract_ui::{Insert, Prefs, UiShell, WhileBusy};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, prelude::FluentBuilder as _,
+    Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Enter, InputEvent, Textarea, TextareaState};
+use gpui_component::input::{
+    Enter, InputEvent, MoveDown, MoveUp, Position, Textarea, TextareaState,
+};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use mh_core::Context as Plugin;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use ui_native_api::{Followed, follow, on_runtime};
 
+use crate::choice::{Choice, Choices};
 use crate::directory::{Directory, Done};
 use crate::row::{Row, RowEvent};
-use crate::send::{Prompt, respond};
-use crate::transcript::{Change, Transcript, readable};
+use crate::send::{Prompt, Start, respond};
+use crate::transcript::{Change, Returned, Transcript, Waiting, readable, tokens};
 
 /// How many events are applied before the next frame.
 const BATCH: usize = 512;
 
+/// The key of the drafts in the state of the window.
+const DRAFTS: &str = "chat.drafts";
+/// The name of a new session in the drafts.
+const NEW: &str = "";
+
 type Items = mpsc::Receiver<Followed<SessionItem, AgentError>>;
+
+/// What the user has typed and not sent, for each session.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Drafts(HashMap<String, String>);
+
+/// What follows when an input that this window took out of the queue is out.
+enum After {
+    /// The text goes back to the input.
+    Edit,
+    /// It is sent again in the other way.
+    Resend(WhenBusy),
+}
 
 pub struct Chat {
     plugin: Plugin,
@@ -45,16 +70,38 @@ pub struct Chat {
     is_sending: bool,
     /// Why something did not work.
     error: Option<String>,
-    models: Vec<ModelId>,
-    /// The model for a new session.
-    new_model: Option<ModelId>,
+    models: Vec<ModelInfo>,
+    /// What a new session starts with.
+    choices: Choices,
+    choice: Choice,
+    prefs: Prefs,
+    /// The keys of the inputs that this window sent, and that can wait in a queue.
+    mine: HashSet<RequestKey>,
+    after: HashMap<RequestKey, After>,
+    /// The message of before that the input shows: its place in what was sent, and
+    /// the text, to see that the user did not change it.
+    recalled: Option<(usize, String)>,
     /// The working directory for a new session.
     directory: Entity<Directory>,
     /// Reads the events of the session. It ends when it is replaced.
     _follow: Option<Task<()>>,
-    _switch: Task<()>,
+    _tasks: [Task<()>; 4],
     _models: Task<()>,
     _inputs: [Subscription; 2],
+}
+
+/// The place after the last character of a text. A text that the window puts into the
+/// input is something to go on with, so the cursor belongs there.
+fn end_of(text: &str) -> Position {
+    let line = text.matches('\n').count() as u32;
+    let last = text.rsplit('\n').next().unwrap_or_default();
+    Position::new(line, last.encode_utf16().count() as u32)
+}
+
+fn draft_name(session: &Option<SessionId>) -> String {
+    session
+        .as_ref()
+        .map_or(NEW.to_string(), |id| id.to_string())
 }
 
 impl Chat {
@@ -62,6 +109,7 @@ impl Chat {
         plugin: Plugin,
         agent: Arc<dyn AgentService>,
         shell: Arc<dyn UiShell>,
+        choices: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -73,10 +121,15 @@ impl Chat {
             input
         });
         input.update(cx, |input, cx| input.focus(window, cx));
-        let on_input = cx.subscribe_in(&input, window, |chat, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                chat.send(window, cx);
+        let on_input = cx.subscribe_in(&input, window, |chat, _, event, window, cx| match event {
+            InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } => {
+                chat.submit(*secondary, window, cx);
             }
+            InputEvent::Change => chat.keep_draft(cx),
+            _ => {}
         });
         let directory = {
             let (plugin, agent) = (plugin.clone(), agent.clone());
@@ -98,26 +151,101 @@ impl Chat {
                 }
             }
         });
+        let mut prefs = shell.prefs();
+        let follow_prefs = cx.spawn(async move |chat, cx| {
+            loop {
+                let now = prefs.borrow_and_update().clone();
+                let set = chat.update(cx, |chat: &mut Self, cx| {
+                    chat.prefs = now;
+                    cx.notify();
+                });
+                if set.is_err() || prefs.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut chosen = choices.watch();
+        let follow_choice = cx.spawn(async move |chat, cx| {
+            loop {
+                let now = chosen.borrow_and_update().clone();
+                let set = chat.update(cx, |chat: &mut Self, cx| {
+                    chat.choice = now;
+                    cx.notify();
+                });
+                if set.is_err() || chosen.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        // What other plugins of the window give to the input.
+        let mut inserts = shell.inserts();
+        let take_inserts = cx.spawn_in(window, async move |chat, cx| {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                let (session, item) = match inserts.recv().await {
+                    Ok(insert) => insert,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                };
+                let taken = chat.update_in(cx, |chat, window, cx| {
+                    chat.insert(session, item, window, cx);
+                });
+                if taken.is_err() {
+                    return;
+                }
+            }
+        });
+        let kept = shell.state(DRAFTS);
+        let kept: Drafts = kept
+            .and_then(|kept| serde_json::from_value(kept).ok())
+            .unwrap_or_default();
+        let drafts = kept.0.into_iter().map(|(name, text)| {
+            let session = Some(name).filter(|name| name != NEW).map(SessionId::new);
+            (session, text)
+        });
         Self {
             plugin,
             agent,
+            prefs: shell.prefs().borrow().clone(),
             shell,
             session: None,
             transcript: Transcript::default(),
             rows: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             input,
-            drafts: HashMap::new(),
+            drafts: drafts.collect(),
             prompt: None,
             is_sending: false,
             error: None,
             models: Vec::new(),
-            new_model: None,
+            choice: choices.get(),
+            choices,
+            mine: HashSet::new(),
+            after: HashMap::new(),
+            recalled: None,
             directory,
             _follow: None,
-            _switch: switch,
+            _tasks: [switch, follow_prefs, follow_choice, take_inserts],
             _models: Task::ready(()),
             _inputs: [on_input, on_directory],
+        }
+    }
+
+    /// Writes the drafts to the state of the window, with the one in the input.
+    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        let now = self.input.read(cx).value().to_string();
+        // The user changed a message of before: it is a new text now.
+        if self.recalled.as_ref().is_some_and(|(_, text)| *text != now) {
+            self.recalled = None;
+        }
+        let mut all: HashMap<String, String> = HashMap::new();
+        for (session, text) in &self.drafts {
+            all.insert(draft_name(session), text.clone());
+        }
+        all.insert(draft_name(&self.session), now);
+        all.retain(|_, text| !text.is_empty());
+        if let Ok(kept) = serde_json::to_value(Drafts(all)) {
+            self.shell.set_state(DRAFTS, kept);
         }
     }
 
@@ -128,21 +256,24 @@ impl Chat {
             self.directory
                 .update(cx, |directory, cx| directory.start(window, cx));
         }
-        if session == self.session {
+        if session == self.session && self._follow.is_some() == session.is_some() {
+            // The user chose the session that is there: the next keys are for it.
+            self.input.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
-        let new = self.drafts.remove(&session).unwrap_or_default();
-        let old = self.input.update(cx, |input, cx| {
-            let old = input.value().to_string();
-            input.set_value(new, window, cx);
-            input.focus(window, cx);
-            old
-        });
-        if !old.is_empty() {
-            self.drafts.insert(self.session.take(), old);
+        let old = self.input.read(cx).value().to_string();
+        if session != self.session && !old.is_empty() {
+            self.drafts.insert(self.session.clone(), old);
         }
+        let new = self.drafts.remove(&session).unwrap_or_default();
+        self.input.update(cx, |input, cx| {
+            let end = end_of(&new);
+            input.set_value(new, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
         self.session = session;
         self.error = None;
+        self.recalled = None;
         self.clear(cx);
         self._follow = self.session.clone().map(|session| {
             let agent = self.agent.clone();
@@ -150,8 +281,9 @@ impl Chat {
                 let (agent, session) = (agent.clone(), session.clone());
                 async move { agent.subscribe(session, None).await }
             });
-            cx.spawn(async move |chat, cx| read(items, chat, cx).await)
+            cx.spawn_in(window, async move |chat, cx| read(items, chat, cx).await)
         });
+        self.keep_draft(cx);
         cx.notify();
     }
 
@@ -161,36 +293,54 @@ impl Chat {
         self.scroller.update(cx, |state, cx| state.reset(0, cx));
     }
 
-    fn apply(&mut self, item: Followed<SessionItem, AgentError>, cx: &mut Context<Self>) {
+    fn apply(
+        &mut self,
+        item: Followed<SessionItem, AgentError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match item {
             Followed::Start => {
                 self.error = None;
                 self.clear(cx);
             }
+            // It was deleted while nobody told this window, for example while the
+            // connection was down.
+            Followed::Failed(AgentError::NotFound(_)) => {
+                self.shell
+                    .notify("This session does not exist any more.".to_string());
+                self.shell.show_session(None);
+            }
             Followed::Failed(error) => self.error = Some(error.to_string()),
             Followed::Item(item) => {
                 for change in self.transcript.apply(item) {
-                    self.change(change, cx);
+                    self.change(change, window, cx);
+                }
+                let returned = std::mem::take(&mut self.transcript.returned);
+                for back in returned {
+                    self.came_back(back, window, cx);
                 }
             }
         }
         cx.notify();
     }
 
-    fn change(&mut self, change: Change, cx: &mut Context<Self>) {
+    fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self.transcript.entries();
-        match change {
+        let at = match change {
             Change::Cleared => {
                 self.rows.clear();
                 self.scroller.update(cx, |state, cx| state.reset(0, cx));
+                return;
             }
             Change::New => {
                 // Several changes of one event: the entry can be complete by now.
                 let entry = entries[self.rows.len()].clone();
                 let row = cx.new(|cx| Row::new(entry, cx));
-                cx.subscribe(&row, Self::on_row).detach();
+                cx.subscribe_in(&row, window, Self::on_row).detach();
                 self.rows.push(row);
                 self.scroller.update(cx, |state, cx| state.append(1, cx));
+                self.rows.len() - 1
             }
             Change::Changed(at) => {
                 // It comes after the change that made the row.
@@ -198,20 +348,37 @@ impl Chat {
                 self.rows[at].update(cx, |row, cx| row.set(entry, cx));
                 self.scroller
                     .update(cx, |state, cx| state.remeasure_items(at..at + 1, cx));
+                at
             }
+        };
+        // A question gets the keys, so that Enter and Escape answer it. Not while the
+        // user types: a key for the text must not become an answer.
+        let is_typing = !self.input.read(cx).value().is_empty();
+        if self.transcript.is_complete && !is_typing && self.rows[at].read(cx).asks() {
+            self.rows[at].update(cx, |row, cx| row.take_keys(cx));
         }
     }
 
-    fn on_row(&mut self, row: Entity<Row>, event: &RowEvent, cx: &mut Context<Self>) {
+    fn on_row(
+        &mut self,
+        row: &Entity<Row>,
+        event: &RowEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             RowEvent::Show(session) => self.shell.show_session(Some(session.clone())),
             RowEvent::Resized => {
-                if let Some(at) = self.rows.iter().position(|other| *other == row) {
+                if let Some(at) = self.rows.iter().position(|other| other == row) {
                     self.scroller
                         .update(cx, |state, cx| state.remeasure_items(at..at + 1, cx));
                 }
             }
-            RowEvent::Answer(approval, answer) => self.answer(approval.clone(), answer.clone()),
+            RowEvent::Answer(approval, answer) => {
+                self.answer(approval.clone(), answer.clone());
+                // The question had the keys. They go back to the text.
+                self.input.update(cx, |input, cx| input.focus(window, cx));
+            }
         }
     }
 
@@ -229,28 +396,112 @@ impl Chat {
         }));
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Puts a text at the end of what is in the input.
+    fn append(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            let now = input.value().to_string();
+            let joined = match now.trim().is_empty() {
+                true => text.to_string(),
+                false => format!("{now}\n{text}"),
+            };
+            let end = end_of(&joined);
+            input.set_value(joined, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
+        self.keep_draft(cx);
+    }
+
+    /// An input left the queue without a turn.
+    fn came_back(&mut self, back: Returned, window: &mut Window, cx: &mut Context<Self>) {
+        let is_mine = self.mine.remove(&back.key);
+        match (back.reason, self.after.remove(&back.key)) {
+            (UnqueueReason::User, Some(After::Edit)) => self.append(&back.text, window, cx),
+            (UnqueueReason::User, Some(After::Resend(busy))) => {
+                self.send_text(back.text, busy, window, cx);
+            }
+            // The turn stopped, and the user decides whether to send it again.
+            (UnqueueReason::TurnStopped, _) if is_mine => self.append(&back.text, window, cx),
+            _ => {}
+        }
+    }
+
+    fn insert(
+        &mut self,
+        session: Option<SessionId>,
+        item: Insert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match item {
+            Insert::Text(text) => text,
+            Insert::File(path) => path.to_string_lossy().into_owned(),
+            Insert::Comment { path, lines, text } => {
+                format!("{}:{}-{}: {text}", path.display(), lines.0, lines.1)
+            }
+        };
+        match session == self.session {
+            true => self.append(&text, window, cx),
+            false => {
+                let draft = self.drafts.entry(session).or_default();
+                if !draft.is_empty() {
+                    draft.push('\n');
+                }
+                draft.push_str(&text);
+                self.keep_draft(cx);
+            }
+        }
+    }
+
+    /// Enter in the input. With the other key, a message for a running turn goes the
+    /// other way than the settings say.
+    fn submit(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() || self.is_sending || self.transcript.turn.is_some() {
+        let wants = match (self.prefs.general.enter_while_busy, other) {
+            (WhileBusy::Queue, false) | (WhileBusy::Steer, true) => WhenBusy::Queue,
+            (WhileBusy::Steer, false) | (WhileBusy::Queue, true) => WhenBusy::Steer,
+        };
+        self.send_text(text, wants, window, cx);
+    }
+
+    fn send_text(
+        &mut self,
+        text: String,
+        busy: WhenBusy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() || self.is_sending {
             return;
         }
-        let cwd = self.directory.read(cx).value(cx);
-        let new = Prompt::new(self.session.clone(), self.new_model.clone(), cwd, text);
+        let start = Start {
+            model: self.choice.model.clone(),
+            effort: self.choice.effort.clone(),
+            mode: self.choice.mode,
+            cwd: self.directory.read(cx).value(cx),
+        };
+        let start = if self.session.is_some() {
+            Start::default()
+        } else {
+            start
+        };
+        let new = Prompt::new(self.session.clone(), start, text, busy);
         let prompt = match self.prompt.take() {
             Some(old) if old.is_same(&new) => old,
             _ => new,
         };
         self.prompt = Some(prompt.clone());
+        // Before the answer: the event of the queue can be here first.
+        self.mine.insert(prompt.key.clone());
         self.is_sending = true;
         self.error = None;
         let (agent, from) = (self.agent.clone(), prompt.session.clone());
         let sent = on_runtime(&self.plugin, async move { prompt.send(&*agent).await });
         cx.spawn_in(window, async move |chat, cx| {
-            let Ok((session, error)) = sent.await else {
+            let Ok((session, result)) = sent.await else {
                 return;
             };
             let _ = chat.update_in(cx, |chat, window, cx| {
-                chat.sent(from, session, error, window, cx);
+                chat.sent(from, session, result.err(), window, cx);
             });
         })
         .detach();
@@ -283,6 +534,8 @@ impl Chat {
             } else if self.drafts.get(&from) == Some(&prompt.text) {
                 self.drafts.remove(&from);
             }
+        } else {
+            self.mine.remove(&prompt.key);
         }
         if from.is_none()
             && let Some(session) = session.clone()
@@ -310,6 +563,7 @@ impl Chat {
                 false => self.shell.notify(text),
             }
         }
+        self.keep_draft(cx);
         cx.notify();
     }
 
@@ -324,13 +578,57 @@ impl Chat {
         }
     }
 
+    /// Takes an input out of the queue, and then does `after` with it.
+    fn unqueue(&mut self, waiting: &Waiting, after: Option<After>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if let Some(after) = after {
+            self.after.insert(waiting.key.clone(), after);
+        }
+        let (agent, shell, id) = (self.agent.clone(), self.shell.clone(), waiting.id.clone());
+        drop(on_runtime(&self.plugin, async move {
+            if let Err(error) = agent.unqueue(session, id).await {
+                shell.notify(format!("The message is still in the queue: {error}"));
+            }
+        }));
+    }
+
+    /// Up and down in an empty input go through what was sent. In a text they move the
+    /// cursor, as they always do. Returns whether the key was used here.
+    fn recall(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let now = self.input.read(cx).value().to_string();
+        let is_browsing = self.recalled.as_ref().is_some_and(|(_, text)| *text == now);
+        if !(now.is_empty() || is_browsing) {
+            return false;
+        }
+        let sent = &self.transcript.sent;
+        let from = self.recalled.as_ref().map_or(sent.len(), |(at, _)| *at);
+        let Some(to) = from.checked_add_signed(step) else {
+            return true;
+        };
+        // One step after the newest message is the empty input again.
+        let text = sent.get(to).cloned();
+        if text.is_none() && self.recalled.is_none() {
+            return false;
+        }
+        self.recalled = text.clone().map(|text| (to, text));
+        let text = text.unwrap_or_default();
+        self.input.update(cx, |input, cx| {
+            let end = end_of(&text);
+            input.set_value(text, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
+        true
+    }
+
     fn load_models(&mut self, cx: &mut Context<Self>) {
         let agent = self.agent.clone();
         let models = on_runtime(&self.plugin, async move { agent.list_models().await });
         self._models = cx.spawn(async move |chat, cx| {
             if let Ok(Ok(models)) = models.await {
                 let _ = chat.update(cx, |chat, cx| {
-                    chat.models = models.into_iter().map(|model| model.id).collect();
+                    chat.models = models;
                     cx.notify();
                 });
             }
@@ -353,57 +651,274 @@ impl Chat {
         Some(line.child(cwd).into_any_element())
     }
 
-    fn set_model(&mut self, model: Option<ModelId>, cx: &mut Context<Self>) {
-        match self.session.clone() {
-            None => self.new_model = model,
-            Some(session) => {
-                let (agent, shell) = (self.agent.clone(), self.shell.clone());
-                drop(on_runtime(&self.plugin, async move {
-                    if let Err(error) = agent.set_model(session, model).await {
-                        shell.notify(format!("The model was not changed: {error}"));
-                    }
-                }));
+    /// The model, the effort and the mode of the session on the screen, or of the next
+    /// new one.
+    fn settings(&self) -> (Option<ModelId>, Option<Effort>, Mode) {
+        match self.session {
+            None => (
+                self.choice.model.clone(),
+                self.choice.effort.clone(),
+                self.choice.mode,
+            ),
+            Some(_) => {
+                let of = &self.transcript;
+                (of.model.clone(), of.effort.clone(), of.mode)
             }
+        }
+    }
+
+    /// What the list of the models says about a model. `None` is the default one, which
+    /// the window does not know.
+    fn info(&self, model: &Option<ModelId>) -> Option<&ModelInfo> {
+        let model = model.as_ref()?;
+        self.models.iter().find(|info| info.id == *model)
+    }
+
+    fn set_model(
+        &mut self,
+        model: Option<ModelId>,
+        effort: Option<Effort>,
+        cx: &mut Context<Self>,
+    ) {
+        // A level that the new model does not have would be refused.
+        let has = |info: &ModelInfo| effort.as_ref().is_some_and(|e| info.efforts.contains(e));
+        let effort = effort
+            .clone()
+            .filter(|_| self.info(&model).is_some_and(has));
+        self.choices.change(|choice| {
+            choice.use_model(model.clone());
+            choice.effort = effort.clone();
+        });
+        if let Some(session) = self.session.clone() {
+            let (agent, shell) = (self.agent.clone(), self.shell.clone());
+            drop(on_runtime(&self.plugin, async move {
+                if let Err(error) = agent.set_model(session, model, effort).await {
+                    shell.notify(format!("The model was not changed: {error}"));
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.choices.change(|choice| choice.mode = mode);
+        if let Some(session) = self.session.clone() {
+            let (agent, shell) = (self.agent.clone(), self.shell.clone());
+            drop(on_runtime(&self.plugin, async move {
+                if let Err(error) = agent.set_mode(session, mode).await {
+                    shell.notify(format!("The mode was not changed: {error}"));
+                }
+            }));
         }
         cx.notify();
     }
 
     fn model_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = match self.session {
-            None => self.new_model.clone(),
-            Some(_) => self.transcript.model.clone(),
-        };
+        let (current, effort, _) = self.settings();
         let label = |model: &Option<ModelId>| match model {
             Some(model) => model.to_string(),
             None => "Default model".to_string(),
         };
-        let mut models: Vec<Option<ModelId>> = vec![None];
-        models.extend(self.models.iter().cloned().map(Some));
+        let hidden = &self.prefs.models.hidden;
+        let is_shown = |model: &ModelId| {
+            !hidden.contains(&model.to_string()) || Some(model) == current.as_ref()
+        };
+        let known = |model: &&ModelId| self.models.iter().any(|info| info.id == **model);
+        let recent: Vec<ModelId> = self.choice.recent.iter().filter(known).cloned().collect();
+        // By provider, in the order of the list.
+        let mut groups: Vec<(String, Vec<ModelId>)> = Vec::new();
+        for info in self.models.iter().filter(|info| is_shown(&info.id)) {
+            let provider = info.id.provider.to_string();
+            match groups.iter_mut().find(|(name, _)| *name == provider) {
+                Some((_, models)) => models.push(info.id.clone()),
+                None => groups.push((provider, vec![info.id.clone()])),
+            }
+        }
         let chat = cx.weak_entity();
         let button = Button::new("model").label(label(&current)).ghost().small();
         let menu = button.dropdown_menu(move |menu, _, _| {
-            let mut menu = menu.scrollable(true);
-            for model in &models {
-                let (chat, new) = (chat.clone(), model.clone());
-                let item = PopupMenuItem::new(label(model)).checked(*model == current);
+            let item = |model: Option<ModelId>| {
+                let (chat, new, effort) = (chat.clone(), model.clone(), effort.clone());
+                let item = PopupMenuItem::new(label(&model)).checked(model == current);
+                item.on_click(move |_, _, cx| {
+                    let (new, effort) = (new.clone(), effort.clone());
+                    let _ = chat.update(cx, |chat, cx| chat.set_model(new, effort, cx));
+                })
+            };
+            let mut menu = menu.scrollable(true).item(item(None));
+            if !recent.is_empty() {
+                menu = menu.separator().label("Recent");
+                for model in &recent {
+                    menu = menu.item(item(Some(model.clone())));
+                }
+            }
+            for (provider, models) in &groups {
+                menu = menu.separator().label(provider.clone());
+                for model in models {
+                    menu = menu.item(item(Some(model.clone())));
+                }
+            }
+            menu
+        });
+        menu.into_any_element()
+    }
+
+    /// The reasoning effort, for a model that has levels.
+    fn effort_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (model, current, _) = self.settings();
+        let efforts = self.info(&model)?.efforts.clone();
+        if efforts.is_empty() {
+            return None;
+        }
+        let label = |effort: &Option<Effort>| match effort {
+            Some(effort) => format!("Effort {effort}"),
+            None => "Default effort".to_string(),
+        };
+        let chat = cx.weak_entity();
+        let button = Button::new("effort").label(label(&current)).ghost().small();
+        let menu = button.dropdown_menu(move |mut menu, _, _| {
+            let all = std::iter::once(None).chain(efforts.iter().cloned().map(Some));
+            for effort in all {
+                let (chat, model, new) = (chat.clone(), model.clone(), effort.clone());
+                let item = PopupMenuItem::new(label(&effort)).checked(effort == current);
                 menu = menu.item(item.on_click(move |_, _, cx| {
-                    let new = new.clone();
-                    let _ = chat.update(cx, |chat, cx| chat.set_model(new, cx));
+                    let (model, new) = (model.clone(), new.clone());
+                    let _ = chat.update(cx, |chat, cx| chat.set_model(model, new, cx));
+                }));
+            }
+            menu
+        });
+        Some(menu.into_any_element())
+    }
+
+    fn mode_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (_, _, current) = self.settings();
+        let chat = cx.weak_entity();
+        let button = Button::new("mode")
+            .label(mode_label(current))
+            .ghost()
+            .small();
+        let menu = button.dropdown_menu(move |mut menu, _, _| {
+            for mode in [Mode::Ask, Mode::AcceptEdits, Mode::Full] {
+                let chat = chat.clone();
+                let item = PopupMenuItem::new(mode_label(mode)).checked(mode == current);
+                menu = menu.item(item.on_click(move |_, _, cx| {
+                    let _ = chat.update(cx, |chat, cx| chat.set_mode(mode, cx));
                 }));
             }
             menu
         });
         menu.into_any_element()
     }
+
+    /// How full the context of the model is.
+    fn context(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let used = self.transcript.context;
+        if used == 0 {
+            return None;
+        }
+        let (model, _, _) = self.settings();
+        let window = self.info(&model).and_then(|info| info.context_window);
+        let text = match window {
+            Some(window) => format!("{} of {}", tokens(used), tokens(window)),
+            None => tokens(used),
+        };
+        let line = div().id("context").role(Role::Status);
+        let line = line.aria_label(format!("Context in the input {text}"));
+        let color = cx.theme().muted_foreground;
+        Some(
+            line.text_xs()
+                .text_color(color)
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
+    /// The inputs that wait for the turn, each with what the user can do with it.
+    fn queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.transcript.queue.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let rows = self
+            .transcript
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(at, waiting)| {
+                let (kind, other, switch) = match waiting.how {
+                    QueueKind::Queue => ("Queued", WhenBusy::Steer, "Steer"),
+                    QueueKind::Steer => ("Steers", WhenBusy::Queue, "Queue"),
+                };
+                let text: String = readable(&waiting.text).chars().take(200).collect();
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let act = |after: fn(WhenBusy) -> Option<After>| {
+                    let waiting = waiting.clone();
+                    cx.listener(move |chat: &mut Self, _, _, _| {
+                        chat.unqueue(&waiting, after(other))
+                    })
+                };
+                let button = |id: &'static str, label: &str, what: String| {
+                    let button = Button::new((id, at))
+                        .label(label.to_string())
+                        .ghost()
+                        .xsmall();
+                    button.accessibility_label(what)
+                };
+                let line = div().id(("waiting", at)).role(Role::Status);
+                let line = line.aria_label(format!("{kind}: {text}"));
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .text_sm()
+                    .child(div().flex_none().text_color(muted).child(kind))
+                    .child(line.flex_1().min_w_0().truncate().child(text.clone()))
+                    .child(
+                        button("edit", "Edit", format!("Edit the waiting message {text}"))
+                            .on_click(act(|_| Some(After::Edit))),
+                    )
+                    .child(
+                        button(
+                            "switch",
+                            switch,
+                            format!("{switch} the waiting message {text}"),
+                        )
+                        .on_click(act(|other| Some(After::Resend(other)))),
+                    )
+                    .child(
+                        button(
+                            "remove",
+                            "Remove",
+                            format!("Remove the waiting message {text}"),
+                        )
+                        .on_click(act(|_| None)),
+                    )
+            });
+        Some(v_flex().gap_1().children(rows).into_any_element())
+    }
+}
+
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Ask => "Ask before changes",
+        Mode::AcceptEdits => "Accept edits",
+        Mode::Full => "Full access",
+        Mode::Plan => "Plan",
+    }
 }
 
 /// Applies the events until the view shows another session.
-async fn read(mut items: Items, chat: gpui::WeakEntity<Chat>, cx: &mut gpui::AsyncApp) {
+async fn read(mut items: Items, chat: gpui::WeakEntity<Chat>, cx: &mut gpui::AsyncWindowContext) {
     let mut batch = Vec::new();
     while items.recv_many(&mut batch, BATCH).await > 0 {
-        let applied = chat.update(cx, |chat, cx| {
+        let applied = chat.update_in(cx, |chat, window, cx| {
             for item in batch.drain(..) {
-                chat.apply(item, cx);
+                chat.apply(item, window, cx);
             }
         });
         if applied.is_err() {
@@ -423,28 +938,74 @@ impl Render for Chat {
             (rows.borrow_mut())(at, window, cx)
         });
         let is_running = self.transcript.turn.is_some();
-        let button = match is_running {
-            true => {
-                let stop = cx.listener(|chat: &mut Self, _, _, _| chat.stop());
-                Button::new("stop")
-                    .label("Stop")
-                    .danger()
-                    .small()
-                    .on_click(stop)
-            }
-            false => {
-                let send = cx.listener(|chat: &mut Self, _, window, cx| chat.send(window, cx));
-                let button = Button::new("send").label("Send").primary().small();
-                button.disabled(self.is_sending).on_click(send)
-            }
+        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let send = cx.listener(|chat: &mut Self, _, window, cx| chat.submit(false, window, cx));
+        // A running turn can always be stopped. A text can still be sent then: it waits,
+        // or goes into the turn.
+        let stop = is_running.then(|| {
+            let stop = cx.listener(|chat: &mut Self, _, _, _| chat.stop());
+            Button::new("stop")
+                .label("Stop")
+                .danger()
+                .small()
+                .on_click(stop)
+        });
+        let label = match (is_running, self.prefs.general.enter_while_busy) {
+            (false, _) => "Send",
+            (true, WhileBusy::Queue) => "Queue",
+            (true, WhileBusy::Steer) => "Steer",
         };
+        let send = (!is_running || has_text).then(|| {
+            let button = Button::new("send").label(label).primary().small();
+            button.disabled(self.is_sending).on_click(send)
+        });
+        let button = h_flex().gap_1().children(stop).children(send);
         let error = self.error.clone();
         let is_loading = self.session.is_some() && !self.transcript.is_complete;
+        let is_new = self.session.is_none();
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
-        v_flex()
-            .size_full()
-            .child(div().flex_1().min_h_0().child(list.size_full()))
+        // Before the input sees the keys: it moves the cursor with them.
+        let up = cx.listener(|chat: &mut Self, _: &MoveUp, window, cx| {
+            if chat.recall(-1, window, cx) {
+                cx.stop_propagation();
+            }
+        });
+        let down = cx.listener(|chat: &mut Self, _: &MoveDown, window, cx| {
+            if chat.recall(1, window, cx) {
+                cx.stop_propagation();
+            }
+        });
+        let composer = v_flex()
+            .p_3()
+            .gap_2()
+            .when(!is_new, |composer| {
+                composer.border_t_1().border_color(border)
+            })
+            .children(self.queue(cx))
+            .children(self.directory(cx))
+            .child(
+                // The input passes Enter on after it told about it, and then it
+                // would also become a new line.
+                div()
+                    .capture_action(up)
+                    .capture_action(down)
+                    .on_action(|_: &Enter, _, _| {})
+                    .child(Textarea::new(&self.input).aria_label("Message")),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(self.model_menu(cx))
+                            .children(self.effort_menu(cx))
+                            .child(self.mode_menu(cx)),
+                    )
+                    .child(h_flex().gap_2().children(self.context(cx)).child(button)),
+            );
+        let notes = v_flex()
             .when(is_loading && error.is_none(), |all| {
                 all.child(div().px_4().text_sm().text_color(muted).child("Loading"))
             })
@@ -454,27 +1015,21 @@ impl Render for Chat {
                     .role(Role::Alert)
                     .aria_label(error.clone());
                 all.child(line.px_4().text_sm().text_color(danger).child(error))
-            })
-            .child(
+            });
+        // A new session has nothing above the input, so the input is in the middle.
+        if is_new {
+            return v_flex().size_full().justify_center().items_center().child(
                 v_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .children(self.directory(cx))
-                    .child(
-                        // The input passes Enter on after it told about it, and then it
-                        // would also become a new line.
-                        div()
-                            .on_action(|_: &Enter, _, _| {})
-                            .child(Textarea::new(&self.input).aria_label("Message")),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(self.model_menu(cx))
-                            .child(button),
-                    ),
-            )
+                    .w_full()
+                    .max_w(px(760.))
+                    .child(notes)
+                    .child(composer),
+            );
+        }
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().child(list.size_full()))
+            .child(notes)
+            .child(composer)
     }
 }

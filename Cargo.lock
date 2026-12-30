@@ -137,9 +137,12 @@ dependencies = [
  "contract-tools",
  "futures-util",
  "mh-core",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -288,8 +291,10 @@ dependencies = [
  "anyhow",
  "async-trait",
  "contract-agent",
+ "contract-session",
  "contract-tools",
  "mh-core",
+ "serde_json",
 ]
 
 [[package]]
@@ -1245,6 +1250,7 @@ name = "contract-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "contract-auth",
  "contract-llm",
  "contract-session",
  "contract-tools",
@@ -2872,6 +2878,7 @@ dependencies = [
  "gpui_platform_macos",
  "gpui_platform_web",
  "gpui_platform_windows",
+ "gpui_renderer_wgpu",
 ]
 
 [[package]]
@@ -3099,6 +3106,7 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -3117,6 +3125,7 @@ dependencies = [
  "etagere 0.2.15",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "log",
@@ -8545,11 +8554,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "contract-agent",
  "contract-auth",
  "contract-ui",
+ "gpui",
+ "gpui-component",
  "mh-core",
  "siwc",
  "tokio",
+ "ui-native-api",
 ]
 
 [[package]]
@@ -8565,6 +8578,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "mh-core",
+ "serde",
  "serde_json",
  "tokio",
  "ui-native-api",
@@ -8600,6 +8614,8 @@ dependencies = [
  "gpui",
  "gpui-component",
  "mh-core",
+ "serde",
+ "serde_json",
  "tokio",
  "ui-native-api",
 ]
@@ -8615,8 +8631,14 @@ dependencies = [
  "futures-util",
  "gpui",
  "gpui-component",
+ "mac-notification-sys",
  "mh-core",
+ "notify-rust",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "ui-native-api",
  "uuid",

@@ -18,9 +18,23 @@ gpui-component.workspace = true
 mh-core.workspace = true
 ui-native-api.workspace = true
 contract-llm.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 uuid.workspace = true
+contract-tools = { workspace = true, optional = true }
 
 [dev-dependencies]
 contract-tools.workspace = true
+# For `src/frames.rs`, so that the tests compile it.
+gpui = { workspace = true, features = ["test-support"] }
+ui-native-api = { workspace = true, features = ["test-support"] }
+
+[features]
+# The measurement in `src/frames.rs`, which draws without a window:
+#   cargo run -p ui-chat --release --features measure --example frames
+measure = ["dep:contract-tools", "gpui/test-support", "ui-native-api/test-support"]
+
+[[example]]
+name = "frames"
+required-features = ["measure"]

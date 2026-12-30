@@ -11,8 +11,36 @@ pub trait ViewHost: Send + Sync {
         &self,
         ctx: &mh_core::Context,
         slot: Slot,
+        info: ViewInfo,
         view: ViewFactory,
     ) -> mh_core::Result<ContributionId>;
+}
+
+/// What the window says about a view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewInfo {
+    /// A name that stays the same, like `review`. Other plugins bring the view to the
+    /// front with it.
+    pub name: String,
+    /// The text on its tab, and in the list of the settings pages.
+    pub title: String,
+    /// Only for the slot of the settings: the heading that the page is listed under.
+    pub group: Option<String>,
+}
+
+impl ViewInfo {
+    pub fn new(name: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            title: title.into(),
+            group: None,
+        }
+    }
+
+    pub fn in_group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
 }
 
 type Build = dyn FnOnce(oneshot::Sender<()>, &mut Window, &mut App) -> AnyView + Send;

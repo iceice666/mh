@@ -4,7 +4,7 @@
 
 mod command;
 
-use contract_tools::{ToolCall, ToolCx, ToolDef, ToolOutput, ToolRegistry};
+use contract_tools::{Effect, ToolCall, ToolCx, ToolDef, ToolOutput, ToolRegistry};
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use serde::Deserialize;
 use serde_json::json;
@@ -46,7 +46,7 @@ impl Plugin for ToolShell {
                 "required": ["command"],
                 "additionalProperties": false,
             }),
-            side_effect: true,
+            effect: Effect::Any,
             run: ctx.callback(|(call, cx): (ToolCall, ToolCx)| async move {
                 let args: Args = match serde_json::from_value(call.arguments) {
                     Ok(args) => args,

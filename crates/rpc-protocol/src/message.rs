@@ -140,7 +140,7 @@ impl WireError {
 
 #[cfg(test)]
 mod tests {
-    use contract_agent::{AgentId, Answer};
+    use contract_agent::{AgentId, Answer, Effort};
     use contract_auth::{HostId, ProviderId};
     use serde_json::json;
 
@@ -159,8 +159,16 @@ mod tests {
             AgentError::SessionBusy,
             AgentError::NotFound("session".into()),
             AgentError::AgentUnavailable(AgentId::new("a")),
-            AgentError::AlreadyResolved(Answer::Reject),
+            AgentError::AlreadyResolved(Answer::Reject {
+                note: Some("use rg".into()),
+            }),
             AgentError::CursorAhead,
+            AgentError::QueueFull,
+            AgentError::Unqueued,
+            AgentError::InvalidEffort(Effort("max".into())),
+            AgentError::InvalidAnswer("why".into()),
+            AgentError::InvalidTitle("why".into()),
+            AgentError::Refused("why".into()),
         ] {
             assert_eq!(back(&error), error);
         }

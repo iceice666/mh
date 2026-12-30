@@ -6,19 +6,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contract_agent::{
     AgentDef, AgentError, AgentId, AgentInfo, AgentRegistry, AgentService, Answer, ApprovalId,
-    ApprovalRequest, Approvals, EventStream, Listing, MAX_INPUT_BYTES, MAX_NAMES, MAX_PAGE,
-    ModelId, ModelInfo, RegisterError, RequestKey, Result, Seq, SessionCursor, SessionEvent,
-    SessionId, SessionInfo, SessionListStream, SessionOpts, SessionPage, TurnId, UserInput,
+    ApprovalRequest, Approvals, Effort, EventStream, Listing, MAX_INPUT_BYTES, MAX_NAMES, MAX_PAGE,
+    MAX_QUEUE, MAX_TITLE, Mode, ModelId, ModelInfo, Outcome, Prompted, ProviderId, ProviderInfo,
+    QueueKind, QueuedId, RegisterError, Remember, RenamedBy, RequestKey, Result, RuleId, RuleScope,
+    Secret, Seq, SessionCursor, SessionEvent, SessionId, SessionInfo, SessionListStream,
+    SessionOpts, SessionPage, StoredRule, TurnId, UnqueueReason, UserInput, WhenBusy,
 };
-use contract_llm::Llm;
+use contract_llm::{Llm, LlmErrorKind};
 use contract_session::SessionStore;
-use contract_tools::ToolRegistry;
+use contract_tools::{Policy, ToolRegistry};
 use mh_core::{CancellationToken, Context, async_trait};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::follow;
+use crate::rules::Rules;
 use crate::session::{ApprovalState, Running, Session, decode, from_home};
-use crate::turn::Turn;
+use crate::turn::{Turn, read_log};
 
 /// How many changes a slow `watch_sessions` can be behind before it starts again.
 const LIST_CAPACITY: usize = 1024;
@@ -32,6 +35,8 @@ pub struct Service {
     pub gone: CancellationToken,
     /// The sessions that changed.
     pub changes: broadcast::Sender<SessionId>,
+    /// What the user allowed for whole directories.
+    pub rules: Arc<Rules>,
     default_cwd: Option<PathBuf>,
     state: Mutex<State>,
     /// One `create_session` at a time, so that two with the same key make one session.
@@ -67,9 +72,11 @@ impl Service {
     pub async fn load(
         ctx: &Context,
         default_cwd: Option<PathBuf>,
+        data_dir: PathBuf,
         gone: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
         let store = ctx.require::<dyn SessionStore>()?;
+        let rules = tokio::task::spawn_blocking(move || Rules::load(&data_dir)).await??;
         let mut state = State::default();
         let mut events = store.read_kinds(&[SessionEvent::SESSION_CREATED]).await?;
         for stored in events.drain(..) {
@@ -80,9 +87,15 @@ impl Service {
                 state.sessions.insert(id, Arc::new(session));
             }
         }
+        // Not the messages: they are most of the log.
         let kinds = [
             SessionEvent::TURN_STARTED,
             SessionEvent::MODEL_CHANGED,
+            SessionEvent::MODE_CHANGED,
+            SessionEvent::SESSION_RENAMED,
+            SessionEvent::SESSION_ARCHIVED,
+            SessionEvent::INPUT_QUEUED,
+            SessionEvent::INPUT_UNQUEUED,
             SessionEvent::APPROVAL_RESOLVED,
             SessionEvent::TURN_ENDED,
         ];
@@ -105,6 +118,21 @@ impl Service {
                 data.updated_at = head.updated_at;
             }
         }
+        // The inputs that went into a turn are named only by messages.
+        for session in state.sessions.values() {
+            let Some(first) = session.data().settle_queue() else {
+                continue;
+            };
+            for (_, event) in read_log(&*store, &session.id, first).await? {
+                if let SessionEvent::UserMessage {
+                    queued: Some(queued),
+                    ..
+                } = event
+                {
+                    session.data().settle(&queued);
+                }
+            }
+        }
         Ok(Arc::new(Self {
             llm: ctx.require::<dyn Llm>()?,
             tools: ctx.require::<dyn ToolRegistry>()?,
@@ -112,6 +140,7 @@ impl Service {
             store,
             gone,
             changes: broadcast::Sender::new(LIST_CAPACITY),
+            rules: Arc::new(rules),
             default_cwd,
             state: Mutex::new(state),
             creating: tokio::sync::Mutex::new(()),
@@ -142,20 +171,48 @@ impl Service {
         self.state().sessions.values().cloned().collect()
     }
 
-    fn agent(&self, id: &AgentId) -> Option<Agent> {
+    pub fn agent(&self, id: &AgentId) -> Option<Agent> {
         let agent = self.state().agents.get(id).cloned();
         agent.filter(|agent| !agent.gone.is_cancelled())
     }
 
     /// The model that the next turn of the session uses.
-    fn model(&self, session: &Session) -> Option<ModelId> {
+    pub fn model(&self, session: &Session) -> Option<ModelId> {
         let own = session.data().model.clone();
-        own.or_else(|| self.agent(&session.agent)?.def.model.clone())
+        self.model_for(&session.agent, own)
+    }
+
+    /// The model of an agent definition, when the session names this one or none.
+    fn model_for(&self, agent: &AgentId, own: Option<ModelId>) -> Option<ModelId> {
+        own.or_else(|| self.agent(agent)?.def.model.clone())
             .or_else(|| self.llm.default_model())
+    }
+
+    /// The session that the user made, for a child session at any depth. `None` for
+    /// one that has no parent.
+    fn root(&self, session: &Session) -> Option<Arc<Session>> {
+        let above = |parent: &Arc<Session>| {
+            let next = parent.parent.as_ref()?;
+            self.session(&next.session).ok()
+        };
+        let first = self.session(&session.parent.as_ref()?.session).ok();
+        std::iter::successors(first, above).last()
+    }
+
+    /// The session with all sessions below it. The deepest come first.
+    fn family(&self, session: &Arc<Session>) -> Vec<Arc<Session>> {
+        let mut family: Vec<_> = self.sessions();
+        let is_below =
+            |other: &Arc<Session>| self.root(other).is_some_and(|root| root.id == session.id);
+        family.retain(|other| other.id == session.id || is_below(other));
+        family.sort_by_key(|other| std::cmp::Reverse(self.depth(other)));
+        family
     }
 
     pub fn info(&self, session: &Session) -> SessionInfo {
         let model = self.model(session);
+        // A child session is archived with the session that the user sees.
+        let archived_above = self.root(session).map(|root| root.data().archived);
         let data = session.data();
         SessionInfo {
             id: session.id.clone(),
@@ -163,10 +220,56 @@ impl Service {
             model,
             parent: session.parent.clone(),
             cwd: session.cwd.clone(),
-            title: data.title.clone().unwrap_or_default(),
+            title: data.shown_title(),
             state: data.state(),
             last_seq: data.last_seq,
             updated_at: data.updated_at,
+            archived: archived_above.unwrap_or(data.archived),
+            effort: data.effort.clone(),
+            mode: data.mode,
+            outcome: data.last_outcome.as_ref().map(Outcome::from),
+            active_at: data.active_at,
+        }
+    }
+
+    /// What the user allows a call of this session, at the moment of the question.
+    pub fn policy(&self, session: &Arc<Session>) -> Policy {
+        let (rules, session) = (self.rules.clone(), session.clone());
+        Policy::new(move || {
+            let (mode, mut allowed) = {
+                let data = session.data();
+                (data.mode, data.rules.clone())
+            };
+            allowed.extend(rules.of(&session.cwd));
+            (mode, allowed.into())
+        })
+    }
+
+    /// A level that the list of the model does not have is refused here. A provider
+    /// can do something else with it without a word.
+    async fn check_effort(&self, model: Option<ModelId>, effort: Option<&Effort>) -> Result<()> {
+        let Some(effort) = effort else {
+            return Ok(());
+        };
+        let listed = match model {
+            Some(model) => self.llm.models().await.into_iter().find(|m| m.id == model),
+            None => None,
+        };
+        match listed.is_some_and(|model| model.efforts.contains(effort)) {
+            true => Ok(()),
+            false => Err(AgentError::InvalidEffort(effort.clone())),
+        }
+    }
+
+    /// The token of a new turn of this session. A turn of a child ends at the latest
+    /// with the turn that opened it.
+    pub fn token_for(&self, session: &Session) -> Result<CancellationToken> {
+        match &session.parent {
+            Some(parent) => {
+                let token = self.session(&parent.session)?.token_of(&parent.turn);
+                Ok(token.ok_or(AgentError::SessionClosed)?.child_token())
+            }
+            None => Ok(self.ctx.stop_token()),
         }
     }
 
@@ -178,6 +281,9 @@ impl Service {
     /// Writes a batch. The caller holds `session.log`, and it must be in a task of this
     /// plugin: a write whose future is dropped can still happen.
     pub async fn append(&self, session: &Session, events: &[SessionEvent]) -> Result<Seq> {
+        if session.deleted.is_cancelled() {
+            return Err(not_found("session"));
+        }
         let new = events.iter().map(SessionEvent::to_new).collect();
         let stored = self.store.append(&session.id, new).await;
         let stored = stored.map_err(internal)?;
@@ -258,6 +364,8 @@ impl Service {
         if self.agent(&opts.agent).is_none() {
             return Err(AgentError::AgentUnavailable(opts.agent));
         }
+        let model = self.model_for(&opts.agent, opts.model.clone());
+        self.check_effort(model, opts.effort.as_ref()).await?;
         let cwd_is_default = opts.cwd.is_none();
         let cwd = self.directory(opts.cwd.as_deref())?;
 
@@ -296,6 +404,8 @@ impl Service {
             parent: opts.parent,
             cwd,
             cwd_is_default,
+            effort: opts.effort,
+            mode: opts.mode,
         };
         let stored = self.store.append(&id, vec![created.to_new()]).await;
         let stored = stored.map_err(internal)?;
@@ -312,52 +422,126 @@ impl Service {
         Ok(id)
     }
 
+    /// What became of an earlier `prompt` with this key. `None` for a new key.
+    async fn prompted(
+        &self,
+        session: &Session,
+        input: &UserInput,
+        key: &RequestKey,
+    ) -> Result<Option<Prompted>> {
+        enum Known {
+            InTurn(TurnId, Seq),
+            Waits(QueuedId, bool),
+            Returned,
+            Steered(QueuedId, Seq),
+        }
+        let known = {
+            let data = session.data();
+            let waits = data.queue.iter().find(|waiting| waiting.key == *key);
+            if let Some((turn, seq)) = data.prompts.get(key) {
+                Known::InTurn(turn.clone(), *seq)
+            } else if let Some(waiting) = waits {
+                Known::Waits(waiting.id.clone(), waiting.input == *input)
+            } else if data.returned.contains_key(key) {
+                Known::Returned
+            } else if let Some((queued, seq)) = data.steered.get(key) {
+                Known::Steered(queued.clone(), *seq)
+            } else {
+                return Ok(None);
+            }
+        };
+        let same = |turn: TurnId, before: &UserInput| match before == input {
+            true => Ok(Some(Prompted::Turn(turn))),
+            false => Err(AgentError::KeyConflict),
+        };
+        match known {
+            Known::InTurn(turn, seq) => {
+                let read = self.store.read(&session.id, seq - 1, 1).await;
+                let first = read.map_err(internal)?.into_iter().next();
+                match first.and_then(decode) {
+                    Some(SessionEvent::UserMessage { input: before, .. }) => same(turn, &before),
+                    _ => Err(AgentError::KeyConflict),
+                }
+            }
+            Known::Waits(queued, true) => Ok(Some(Prompted::Queued(queued))),
+            Known::Waits(_, false) => Err(AgentError::KeyConflict),
+            Known::Returned => Err(AgentError::Unqueued),
+            // It went into a turn before this process started. The log says which one:
+            // the turn that ends after the message.
+            Known::Steered(queued, seq) => {
+                let mut events = read_log(&*self.store, &session.id, seq).await?.into_iter();
+                let message = events.find_map(|(seq, event)| match event {
+                    SessionEvent::UserMessage {
+                        input,
+                        queued: Some(id),
+                    } if id == queued => Some((seq, input)),
+                    _ => None,
+                });
+                let (seq, before) = message.ok_or_else(|| internal("the log lost an input"))?;
+                let ended = events.find_map(|(_, event)| match event {
+                    SessionEvent::TurnEnded { turn, .. } => Some(turn),
+                    _ => None,
+                });
+                let open = || session.data().open_turn.clone().map(|(turn, _)| turn);
+                let turn = ended.or_else(open);
+                let turn = turn.ok_or_else(|| internal("the log lost the turn of an input"))?;
+                let mut data = session.data();
+                data.steered.remove(key);
+                data.prompts.insert(key.clone(), (turn.clone(), seq));
+                drop(data);
+                same(turn, &before)
+            }
+        }
+    }
+
     async fn start(
         self: Arc<Self>,
         session: Arc<Session>,
         input: UserInput,
         key: RequestKey,
-    ) -> Result<TurnId> {
+        busy: WhenBusy,
+    ) -> Result<Prompted> {
         let log = session.log.lock().await;
-        let known = session.data().prompts.get(&key).cloned();
-        if let Some((turn, seq)) = known {
-            let read = self.store.read(&session.id, seq - 1, 1).await;
-            let first = read.map_err(internal)?.into_iter().next();
-            let same = matches!(
-                first.and_then(decode),
-                Some(SessionEvent::UserMessage { input: before }) if before == input
-            );
-            return if same {
-                Ok(turn)
-            } else {
-                Err(AgentError::KeyConflict)
-            };
+        if let Some(prompted) = self.prompted(&session, &input, &key).await? {
+            return Ok(prompted);
         }
 
-        // A turn of a child ends at the latest with the turn that opened it.
-        let cancel = match &session.parent {
-            Some(parent) => {
-                let token = self.session(&parent.session)?.token_of(&parent.turn);
-                token.ok_or(AgentError::SessionClosed)?.child_token()
-            }
-            None => self.ctx.stop_token(),
-        };
-        {
+        let (is_running, waiting) = {
             let data = session.data();
-            if data.running.is_some() {
-                return Err(AgentError::SessionBusy);
+            (data.running.is_some(), data.queue.len())
+        };
+        if is_running {
+            let how = match busy {
+                WhenBusy::Reject => return Err(AgentError::SessionBusy),
+                WhenBusy::Queue => QueueKind::Queue,
+                WhenBusy::Steer => QueueKind::Steer,
+            };
+            if waiting >= MAX_QUEUE {
+                return Err(AgentError::QueueFull);
             }
-            if data.open_turn.is_some() {
-                let why = "an earlier turn of this session could not be ended, see the log";
-                return Err(internal(why));
-            }
+            let queued = QueuedId::random();
+            let event = SessionEvent::InputQueued {
+                queued: queued.clone(),
+                input,
+                key,
+                how,
+            };
+            self.append(&session, &[event]).await?;
+            return Ok(Prompted::Queued(queued));
         }
+        if session.data().open_turn.is_some() {
+            let why = "an earlier turn of this session could not be ended, see the log";
+            return Err(internal(why));
+        }
+
+        let cancel = self.token_for(&session)?;
         let agent = self.agent(&session.agent);
         let turn = Turn {
             id: TurnId::random(),
             session: session.clone(),
             agent: agent.ok_or_else(|| AgentError::AgentUnavailable(session.agent.clone()))?,
             model: self.model(&session).ok_or(AgentError::NoModel)?,
+            effort: session.data().effort.clone(),
             cancel: cancel.clone(),
         };
         session.data().running = Some(Running {
@@ -383,7 +567,10 @@ impl Service {
         let id = turn.id.clone();
         self.state().turns.insert(id.clone(), session.id.clone());
         let events = [
-            SessionEvent::UserMessage { input },
+            SessionEvent::UserMessage {
+                input,
+                queued: None,
+            },
             SessionEvent::TurnStarted {
                 turn: id.clone(),
                 key,
@@ -399,13 +586,154 @@ impl Service {
         let service = self.clone();
         let started = self.ctx.spawn(async move { service.run(turn).await });
         started.map_err(internal)?;
-        Ok(id)
+        Ok(Prompted::Turn(id))
+    }
+
+    /// The turn that the oldest input in the queue starts, with the events that start
+    /// it. `None` when nothing waits or no turn can start now.
+    pub fn next_turn(&self, session: &Arc<Session>) -> Option<(Turn, [SessionEvent; 2])> {
+        let waiting = session.data().queue.first().cloned()?;
+        let cancel = self.token_for(session).ok()?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let turn = Turn {
+            id: TurnId::random(),
+            session: session.clone(),
+            agent: self.agent(&session.agent)?,
+            model: self.model(session)?,
+            effort: session.data().effort.clone(),
+            cancel,
+        };
+        let events = [
+            SessionEvent::UserMessage {
+                input: waiting.input,
+                queued: Some(waiting.id),
+            },
+            SessionEvent::TurnStarted {
+                turn: turn.id.clone(),
+                key: waiting.key,
+            },
+        ];
+        Some((turn, events))
+    }
+
+    /// A turn is in the log and runs from now on.
+    pub fn turn_started(&self, turn: &Turn) {
+        let session = &turn.session;
+        let mut state = self.state();
+        state.turns.insert(turn.id.clone(), session.id.clone());
+        drop(state);
+        session.data().running = Some(Running {
+            turn: turn.id.clone(),
+            cancel: turn.cancel.clone(),
+            reason: None,
+        });
+    }
+
+    async fn take_back(self: Arc<Self>, session: Arc<Session>, queued: QueuedId) -> Result<()> {
+        let _log = session.log.lock().await;
+        if !session.data().queue.iter().any(|w| w.id == queued) {
+            return Ok(());
+        }
+        let event = SessionEvent::InputUnqueued {
+            queued,
+            reason: UnqueueReason::User,
+        };
+        self.append(&session, &[event]).await?;
+        Ok(())
+    }
+
+    async fn rename(self: Arc<Self>, session: Arc<Session>, title: Option<String>) -> Result<()> {
+        let title = title.as_deref().map(valid_title).transpose()?;
+        let _log = session.log.lock().await;
+        let before = session.data().name.clone();
+        let is_same = match (&before, &title) {
+            (None, None) => true,
+            (Some((before, RenamedBy::User)), Some(title)) => before == title,
+            _ => false,
+        };
+        if is_same {
+            return Ok(());
+        }
+        let event = SessionEvent::SessionRenamed {
+            title,
+            by: RenamedBy::User,
+        };
+        self.append(&session, &[event]).await?;
+        Ok(())
+    }
+
+    async fn archive(self: Arc<Self>, session: Arc<Session>, archived: bool) -> Result<()> {
+        if session.parent.is_some() {
+            return Err(AgentError::SessionClosed);
+        }
+        let _log = session.log.lock().await;
+        if session.data().archived == archived {
+            return Ok(());
+        }
+        let event = SessionEvent::SessionArchived { archived };
+        self.append(&session, &[event]).await?;
+        // The sessions below it follow.
+        for other in self.family(&session) {
+            self.changed(&other.id);
+        }
+        Ok(())
+    }
+
+    async fn change_mode(self: Arc<Self>, session: Arc<Session>, mode: Mode) -> Result<()> {
+        let _log = session.log.lock().await;
+        if session.data().mode == mode {
+            return Ok(());
+        }
+        self.append(&session, &[SessionEvent::ModeChanged { mode }])
+            .await?;
+        Ok(())
+    }
+
+    async fn delete(self: Arc<Self>, id: SessionId) -> Result<()> {
+        // No child session is made in the meantime.
+        let _creating = self.creating.lock().await;
+        let Ok(session) = self.session(&id) else {
+            return Ok(());
+        };
+        if session.parent.is_some() {
+            return Err(AgentError::SessionClosed);
+        }
+        let family = self.family(&session);
+        let mut logs = Vec::new();
+        for member in &family {
+            logs.push(member.log.lock().await);
+        }
+        let is_busy = |member: &Arc<Session>| {
+            let data = member.data();
+            data.running.is_some() || data.open_turn.is_some()
+        };
+        if family.iter().any(is_busy) {
+            return Err(AgentError::SessionBusy);
+        }
+        // The session itself is the last one. So when this stops in the middle, the
+        // user still sees it and can delete it again.
+        for member in &family {
+            self.store.delete(&member.id).await.map_err(internal)?;
+            member.deleted.cancel();
+            {
+                let mut state = self.state();
+                state.sessions.remove(&member.id);
+                state.keys.retain(|_, session| *session != member.id);
+                state.turns.retain(|_, session| *session != member.id);
+            }
+            self.tools.forget(&member.id).await;
+            self.changed(&member.id);
+        }
+        Ok(())
     }
 
     async fn change_model(
         self: Arc<Self>,
         session: Arc<Session>,
         model: Option<ModelId>,
+        effort: Option<Effort>,
     ) -> Result<()> {
         let _log = session.log.lock().await;
         {
@@ -413,11 +741,13 @@ impl Service {
             if data.running.is_some() {
                 return Err(AgentError::SessionBusy);
             }
-            if data.model == model {
+            if data.model == model && data.effort == effort {
                 return Ok(());
             }
         }
-        let changed = SessionEvent::ModelChanged { model };
+        let used = self.model_for(&session.agent, model.clone());
+        self.check_effort(used, effort.as_ref()).await?;
+        let changed = SessionEvent::ModelChanged { model, effort };
         self.append(&session, &[changed]).await?;
         Ok(())
     }
@@ -435,11 +765,41 @@ impl Service {
             Some(ApprovalState::Resolved(before)) => {
                 return Err(AgentError::AlreadyResolved(before.clone()));
             }
-            Some(ApprovalState::Waiting(_)) => {}
+            Some(ApprovalState::Waiting { offers, .. }) => match &answer {
+                Answer::Approve {
+                    remember: Some(remember),
+                } if !offers.contains(&remember.rule) => {
+                    let why = "the request does not offer this rule";
+                    return Err(AgentError::InvalidAnswer(why.to_string()));
+                }
+                Answer::Reject { note: Some(note) } if note.len() > MAX_INPUT_BYTES => {
+                    return Err(AgentError::TooLarge);
+                }
+                _ => {}
+            },
         }
-        // This also wakes up who asked.
+        let for_directory = match &answer {
+            Answer::Approve {
+                remember:
+                    Some(Remember {
+                        rule,
+                        scope: RuleScope::Directory,
+                    }),
+            } => Some(rule.clone()),
+            _ => None,
+        };
+        // This also wakes up who asked, and the rule counts for this session from now.
         let resolved = SessionEvent::ApprovalResolved { approval, answer };
         self.append(&session, &[resolved]).await?;
+        if let Some(rule) = for_directory {
+            let (rules, dir) = (self.rules.clone(), session.cwd.clone());
+            let added = tokio::task::spawn_blocking(move || rules.add(&dir, rule)).await;
+            if let Err(error) = added.map_err(std::io::Error::other).and_then(|added| added) {
+                // The answer is in the log, so the call runs. Only later sessions ask
+                // again.
+                tracing::error!(session = %session.id, %error, "cannot keep a rule");
+            }
+        }
         Ok(())
     }
 
@@ -456,10 +816,14 @@ impl Service {
             turn: request.turn,
             call: request.call,
             parent: request.parent,
+            offers: request.offers.clone(),
         };
         self.append(&session, &[requested]).await?;
         let (send, answer) = oneshot::channel();
-        let waiting = ApprovalState::Waiting(send);
+        let waiting = ApprovalState::Waiting {
+            answer: send,
+            offers: request.offers,
+        };
         session.data().approvals.insert(approval, waiting);
         self.changed(&session.id);
         Ok(answer)
@@ -468,6 +832,21 @@ impl Service {
 
 fn invalid(path: &Path, why: impl std::fmt::Display) -> AgentError {
     AgentError::InvalidCwd(format!("{}: {why}", path.display()))
+}
+
+/// A name for a session: one line that fits a list.
+fn valid_title(title: &str) -> Result<String> {
+    let title = title.trim();
+    let why = if title.is_empty() {
+        "it is empty".to_string()
+    } else if title.chars().count() > MAX_TITLE {
+        format!("it has more than {MAX_TITLE} characters")
+    } else if title.contains(char::is_control) {
+        "it has a control character".to_string()
+    } else {
+        return Ok(title.to_string());
+    };
+    Err(AgentError::InvalidTitle(why))
 }
 
 /// The Services. A request needs a task that owns the service, so this holds an `Arc`.
@@ -506,9 +885,9 @@ impl AgentService for Handle {
 
     async fn list_sessions(&self, after: Option<SessionCursor>, limit: u32) -> Result<SessionPage> {
         let mut all: Vec<_> = self.sessions().iter().map(|s| self.info(s)).collect();
-        let place = |info: &SessionInfo| (info.updated_at, info.id.clone());
+        let place = |info: &SessionInfo| (info.active_at, info.id.clone());
         if let Some(after) = after {
-            let after = (after.updated_at, after.id);
+            let after = (after.active_at, after.id);
             all.retain(|info| place(info) < after);
         }
         all.sort_by_key(|info| std::cmp::Reverse(place(info)));
@@ -516,7 +895,7 @@ impl AgentService for Handle {
         let more = all.len() > limit;
         all.truncate(limit);
         let next = all.last().filter(|_| more).map(|info| SessionCursor {
-            updated_at: info.updated_at,
+            active_at: info.active_at,
             id: info.id.clone(),
         });
         Ok(SessionPage {
@@ -529,9 +908,20 @@ impl AgentService for Handle {
         Ok(follow::sessions(self.0.clone()))
     }
 
-    async fn set_model(&self, session: SessionId, model: Option<ModelId>) -> Result<()> {
+    async fn set_model(
+        &self,
+        session: SessionId,
+        model: Option<ModelId>,
+        effort: Option<Effort>,
+    ) -> Result<()> {
         let session = self.find(&session).await?;
-        self.detached(self.0.clone().change_model(session, model))
+        self.detached(self.0.clone().change_model(session, model, effort))
+            .await
+    }
+
+    async fn set_mode(&self, session: SessionId, mode: Mode) -> Result<()> {
+        let session = self.find(&session).await?;
+        self.detached(self.0.clone().change_mode(session, mode))
             .await
     }
 
@@ -540,13 +930,62 @@ impl AgentService for Handle {
         session: SessionId,
         input: UserInput,
         key: RequestKey,
-    ) -> Result<TurnId> {
+        busy: WhenBusy,
+    ) -> Result<Prompted> {
         if input.text.len() > MAX_INPUT_BYTES {
             return Err(AgentError::TooLarge);
         }
         let session = self.find(&session).await?;
-        self.detached(self.0.clone().start(session, input, key))
+        self.detached(self.0.clone().start(session, input, key, busy))
             .await
+    }
+
+    async fn unqueue(&self, session: SessionId, queued: QueuedId) -> Result<()> {
+        let session = self.find(&session).await?;
+        self.detached(self.0.clone().take_back(session, queued))
+            .await
+    }
+
+    async fn rename_session(&self, session: SessionId, title: Option<String>) -> Result<()> {
+        let session = self.find(&session).await?;
+        self.detached(self.0.clone().rename(session, title)).await
+    }
+
+    async fn set_archived(&self, session: SessionId, archived: bool) -> Result<()> {
+        let session = self.find(&session).await?;
+        self.detached(self.0.clone().archive(session, archived))
+            .await
+    }
+
+    async fn delete_session(&self, session: SessionId) -> Result<()> {
+        self.detached(self.0.clone().delete(session)).await
+    }
+
+    async fn list_rules(&self, dir: Option<PathBuf>) -> Result<Vec<StoredRule>> {
+        // The rules have the real path of the directory, like the sessions.
+        let dir = dir.map(|dir| {
+            let dir = from_home(&dir);
+            std::fs::canonicalize(&dir).unwrap_or(dir)
+        });
+        Ok(self.rules.list(dir.as_deref()))
+    }
+
+    async fn remove_rule(&self, rule: RuleId) -> Result<()> {
+        let rules = self.rules.clone();
+        let removed = tokio::task::spawn_blocking(move || rules.remove(&rule)).await;
+        removed.map_err(internal)?.map_err(internal)
+    }
+
+    async fn list_providers(&self) -> Result<Vec<ProviderInfo>> {
+        Ok(self.llm.providers())
+    }
+
+    async fn set_api_key(&self, provider: ProviderId, key: Option<Secret>) -> Result<()> {
+        let set = self.llm.set_api_key(provider, key).await;
+        set.map_err(|error| match error.kind {
+            LlmErrorKind::Refused => AgentError::Refused(error.message),
+            _ => internal(error),
+        })
     }
 
     async fn cancel(&self, turn: TurnId) -> Result<()> {

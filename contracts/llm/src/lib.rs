@@ -65,6 +65,40 @@ impl<'de> Deserialize<'de> for ModelId {
 pub struct ModelInfo {
     pub id: ModelId,
     pub context_window: Option<u64>,
+    /// The reasoning efforts that the model can use. Empty when it has no such setting.
+    #[serde(default)]
+    pub efforts: Vec<Effort>,
+}
+
+/// How much a model reasons, for example `low`, `high` or `max`. Each model has its own
+/// levels, and [`ModelInfo::efforts`] lists them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Effort(pub String);
+
+impl fmt::Display for Effort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A provider of the table, and where its key comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub id: ProviderId,
+    pub auth: AuthKind,
+    /// [`KeySource::None`] for a provider with Sign in with ChatGPT.
+    pub key: KeySource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    /// The environment variable has a key. A key in the file is not used then.
+    Env,
+    /// The file `keys/<provider>` in the config directory.
+    File,
+    None,
 }
 
 /// Tokens of one or more model calls.
@@ -147,9 +181,14 @@ pub enum Block {
         /// The text as the model wrote it. It should be JSON, but it can be broken.
         arguments: String,
     },
-    /// Reasoning in the form of the protocol that made it. It is kept as it is and only
-    /// that protocol can read it.
-    Reasoning { data: Value },
+    /// Reasoning. `data` has the form of the protocol that made it. It is kept as it
+    /// is and only that protocol can read it.
+    Reasoning {
+        data: Value,
+        /// What a person can read of it. Empty when the provider gave no text.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        summary: String,
+    },
 }
 
 /// A tool as the model sees it.
@@ -169,13 +208,19 @@ pub struct LlmRequest {
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    /// `None` leaves the choice to the provider. A level that the model does not list is
+    /// not sent either.
+    pub effort: Option<Effort>,
 }
 
 /// What a call reports while it runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LlmEvent {
     Text(String),
-    /// The call failed and starts again. The text so far is not part of the reply.
+    /// A part of the readable reasoning, see [`Block::Reasoning`].
+    Reasoning(String),
+    /// The call failed and starts again. The text and the reasoning so far are not
+    /// part of the reply.
     Retry {
         error: String,
         wait: Duration,
@@ -270,6 +315,13 @@ pub trait Llm: Send + Sync {
 
     /// The model for sessions and agents that do not name one.
     fn default_model(&self) -> Option<ModelId>;
+
+    /// Every provider of the table.
+    fn providers(&self) -> Vec<ProviderInfo>;
+
+    /// Puts a key into the file `keys/<provider>` on this machine, or removes that file
+    /// with `None`. The next call uses it. The key is in no log and in no return value.
+    async fn set_api_key(&self, provider: ProviderId, key: Option<Secret>) -> Result<(), LlmError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -308,6 +360,11 @@ pub struct ProtocolRequest {
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    /// The model list says that the model reasons. Then the request asks for the
+    /// readable form of the reasoning. Models that do not reason can refuse that.
+    pub reasoning: bool,
+    /// A level that the model lists.
+    pub effort: Option<Effort>,
 }
 
 /// What a protocol plugin returns. `llm-core` adds the origin.

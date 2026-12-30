@@ -51,8 +51,10 @@ pub mod agent {
     use std::path::PathBuf;
 
     use contract_agent::{
-        AGENT_SERVICE, AgentError, AgentInfo, Answer, ApprovalId, Listing, ModelId, ModelInfo,
-        RequestKey, Seq, SessionCursor, SessionId, SessionOpts, SessionPage, TurnId, UserInput,
+        AGENT_SERVICE, AgentError, AgentInfo, Answer, ApprovalId, Effort, Listing, Mode, ModelId,
+        ModelInfo, Prompted, ProviderId, ProviderInfo, QueuedId, RequestKey, RuleId, Secret, Seq,
+        SessionCursor, SessionId, SessionOpts, SessionPage, StoredRule, TurnId, UserInput,
+        WhenBusy,
     };
 
     use super::Subscribed;
@@ -64,9 +66,18 @@ pub mod agent {
         "agent.service.list_directories" ListDirectories { path: Option<PathBuf> } -> Listing;
         "agent.service.list_sessions" ListSessions { after: Option<SessionCursor>, limit: u32 } -> SessionPage;
         "agent.service.watch_sessions" WatchSessions {} -> Subscribed;
-        "agent.service.set_model" SetModel { session: SessionId, model: Option<ModelId> } -> ();
-        "agent.service.prompt" Prompt { session: SessionId, input: UserInput, key: RequestKey } -> TurnId;
+        "agent.service.set_model" SetModel { session: SessionId, model: Option<ModelId>, effort: Option<Effort> } -> ();
+        "agent.service.set_mode" SetMode { session: SessionId, mode: Mode } -> ();
+        "agent.service.prompt" Prompt { session: SessionId, input: UserInput, key: RequestKey, busy: WhenBusy } -> Prompted;
+        "agent.service.unqueue" Unqueue { session: SessionId, queued: QueuedId } -> ();
         "agent.service.cancel" Cancel { turn: TurnId } -> ();
+        "agent.service.rename_session" RenameSession { session: SessionId, title: Option<String> } -> ();
+        "agent.service.set_archived" SetArchived { session: SessionId, archived: bool } -> ();
+        "agent.service.delete_session" DeleteSession { session: SessionId } -> ();
+        "agent.service.list_rules" ListRules { dir: Option<PathBuf> } -> Vec<StoredRule>;
+        "agent.service.remove_rule" RemoveRule { rule: RuleId } -> ();
+        "agent.service.list_providers" ListProviders {} -> Vec<ProviderInfo>;
+        "agent.service.set_api_key" SetApiKey { provider: ProviderId, key: Option<Secret> } -> ();
         "agent.service.respond" Respond { session: SessionId, approval: ApprovalId, answer: Answer } -> ();
         "agent.service.subscribe" Subscribe { session: SessionId, after: Option<Seq> } -> Subscribed;
     }

@@ -12,5 +12,5 @@ mod view;
 mod work;
 
 pub use crate::thread::{UiGone, UiLoop, UiThread, ui_thread};
-pub use crate::view::{ViewFactory, ViewHost};
+pub use crate::view::{ViewFactory, ViewHost, ViewInfo};
 pub use crate::work::{Followed, follow, on_runtime};

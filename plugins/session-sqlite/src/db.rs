@@ -118,6 +118,12 @@ pub fn append(
     Ok(stored)
 }
 
+/// Removes all events of a session.
+pub fn delete(db: &Connection, session: &SessionId) -> anyhow::Result<()> {
+    db.execute("DELETE FROM events WHERE session = ?1", [session.as_str()])?;
+    Ok(())
+}
+
 const COLUMNS: &str = "session, seq, at, kind, json";
 
 fn event(row: &Row<'_>) -> rusqlite::Result<StoredEvent> {

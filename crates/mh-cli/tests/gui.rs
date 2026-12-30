@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use auth_siwc::AuthSiwc;
 use common::remote::{Proxy, TOKEN, free_addr, rpc_server};
-use common::{FakeLlm, Step, app, call, key, plugin, text};
+use common::{FakeLlm, PromptNow, Step, app, call, key, plugin, text};
 use contract_auth::{AuthService, ProviderId};
 use contract_ui::{Action, Command, DataContribution, StatusItem, UiRegistry};
 use mh_cli::{BUILT_IN_PROFILES, Host, Table, Window, build, launch};
@@ -24,11 +24,24 @@ use tokio::sync::mpsc;
 use ui_auth::UiAuth;
 use ui_native_api::testing::Screen;
 
+/// Keeps the notifications that would go to the system, and what a click on each does.
+#[derive(Default)]
+struct Notifications(Mutex<Vec<(String, String, Option<ui_shell::Clicked>)>>);
+
+impl ui_shell::Notifier for Notifications {
+    fn show(&self, title: &str, body: &str, clicked: ui_shell::Clicked) -> Result<(), String> {
+        let shown = (title.to_string(), body.to_string(), Some(clicked));
+        self.0.lock().unwrap().push(shown);
+        Ok(())
+    }
+}
+
 struct Test {
     screen: Screen,
     tokio: tokio::runtime::Runtime,
     window: Window,
     closed: mpsc::UnboundedReceiver<()>,
+    notifications: Arc<Notifications>,
 }
 
 type Plugins = Vec<Arc<dyn Plugin>>;
@@ -39,16 +52,28 @@ impl Test {
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build();
+        let notifications = Arc::new(Notifications::default());
         let window = Window {
             ui: screen.ui.clone(),
             closed: send,
+            notifier: Some(notifications.clone()),
         };
         Self {
             screen,
             tokio: tokio.unwrap(),
             window,
             closed,
+            notifications,
         }
+    }
+
+    /// Waits for the next notification that would go to the system.
+    fn notification(&mut self) -> (String, String, Option<ui_shell::Clicked>) {
+        let all = self.notifications.clone();
+        let is_there = |_: &mut Screen| !all.0.lock().unwrap().is_empty();
+        self.screen.until("notification of the system", is_there);
+        let shown = self.notifications.0.lock().unwrap().pop();
+        shown.expect("it was there")
     }
 
     /// Waits for work on tokio, while the app loop runs.
@@ -118,6 +143,763 @@ fn a_conversation_on_the_desktop() {
     test.screen.shows("The turn was cancelled");
     test.wait(async move { runtime.shutdown().await });
     assert_eq!(test.screen.windows(), 0);
+}
+
+/// Whether one of the texts of the window is exactly this.
+fn says(screen: &mut Screen, text: &str) -> bool {
+    screen.text().iter().any(|said| said == text)
+}
+
+#[test]
+fn the_window_keeps_its_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("mh/state/window.json");
+    let left = |file: &Path| -> serde_json::Value {
+        let state = std::fs::read(file).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        state["shell"]["left"].clone()
+    };
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.shows("Hide the left sidebar");
+    assert!(says(&mut test.screen, "Sessions"));
+    // A slot without a view takes no room, and has no switch.
+    for nothing in ["right sidebar", "bottom panel"] {
+        assert!(!test.screen.has(nothing), "{nothing}");
+    }
+
+    // The border of the side follows the mouse, between its limits.
+    test.screen.drag((264.0, 400.0), (400.0, 400.0));
+    test.screen.click("Hide the left sidebar");
+    test.screen.shows("Show the left sidebar");
+    assert!(!says(&mut test.screen, "Sessions"));
+    // The conversation is still there.
+    assert!(test.screen.has("Message"));
+    test.screen.press("secondary-b");
+    test.screen.shows("Hide the left sidebar");
+    assert!(says(&mut test.screen, "Sessions"));
+    test.screen.drag((400.0, 400.0), (2000.0, 400.0));
+    test.screen.press("secondary-b");
+    test.screen.shows("Show the left sidebar");
+
+    // A window that is too narrow hides the side, but does not forget that it is open.
+    test.screen.press("secondary-b");
+    test.screen.resize(700.0, 800.0);
+    test.screen
+        .until("a hidden side", |screen| !says(screen, "Sessions"));
+    assert!(test.screen.has("Hide the left sidebar"));
+    test.screen.resize(1200.0, 800.0);
+    test.screen
+        .until("the side", |screen| says(screen, "Sessions"));
+    test.screen.press("secondary-b");
+    test.screen.shows("Show the left sidebar");
+    test.wait(async move { runtime.shutdown().await });
+    let kept = left(&state);
+    assert_eq!(kept["open"], false);
+    assert_eq!(kept["size"], 640.0, "{kept}");
+
+    // The next window is like the last one.
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.shows("Show the left sidebar");
+    assert!(!says(&mut test.screen, "Sessions"));
+    test.screen.click("Show the left sidebar");
+    test.screen
+        .until("the side", |screen| says(screen, "Sessions"));
+    test.screen.drag((640.0, 400.0), (300.0, 400.0));
+    test.wait(async move { runtime.shutdown().await });
+    let kept = left(&state);
+    assert_eq!(kept["open"], true);
+    let size = kept["size"].as_f64().unwrap();
+    assert!((size - 300.0).abs() < 4.0, "{size}");
+}
+
+#[test]
+fn the_settings_of_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mh/config/window.toml");
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.shows("Hide the left sidebar");
+
+    test.screen.press("secondary-,");
+    test.screen.shows("Close the settings");
+    assert!(
+        !test.screen.has("Hide the left sidebar"),
+        "the settings cover the window"
+    );
+    test.screen.click("Appearance");
+    test.screen.click("Dark");
+    test.screen.click("Larger");
+    test.screen.shows("Text size 17");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("theme = \"dark\""), "{written}");
+    assert!(written.contains("font_size = 17.0"), "{written}");
+
+    // The next keys with a modifier become the shortcut of a command.
+    let toggle = "Show or hide the left sidebar";
+    test.screen.click("Keyboard shortcuts");
+    test.screen.shows(&format!("{toggle}: secondary-b"));
+    test.screen
+        .click(&format!("Change the shortcut of {toggle}"));
+    test.screen.shows(&format!("{toggle}: press the keys"));
+    test.screen.press("y");
+    test.screen.press("secondary-shift-y");
+    test.screen.shows(&format!("{toggle}: secondary-shift-y"));
+    // Two commands with the same keys: the page says which one has them.
+    let settings = "Open the settings";
+    test.screen
+        .click(&format!("Change the shortcut of {settings}"));
+    test.screen.press("secondary-shift-y");
+    test.screen.shows("These keys already belong to");
+    test.screen
+        .click(&format!("Reset the shortcut of {settings}"));
+    test.screen
+        .until("no conflict", |screen| !screen.has("already belong"));
+    test.screen.shows(&format!("{settings}: secondary-,"));
+    // The search leaves only the commands that fit.
+    test.screen.click("Search the commands");
+    test.screen.write("bottom");
+    test.screen.until("fewer commands", |screen| {
+        !screen.has(&format!("{toggle}:"))
+    });
+    assert!(test.screen.has("Show or hide the bottom panel:"));
+
+    test.screen.click("Close the settings");
+    test.screen.shows("Hide the left sidebar");
+    test.screen.press("secondary-b");
+    assert!(
+        test.screen.has("Hide the left sidebar"),
+        "the old keys do nothing"
+    );
+    test.screen.press("secondary-shift-y");
+    test.screen.shows("Show the left sidebar");
+    test.wait(async move { runtime.shutdown().await });
+
+    // The next window has the same settings.
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.shows("Show the left sidebar");
+    test.screen.press("secondary-shift-y");
+    test.screen.shows("Hide the left sidebar");
+    test.screen.click("Settings");
+    test.screen.click("Appearance");
+    test.screen.shows("Text size 17");
+    test.screen.click("Default");
+    test.screen
+        .until("the size of before", |screen| !screen.has("Text size 17"));
+    test.screen.press("escape");
+    test.screen.shows("Hide the left sidebar");
+    test.wait(async move { runtime.shutdown().await });
+
+    // A file that cannot be read does not keep the window closed.
+    std::fs::write(&file, "[appearance]\ncolour = 1\n").unwrap();
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.shows("are not used");
+    test.screen.shows("line 2");
+    test.screen.press("secondary-b");
+    test.screen.shows("Show the left sidebar");
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
+fn the_list_of_the_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let (parts, slow) = mpsc::unbounded_channel();
+    llm.push([
+        Step::Reply(vec![text("Done.")]),
+        Step::Slow(slow),
+        Step::Reply(vec![call("c", "shell", json!({"command": "echo hi"}))]),
+        Step::Fail(contract_llm::LlmError::new(
+            contract_llm::LlmErrorKind::Refused,
+            "no",
+        )),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.set_in_front(true);
+    test.screen.shows("No session yet.");
+    test.screen.write("First task");
+    test.screen.press("enter");
+    test.screen.shows("Answer: Done.");
+    // The sessions of a directory are under its name.
+    let name = dir.path().file_name().unwrap().to_string_lossy();
+    let name = name.to_string();
+    test.screen
+        .shows(&format!("Directory {name}, 1 sessions, open"));
+
+    // A click on the title gives the session another name.
+    test.screen.click("Rename First task");
+    test.screen.press("secondary-a");
+    test.screen.write("  Parser ");
+    test.screen.press("enter");
+    test.screen.shows("Rename Parser");
+    assert!(
+        says(&mut test.screen, "Parser"),
+        "the list has the name too"
+    );
+    // The same from the row, and a name that is given up.
+    test.screen.click("Actions for Parser");
+    test.screen.click("Rename");
+    test.screen.press("secondary-a");
+    test.screen.write("Lexer");
+    test.screen.press("enter");
+    test.screen.shows("Rename Lexer");
+
+    // An archived session leaves the list, and comes back from the settings.
+    test.screen.click("Actions for Lexer");
+    test.screen.click("Archive");
+    test.screen.shows("1 archived session");
+    test.screen.shows("No session fits.");
+    test.screen.click("1 archived session");
+    test.screen.shows("Archived session Lexer");
+    test.screen.click("Restore Lexer");
+    test.screen.shows("No session is archived.");
+    test.screen.click("Close the settings");
+    test.screen
+        .until("the session", |screen| says(screen, "Lexer"));
+    assert!(!test.screen.has("archived session"));
+
+    // A second session runs while the user looks at the first one.
+    test.screen.press("secondary-n");
+    test.screen.shows("Browse");
+    test.screen.write("Second task");
+    test.screen.press("enter");
+    test.screen.shows("Second task, running");
+    parts.send("Working".to_string()).unwrap();
+    test.screen.shows("Answer: Working");
+    test.screen.click("Lexer");
+    test.screen.shows("Answer: Done.");
+    test.screen.click("Show running");
+    test.screen
+        .until("only the running one", |screen| !says(screen, "Lexer"));
+    test.screen.click("Show all");
+    // Its turn ends: the list marks it, and the window says so.
+    drop(parts);
+    test.screen.shows("Second task, unread");
+    test.screen.shows("Second task: The turn is done.");
+    assert!(test.notifications.0.lock().unwrap().is_empty());
+    test.screen.click("Second task, unread");
+    test.screen
+        .until("a read session", |screen| says(screen, "Second task"));
+
+    // A call that waits for an answer, while the user is in another program.
+    test.screen.write("Run something");
+    test.screen.set_in_front(false);
+    test.screen.press("enter");
+    test.screen.shows("Second task, waits for you");
+    let shown = test.notification();
+    let (title, body, _) = shown;
+    assert_eq!(
+        (title.as_str(), body.as_str()),
+        ("Second task", "A call waits for your answer.")
+    );
+    test.screen.set_in_front(true);
+    test.screen.click("Show waiting");
+    test.screen
+        .until("only the waiting one", |screen| !says(screen, "Lexer"));
+    test.screen.click("Show all");
+    // The search looks at the titles. Its shortcut opens the list when it is closed.
+    test.screen.click("Hide the left sidebar");
+    test.screen.shows("Show the left sidebar");
+    test.screen.press("secondary-k");
+    test.screen
+        .until("the list", |screen| says(screen, "Sessions"));
+    test.screen.write("lex");
+    test.screen
+        .until("only what fits", |screen| !screen.has("Second task, waits"));
+    assert!(says(&mut test.screen, "Lexer"));
+    test.screen.press("secondary-a backspace");
+    test.screen.shows("Second task, waits for you");
+
+    // The user is somewhere else when the turn fails: the system tells it, and a click
+    // on that brings the session back.
+    test.screen.click("Lexer");
+    test.screen.shows("Answer: Done.");
+    test.screen.click("Second task, waits for you");
+    // The user goes away first: the turn can fail at once.
+    test.screen.set_in_front(false);
+    test.screen.click("Approve");
+    test.screen.shows("Second task, failed");
+    let shown = test.notification();
+    let (title, body, clicked) = shown;
+    assert_eq!(
+        (title.as_str(), body.as_str()),
+        ("Second task", "The turn failed.")
+    );
+    test.screen.click("Lexer");
+    test.screen.shows("Answer: Done.");
+    clicked.expect("something to click")();
+    test.screen.shows("The turn failed. Failed: no");
+
+    // A deleted session is gone, after one more question.
+    test.screen.click("Actions for Second task");
+    test.screen.click("Delete");
+    test.screen.click("Keep Second task");
+    test.screen.click("Actions for Second task");
+    test.screen.click("Delete");
+    test.screen.click("Delete Second task for good");
+    // An old notification can still name it.
+    test.screen.until("no session", |screen| {
+        !screen.has("Actions for Second task")
+    });
+    // The conversation of a session that is gone makes room for a new one.
+    test.screen.shows("Directory");
+    assert!(!test.screen.has("The turn failed"));
+    test.wait(async move { runtime.shutdown().await });
+
+    // The next window knows what the user has seen.
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen
+        .until("the session", |screen| says(screen, "Lexer"));
+    assert!(!test.screen.has("unread"));
+    test.wait(async move { runtime.shutdown().await });
+}
+
+/// The whole text of the first element that begins with `start`, as a screen reader
+/// says it.
+fn row(screen: &mut Screen, start: &str) -> String {
+    let all = screen.text();
+    let found = all.iter().find(|text| text.starts_with(start));
+    found
+        .cloned()
+        .unwrap_or_else(|| panic!("no row {start} in:\n{}", all.join("\n")))
+}
+
+#[test]
+fn the_rows_of_a_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let read = |id: &str, path: &str| call(id, "read_file", json!({"path": path}));
+    let reasoning = contract_llm::Block::Reasoning {
+        data: json!(1),
+        summary: "Let me look at both files.".into(),
+    };
+    let edit = json!({"path": "a.txt", "old": "two\n", "new": "2\n3\n"});
+    llm.push([
+        Step::Think(
+            "Let me look at both files.",
+            vec![
+                reasoning,
+                read("1", "a.txt"),
+                read("2", "b.txt"),
+                call("3", "list_dir", json!({})),
+            ],
+        ),
+        Step::Reply(vec![call("4", "edit_file", edit)]),
+        Step::Reply(vec![call("5", "shell", json!({"command": "echo it-ran"}))]),
+        Step::Reply(vec![text("All done.")]),
+        Step::Priced(vec![text("Nothing.")], 0.25),
+        Step::RetryAndHang("lost", "the real one"),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.set_in_front(true);
+    test.screen.shows("No session yet.");
+    test.screen.write("Change the file");
+    test.screen.press("enter");
+
+    // The thoughts of the model, and the calls that only look, on one row.
+    test.screen
+        .shows("Thought for 0s Let me look at both files.");
+    test.screen.shows("Looked 3 times");
+    // A change of a file asks with the change itself. Enter allows it once.
+    test.screen.shows("Tool edit_file, waits for you");
+    let asked = row(&mut test.screen, "Tool edit_file, waits for you");
+    assert!(asked.contains("\"old\": \"two\\n\""), "{asked}");
+    test.screen.press("enter");
+    test.screen.shows("Tool edit_file, done Edited a.txt +2 -1");
+    let written = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert_eq!(written, "one\n2\n3\n");
+    // A command says what it is, and Escape rejects it.
+    test.screen.shows("Tool shell, waits for you");
+    test.screen.press("escape");
+    test.screen.shows("Tool shell, failed echo it-ran");
+    test.screen.shows("Answer: All done.");
+    // The end of the turn: the time and the tokens of its four model calls.
+    test.screen
+        .shows("The turn is done. 0s \u{b7} 40 in \u{b7} 4 out");
+    assert!(test.screen.has("Copy the reply"));
+    assert!(test.screen.has("Context in the input 11"));
+
+    // A model with a price says what the turn cost.
+    test.screen.write("What did it cost");
+    test.screen.press("enter");
+    test.screen
+        .shows("The turn is done. 0s \u{b7} 10 in \u{b7} 1 out \u{b7} $0.250");
+
+    // A model call that starts again says why, and its first text is gone.
+    test.screen.write("Once more");
+    test.screen.press("enter");
+    test.screen.shows("Answer: the real one");
+    test.screen
+        .shows("The model call failed: busy. Trying again in 0s");
+    assert!(!test.screen.has("lost"));
+    test.screen.click("Stop");
+    test.screen
+        .shows("The turn was cancelled. Cancelled: cancelled by the user");
+    assert!(
+        !test.screen.has("Trying again"),
+        "the row is gone with the turn"
+    );
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
+fn messages_while_a_turn_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let (parts, slow) = mpsc::unbounded_channel();
+    llm.push([
+        Step::Slow(slow),
+        Step::Reply(vec![text("Second.")]),
+        Step::Hang("Third"),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.set_in_front(true);
+    test.screen.shows("No session yet.");
+    test.screen.write("one");
+    test.screen.press("enter");
+    parts.send("Working".to_string()).unwrap();
+    test.screen.shows("Answer: Working");
+    assert!(test.screen.has("Stop"));
+
+    // Enter puts the message into the queue, and the other key makes it a steer.
+    test.screen.write("two");
+    test.screen.shows("Queue");
+    test.screen.press("enter");
+    test.screen.shows("Queued: two");
+    test.screen.write("three");
+    test.screen.press("secondary-enter");
+    test.screen.shows("Steers: three");
+    assert_eq!(llm.requests.lock().unwrap().len(), 1);
+
+    // A message that waits can come back to the input, go the other way, or go away.
+    test.screen.click("Edit the waiting message two");
+    test.screen
+        .until("no waiting message", |screen| !screen.has("Queued: two"));
+    test.screen.until("the text", |screen| says(screen, "two"));
+    test.screen.write(" and more");
+    test.screen.press("enter");
+    test.screen.shows("Queued: two and more");
+    test.screen.click("Queue the waiting message three");
+    test.screen.shows("Queued: three");
+    test.screen.click("Remove the waiting message three");
+    test.screen
+        .until("one message", |screen| !screen.has("three"));
+    test.screen.click("Steer the waiting message two and more");
+    test.screen.shows("Steers: two and more");
+
+    // The turn is done: what waits starts the next one.
+    drop(parts);
+    test.screen.shows("You: two and more");
+    test.screen.shows("Answer: Second.");
+    assert!(!test.screen.has("Steers:"));
+
+    // A turn that is stopped gives its messages back to the input.
+    test.screen.write("x");
+    test.screen.press("enter");
+    test.screen.shows("Answer: Third");
+    test.screen.write("later");
+    test.screen.press("enter");
+    test.screen.shows("Queued: later");
+    test.screen.write("draft");
+    test.screen.press("secondary-enter");
+    test.screen.shows("Steers: draft");
+    test.screen.write("still typing");
+    test.screen.click("Stop");
+    test.screen.shows("The turn was cancelled");
+    test.screen
+        .until("no waiting message", |screen| !screen.has("Queued:"));
+    test.screen.until("the texts", |screen| {
+        says(screen, "still typing\nlater\ndraft")
+    });
+    assert_eq!(
+        llm.requests.lock().unwrap().len(),
+        3,
+        "nothing started a turn"
+    );
+
+    // In an empty input, the arrows go through what was sent.
+    test.screen.press("secondary-a backspace");
+    test.screen.press("up");
+    test.screen
+        .until("the last message", |screen| says(screen, "x"));
+    test.screen.press("up");
+    test.screen
+        .until("the one before", |screen| says(screen, "two and more"));
+    test.screen.press("down");
+    test.screen
+        .until("the last message", |screen| says(screen, "x"));
+    test.screen.press("down");
+    test.screen
+        .until("an empty input", |screen| !says(screen, "x"));
+    test.wait(async move { runtime.shutdown().await });
+
+    // What was typed and not sent is still there in the next window.
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.shows("You: two and more");
+    test.screen.write("not sent");
+    test.wait(async move { runtime.shutdown().await });
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen
+        .until("the draft", |screen| says(screen, "not sent"));
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
+fn the_answers_to_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let shell = |id: &str, command: &str| call(id, "shell", json!({"command": command}));
+    let write = |id: &str| call(id, "write_file", json!({"path": "a.txt", "content": "x"}));
+    let done = || Step::Reply(vec![text("Ok.")]);
+    llm.push([
+        Step::Reply(vec![shell("1", "echo one")]),
+        Step::Reply(vec![shell("2", "echo one two"), shell("3", "ls -a")]),
+        done(),
+        Step::Reply(vec![write("4")]),
+        done(),
+        // The second session.
+        Step::Reply(vec![write("5"), shell("6", "echo one")]),
+        done(),
+        // After the rule was removed.
+        Step::Reply(vec![write("7")]),
+        done(),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.set_in_front(true);
+    test.screen.shows("No session yet.");
+    test.screen.write("First");
+    test.screen.press("enter");
+
+    // For this session: the same command does not ask again.
+    test.screen.shows("Tool shell, waits for you");
+    assert!(test.screen.has("this session"));
+    test.screen.click("Always allow `echo one`");
+    test.screen.shows("Tool shell, done echo one two");
+    // A rejection with a word for the model.
+    test.screen.shows("Tool shell, waits for you");
+    test.screen.click("What to do in place of this");
+    test.screen.write("use the list tool");
+    test.screen.press("enter");
+    test.screen.shows("Tool shell, failed ls -a");
+    test.screen.shows("Answer: Ok.");
+    let results = |llm: &FakeLlm| -> Vec<String> {
+        let request = llm.last_request();
+        let result = |message: &contract_llm::Message| match message {
+            contract_llm::Message::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        };
+        request.messages.iter().filter_map(result).collect()
+    };
+    let told = results(&llm).pop().unwrap();
+    assert!(told.ends_with("says: use the list tool"), "{told}");
+
+    // For the directory: the rule outlives the session.
+    test.screen.write("Second");
+    test.screen.press("enter");
+    test.screen.shows("Tool write_file, waits for you");
+    test.screen.click("this directory");
+    test.screen.click("Always allow write_file");
+    test.screen.shows("Tool write_file, done Wrote a.txt +1 -0");
+    test.screen
+        .shows("The turn is done. 0s \u{b7} 20 in \u{b7} 2 out");
+
+    // A new session of the directory: the file is written without a question, and the
+    // rule of the other session does not count here.
+    test.screen.press("secondary-n");
+    test.screen.shows("Browse");
+    test.screen.write("Third");
+    test.screen.press("enter");
+    test.screen.shows("Tool write_file, done Wrote a.txt +1 -0");
+    test.screen.shows("Tool shell, waits for you");
+    test.screen.click("Approve");
+    test.screen.shows("Tool shell, done echo one");
+    test.screen.shows("Answer: Ok.");
+
+    // The settings list the rule, and without it the question comes back.
+    test.screen.press("secondary-,");
+    test.screen.click("Permissions");
+    test.screen.click("Read the rules again");
+    test.screen.shows("Rule: Every call of write_file in ");
+    let rule = row(
+        &mut test.screen,
+        "Remove the rule: Every call of write_file",
+    );
+    test.screen.click(&rule);
+    test.screen.shows("No rule is kept for a directory.");
+    test.screen.click("Close the settings");
+    test.screen.press("secondary-n");
+    test.screen.shows("Browse");
+    test.screen.write("Fourth");
+    test.screen.press("enter");
+    test.screen.shows("Tool write_file, waits for you");
+    test.screen.click("Reject");
+    test.screen.shows("Answer: Ok.");
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
+fn the_model_and_the_mode_of_a_session() {
+    use contract_agent::{Effort, ModelInfo};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let model = |id: &str, efforts: &[&str]| ModelInfo {
+        id: id.parse().unwrap(),
+        context_window: Some(200_000),
+        efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
+    };
+    *llm.models.lock().unwrap() = vec![
+        model("fake/default", &["low", "high"]),
+        model("fake/plain", &[]),
+        model("other/hidden", &[]),
+    ];
+    let write = |id: &str| call(id, "write_file", json!({"path": "a.txt", "content": "x"}));
+    llm.push([
+        Step::Reply(vec![write("1")]),
+        Step::Reply(vec![text("Ok.")]),
+        Step::Reply(vec![write("2")]),
+        Step::Reply(vec![text("Again.")]),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.set_in_front(true);
+    test.screen.shows("No session yet.");
+
+    // A model that has levels shows the menu for them.
+    assert!(!test.screen.has("Default effort"));
+    test.screen.click("Default model");
+    test.screen.click("fake/default");
+    test.screen.click("Default effort");
+    test.screen.click("Effort high");
+    test.screen.shows("Effort high");
+    test.screen.click("Ask before changes");
+    test.screen.click("Accept edits");
+    test.screen.shows("Accept edits");
+    test.screen.click("Message");
+    test.screen.write("Write it");
+    test.screen.press("enter");
+    // The new session has all three: no question, and the model got the level.
+    test.screen.shows("Tool write_file, done Wrote a.txt +1 -0");
+    test.screen.shows("Answer: Ok.");
+    let request = llm.last_request();
+    assert_eq!(request.model.to_string(), "fake/default");
+    assert_eq!(request.effort, Some(Effort("high".into())));
+    test.screen.shows("Context in the input 11 of 200.0k");
+
+    // A model without levels has no such menu, and the level does not go with it.
+    test.screen.click("fake/default");
+    test.screen.click("fake/plain");
+    test.screen
+        .until("no levels", |screen| !screen.has("Effort high"));
+    test.screen.shows("Now with fake/plain");
+    // The mode can change in a session that is there.
+    test.screen.click("Accept edits");
+    test.screen.click("Ask before changes");
+    test.screen.shows("Ask before changes");
+    test.screen.click("Message");
+    test.screen.write("Once more");
+    test.screen.press("enter");
+    test.screen.shows("Tool write_file, waits for you");
+    test.screen.click("Approve");
+    test.screen.shows("Answer: Again.");
+    let request = llm.last_request();
+    assert_eq!(
+        (request.model.to_string().as_str(), request.effort),
+        ("fake/plain", None)
+    );
+    test.wait(async move { runtime.shutdown().await });
+
+    // The next window starts a new session with what was chosen last.
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.shows("Answer: Again.");
+    test.screen.press("secondary-n");
+    test.screen.shows("Browse");
+    assert!(test.screen.has("fake/plain") && test.screen.has("Ask before changes"));
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
+fn the_keys_and_the_models_in_the_settings() {
+    use contract_agent::ModelInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let model = |id: &str| ModelInfo {
+        id: id.parse().unwrap(),
+        context_window: None,
+        efforts: Vec::new(),
+    };
+    *llm.models.lock().unwrap() = vec![model("fake/default"), model("fake/plain")];
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.set_in_front(true);
+    test.screen.shows("No session yet.");
+
+    test.screen.press("secondary-,");
+    test.screen.click("Models and accounts");
+    test.screen.shows("Provider fake: Has no key.");
+    // A key goes to the agent, and does not stay on the screen.
+    test.screen.click("New key of fake");
+    test.screen.write(" sk-test ");
+    test.screen.click("Save the key of fake");
+    test.screen.shows("The key of fake is saved");
+    test.screen.shows("Provider fake: Has a key.");
+    assert!(!test.screen.has("sk-test"));
+    test.screen.click("Remove the key of fake");
+    test.screen.shows("Provider fake: Has no key.");
+    let keys = llm.keys.lock().unwrap().clone();
+    let expected = [("fake", Some("sk-test")), ("fake", None)];
+    assert_eq!(
+        keys,
+        expected.map(|(provider, key)| (provider.to_string(), key.map(str::to_string)))
+    );
+
+    // A model that is switched off is not in the menu of the conversation.
+    test.screen.click("List fake/plain in the menu");
+    let file = dir.path().join("mh/config/window.toml");
+    test.screen.until("the setting", |_| {
+        let written = std::fs::read_to_string(&file).unwrap_or_default();
+        written.contains("hidden = [\"fake/plain\"]")
+    });
+    test.screen.click("Close the settings");
+    test.screen.click("Default model");
+    test.screen.shows("fake/default");
+    assert!(!test.screen.has("fake/plain"));
+    test.screen.press("escape");
+    test.wait(async move { runtime.shutdown().await });
 }
 
 #[test]
@@ -336,6 +1118,122 @@ fn remote(test: &Test, dir: &Path, addr: SocketAddr) -> (Runtime, Plugins) {
     (runtime, plugins)
 }
 
+/// Two clients of one server: this window, and somebody else.
+#[test]
+fn the_list_follows_the_other_clients() {
+    use contract_agent::{Answer, SessionEvent, SessionItem};
+    use futures_util::StreamExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut test = Test::new(Screen::new());
+    let addr = free_addr();
+    let llm = FakeLlm::default();
+    let write = call("c", "write_file", json!({"path": "a.txt", "content": "x"}));
+    llm.push([
+        Step::Reply(vec![write]),
+        Step::Reply(vec![text("Written.")]),
+    ]);
+    let mut server = rpc_server(dir, addr, "agent.service\", \"ui.feed");
+    server.push(Arc::new(contrib_core::ContribCore));
+    server.push(Arc::new(approval_default::ApprovalDefault));
+    let (of, for_app) = (dir.to_path_buf(), llm.clone());
+    let app = test.wait(async move { app(&of, for_app, server).await });
+    let (runtime, plugins) = remote(&test, dir, addr);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.set_in_front(true);
+    test.screen.shows("Connected");
+    test.screen.shows("No session yet.");
+
+    // The other client starts something that needs an answer. Nobody refreshes.
+    let agent = app.agent.clone();
+    let (session, approval) = test.wait(async move {
+        let session = agent.create_session(common::opts(), key("other")).await;
+        let session = session.unwrap();
+        let input = common::input("From elsewhere");
+        let prompt = agent.prompt_now(session.clone(), input, key("p"));
+        prompt.await.unwrap();
+        let mut events = agent.subscribe(session.clone(), None).await.unwrap();
+        loop {
+            if let Some(SessionItem::Durable {
+                event: SessionEvent::ApprovalRequested { approval, .. },
+                ..
+            }) = events.next().await
+            {
+                return (session, approval);
+            }
+        }
+    });
+    test.screen.shows("From elsewhere, waits for you");
+    test.screen
+        .shows("From elsewhere: A call waits for your answer.");
+
+    // A name from the other client arrives here, and one from here arrives there.
+    let (agent, id) = (app.agent.clone(), session.clone());
+    test.wait(async move {
+        let name = Some("Named there".to_string());
+        agent.rename_session(id, name).await.unwrap();
+    });
+    test.screen.shows("Named there, waits for you");
+    test.screen.click("Actions for Named there");
+    test.screen.click("Rename");
+    test.screen.press("secondary-a");
+    test.screen.write("Named here");
+    test.screen.press("enter");
+    test.screen.shows("Named here, waits for you");
+    let title = |test: &mut Test| {
+        let agent = app.agent.clone();
+        let listed = test.wait(async move { agent.list_sessions(None, 10).await.unwrap() });
+        let first = listed.sessions.into_iter().next();
+        first.map(|info| (info.title, info.archived))
+    };
+    assert_eq!(title(&mut test), Some(("Named here".to_string(), false)));
+
+    // It cannot be deleted while it runs, and the window says why.
+    test.screen.click("Actions for Named here");
+    test.screen.click("Delete");
+    test.screen.click("Delete Named here for good");
+    test.screen.shows("The session was not deleted");
+    assert!(test.screen.has("Named here, waits for you"));
+    // The user is in another program when the turn ends: the system says it.
+    test.screen.set_in_front(false);
+    let (agent, id) = (app.agent.clone(), session.clone());
+    test.wait(async move {
+        let answer = agent.respond(id, approval, Answer::approve());
+        answer.await.unwrap();
+    });
+    test.screen.shows("Named here, unread");
+    let shown = test.notification();
+    let (heading, body, _) = shown;
+    assert_eq!(
+        (heading.as_str(), body.as_str()),
+        ("Named here", "The turn is done.")
+    );
+    test.screen.set_in_front(true);
+
+    // Archived here, restored there, deleted there.
+    test.screen.click("Actions for Named here");
+    test.screen.click("Archive");
+    test.screen.shows("1 archived session");
+    assert_eq!(title(&mut test), Some(("Named here".to_string(), true)));
+    let (agent, id) = (app.agent.clone(), session.clone());
+    test.wait(async move { agent.set_archived(id, false).await.unwrap() });
+    test.screen.shows("Named here, unread");
+    assert!(!test.screen.has("archived session"));
+    test.screen.click("Named here, unread");
+    test.screen.shows("Answer: Written.");
+    let (agent, id) = (app.agent.clone(), session);
+    test.wait(async move { agent.delete_session(id).await.unwrap() });
+    test.screen.shows("No session yet.");
+    // The conversation of the deleted session is gone too.
+    test.screen
+        .until("a new session", |screen| !screen.has("Answer: Written."));
+    assert_eq!(title(&mut test), None);
+    test.wait(async move { runtime.shutdown().await });
+    test.wait(app.stop());
+}
+
 #[test]
 fn a_window_for_a_server() {
     let dir = tempfile::tempdir().unwrap();
@@ -368,6 +1266,7 @@ fn a_window_for_a_server() {
                     async move { result.map(|()| None).map_err(|e| e.to_string()) }
                 });
                 let command = Command {
+                    name: None,
                     title: "Count one more".into(),
                     shortcut: Some("secondary-shift-u".into()),
                     action: Action::new("count"),
@@ -404,7 +1303,7 @@ fn a_window_for_a_server() {
         let session = agent.create_session(common::opts(), key("other")).await;
         let input = common::input("From elsewhere");
         agent
-            .prompt(session.unwrap(), input, key("p"))
+            .prompt_now(session.unwrap(), input, key("p"))
             .await
             .unwrap();
     });
@@ -431,7 +1330,7 @@ fn a_window_for_a_server() {
         let session = agent.create_session(common::opts(), key("third")).await;
         let input = common::input("During the cut");
         agent
-            .prompt(session.unwrap(), input, key("q"))
+            .prompt_now(session.unwrap(), input, key("q"))
             .await
             .unwrap();
     });

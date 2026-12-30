@@ -3,8 +3,9 @@
 mod status;
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use contract_agent::{AgentError, AgentService, ModelInfo, SessionId, SessionItem};
+use contract_agent::{AgentError, AgentService, ModelInfo, SessionId, SessionItem, Timestamp};
 use contract_remote::{LinkChanged, LinkWatch};
 use contract_ui::{Slot, UiShell};
 use gpui::{
@@ -15,7 +16,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, h_flex};
 use mh_core::{Manifest, Plugin, async_trait};
 use tokio::sync::{mpsc, watch};
-use ui_native_api::{Followed, ViewFactory, ViewHost, follow, on_runtime};
+use ui_native_api::{Followed, ViewFactory, ViewHost, ViewInfo, follow, on_runtime};
 
 use crate::status::Status;
 
@@ -42,7 +43,8 @@ impl Plugin for UiStatus {
         let view = ViewFactory::new(move |_, cx| {
             StatusBar::new(for_view, agent, shell.session(), link, cx)
         });
-        views.add_view(&ctx, Slot::Statusbar, view)?;
+        let info = ViewInfo::new("status", "Status");
+        views.add_view(&ctx, Slot::Statusbar, info, view)?;
         Ok(())
     }
 }
@@ -57,6 +59,15 @@ struct StatusBar {
     _models: Task<()>,
     _session: Task<()>,
     _link: Option<Task<()>>,
+    /// Draws the time of a running turn again.
+    _tick: Task<()>,
+}
+
+fn now() -> Timestamp {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Timestamp(since.as_millis() as u64)
 }
 
 /// Calls `change` with the value now, and again after each change.
@@ -91,6 +102,19 @@ impl StatusBar {
             let set = |this: &mut Self, link, _: &mut Context<Self>| this.link = Some(link);
             cx.spawn(async move |this, cx| each(link, this, cx, set).await)
         });
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ticked = this.update(cx, |this: &mut Self, cx| {
+                    if this.status.is_busy() {
+                        cx.notify();
+                    }
+                });
+                if ticked.is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             plugin,
             agent,
@@ -100,6 +124,7 @@ impl StatusBar {
             _models: Task::ready(()),
             _session: session,
             _link: link,
+            _tick: tick,
         }
     }
 
@@ -162,7 +187,7 @@ impl Render for StatusBar {
             .children(link.map(|link| part("link", link).text_color(color)))
             .children(
                 self.status
-                    .parts()
+                    .parts(now())
                     .into_iter()
                     .enumerate()
                     .map(|(i, text)| part(i, text)),

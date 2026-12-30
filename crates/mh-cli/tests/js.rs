@@ -79,6 +79,7 @@ fn cx(dir: &Path) -> ToolCx {
         cancel: CancellationToken::new(),
         progress: ProgressSink::new(|_| {}),
         parent: None,
+        policy: contract_tools::Policy::default(),
     }
 }
 
@@ -393,7 +394,10 @@ async fn a_tool_of_a_tool_needs_an_approval() {
     let session = a.session("s").await;
     let turn = a.prompt(&session, "go").await;
     let mut events = a.agent.subscribe(session.clone(), None).await.unwrap();
-    for (command, answer) in [("echo hi", Answer::Approve), ("echo no", Answer::Reject)] {
+    for (command, answer) in [
+        ("echo hi", Answer::approve()),
+        ("echo no", Answer::reject()),
+    ] {
         let approval = find(&mut events, |item| match item {
             SessionItem::Durable {
                 event: SessionEvent::ApprovalRequested { approval, call, .. },

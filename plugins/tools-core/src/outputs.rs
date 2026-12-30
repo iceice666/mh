@@ -3,10 +3,10 @@
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use contract_session::SessionId;
-use contract_tools::{OutputId, ToolCall, ToolCx, ToolDef, ToolOutput};
+use contract_tools::{Effect, OutputId, ToolCall, ToolCx, ToolDef, ToolOutput};
 use mh_core::Context;
 use serde::Deserialize;
 use serde_json::json;
@@ -67,6 +67,27 @@ impl Outputs {
             content: format!("{head}\n[Cut at byte {end} of {total}. {note}]"),
             is_error: output.is_error,
             full: stored.ok(),
+        }
+    }
+
+    /// Removes the stored outputs of a session. Nothing there is no error.
+    pub async fn forget(&self, session: &SessionId) {
+        // The id becomes a part of a path, so it must be one plain name.
+        let mut parts = Path::new(session.as_str()).components();
+        let is_name = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(_)), None)
+        );
+        if !is_name {
+            return;
+        }
+        let dir = self.dir.join(session.as_str());
+        let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+        match removed.map_err(io::Error::other).and_then(|result| result) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!(%session, %error, "cannot remove the stored tool outputs");
+            }
+            _ => {}
         }
     }
 
@@ -140,7 +161,7 @@ impl Outputs {
                 "required": ["id"],
                 "additionalProperties": false,
             }),
-            side_effect: false,
+            effect: Effect::None,
             run: ctx.callback(move |(call, cx): (ToolCall, ToolCx)| {
                 let outputs = outputs.clone();
                 async move {

@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use contract_session::{AgentId, SessionId, ToolCallId, TurnId};
 use contract_tools::{
-    CallError, ProgressSink, RegisterError, ToolAfter, ToolBefore, ToolCall, ToolCx, ToolDef,
-    ToolFilter, ToolOutput, ToolRegistry,
+    CallError, Effect, Mode, Policy, ProgressSink, RegisterError, Rule, ToolAfter, ToolBefore,
+    ToolCall, ToolCx, ToolDef, ToolFilter, ToolOutput, ToolRegistry,
 };
 use mh_core::{
     CancellationToken, Context, Intercept, Manifest, Plugin, RejectCause, Runtime, async_trait,
@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use tools_core::ToolsCore;
 
 type Found = (Context, Arc<dyn ToolRegistry>);
+/// What a `tool.before` said about the effect, the mode and the rules.
+type Seen = (Effect, Mode, Vec<Rule>);
 
 /// Registers tools, listens to the events, and gives both to the test.
 #[derive(Clone, Default)]
@@ -19,15 +21,17 @@ struct Probe {
     found: Arc<Mutex<Option<Found>>>,
     ran: Arc<Mutex<Vec<(String, Value)>>>,
     after: Arc<Mutex<Vec<String>>>,
+    /// What each `tool.before` said about the effect, the mode and the rules.
+    seen: Arc<Mutex<Vec<Seen>>>,
 }
 
-fn def(ctx: &Context, probe: &Probe, name: &str, side_effect: bool) -> ToolDef {
+fn def(ctx: &Context, probe: &Probe, name: &str, effect: Effect) -> ToolDef {
     let ran = probe.ran.clone();
     ToolDef {
         name: name.into(),
         description: String::new(),
         parameters: json!({}),
-        side_effect,
+        effect,
         run: ctx.callback(move |(call, _): (ToolCall, ToolCx)| {
             let ran = ran.clone();
             async move {
@@ -48,8 +52,9 @@ impl Plugin for Probe {
 
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
         let tools = ctx.require::<dyn ToolRegistry>()?;
-        tools.register(&ctx, def(&ctx, self, "look", false))?;
-        tools.register(&ctx, def(&ctx, self, "change", true))?;
+        tools.register(&ctx, def(&ctx, self, "look", Effect::None))?;
+        tools.register(&ctx, def(&ctx, self, "change", Effect::Any))?;
+        tools.register(&ctx, def(&ctx, self, "write", Effect::Files))?;
         // A tool that calls another one and hides its errors.
         let (inner, ran) = (tools.clone(), self.ran.clone());
         tools.register(
@@ -75,32 +80,39 @@ impl Plugin for Probe {
                         ToolOutput::ok("all is well")
                     }
                 }),
-                ..def(&ctx, self, "outer", false)
+                ..def(&ctx, self, "outer", Effect::None)
             },
         )?;
-        let twice = tools.register(&ctx, def(&ctx, self, "look", false));
+        let twice = tools.register(&ctx, def(&ctx, self, "look", Effect::None));
         assert!(matches!(twice, Err(RegisterError::Duplicate(_))));
 
         // The arguments say what the handler does.
-        ctx.on::<ToolBefore>(|mut event: ToolBefore| async move {
-            match event.call.arguments.as_str() {
-                Some("reject") => return Ok(Intercept::Reject("no".into())),
-                Some("break") => anyhow::bail!("broken handler"),
-                Some("approve") => event.approve("test"),
-                Some("approve and change") => {
-                    event.approve("test");
-                    event.call.arguments = json!("other");
+        let seen = self.seen.clone();
+        ctx.on::<ToolBefore>(move |mut event: ToolBefore| {
+            let seen = seen.clone();
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push((event.effect, event.mode, event.rules.to_vec()));
+                match event.call.arguments.as_str() {
+                    Some("reject") => return Ok(Intercept::Reject("no".into())),
+                    Some("break") => anyhow::bail!("broken handler"),
+                    Some("approve") => event.approve("test"),
+                    Some("approve and change") => {
+                        event.approve("test");
+                        event.call.arguments = json!("other");
+                    }
+                    Some("change and approve") => {
+                        event.call.arguments = json!("other");
+                        event.approve("test");
+                    }
+                    Some("say it has no effect") => event.effect = Effect::None,
+                    Some("to another tool") => event.call.name = "change".into(),
+                    Some("to a forbidden tool") => event.call.name = "outer".into(),
+                    _ => {}
                 }
-                Some("change and approve") => {
-                    event.call.arguments = json!("other");
-                    event.approve("test");
-                }
-                Some("say it has no effect") => event.side_effect = false,
-                Some("to another tool") => event.call.name = "change".into(),
-                Some("to a forbidden tool") => event.call.name = "outer".into(),
-                _ => {}
+                Ok(Intercept::Continue(event))
             }
-            Ok(Intercept::Continue(event))
         })?;
         let after = self.after.clone();
         ctx.on::<ToolAfter>(move |event: Arc<ToolAfter>| {
@@ -146,6 +158,7 @@ fn cx(allowed: ToolFilter) -> ToolCx {
         cancel: CancellationToken::new(),
         progress: ProgressSink::new(|_| {}),
         parent: None,
+        policy: Policy::default(),
     }
 }
 
@@ -248,7 +261,7 @@ async fn stored_outputs_are_private() {
     let (ctx, tools) = s.probe.found.lock().unwrap().clone().unwrap();
     let long = ToolDef {
         run: ctx.callback(|_: (ToolCall, ToolCx)| async { ToolOutput::error("ü".repeat(40_000)) }),
-        ..def(&ctx, &s.probe, "long", false)
+        ..def(&ctx, &s.probe, "long", Effect::None)
     };
     tools.register(&ctx, long).unwrap();
     let output = s.call_as(ToolFilter::All, "long", "").await.unwrap();
@@ -277,5 +290,66 @@ async fn stored_outputs_are_private() {
     for wrong in ["../s/x", "..", "", "7d444840-9dc0-11d1-b245-5ffdce74fad2"] {
         assert!(read(wrong, 0).await.is_error, "{wrong}");
     }
+
+    // A deleted session leaves nothing, and a name that is no session touches nothing.
+    let kept = s.dir.path().join("keep");
+    std::fs::write(&kept, "").unwrap();
+    for other in ["other", "..", "../keep", "", "s/.."] {
+        s.tools.forget(&SessionId::new(other)).await;
+    }
+    assert!(file.exists() && kept.exists());
+    s.tools.forget(&SessionId::new("s")).await;
+    assert!(!s.dir.path().join("outputs/s").exists());
+    assert!(s.dir.path().join("outputs").exists() && kept.exists());
+    assert!(read(&id, 0).await.is_error);
+    s.tools.forget(&SessionId::new("s")).await;
+    s.runtime.shutdown().await;
+}
+
+/// The event has the mode and the rules of the moment of the call, also for a call that
+/// another tool makes.
+#[tokio::test]
+async fn a_call_says_what_the_user_allowed() {
+    let s = setup().await;
+    let rule = Rule {
+        tool: "change".into(),
+        prefix: None,
+    };
+    let now = Arc::new(Mutex::new((Mode::Ask, Vec::new())));
+    let policy = {
+        let now = now.clone();
+        Policy::new(move || {
+            let (mode, rules) = now.lock().unwrap().clone();
+            (mode, rules.into())
+        })
+    };
+    let call = async |name: &str| {
+        let call = ToolCall {
+            id: ToolCallId::new("c"),
+            name: name.into(),
+            arguments: json!("approve"),
+        };
+        let cx = ToolCx {
+            policy: policy.clone(),
+            ..cx(ToolFilter::All)
+        };
+        s.tools.call(call, cx).await.unwrap();
+    };
+    call("write").await;
+    *now.lock().unwrap() = (Mode::AcceptEdits, vec![rule.clone()]);
+    call("change").await;
+    call("outer").await;
+    let seen = std::mem::take(&mut *s.probe.seen.lock().unwrap());
+    let with_rule = |effect| (effect, Mode::AcceptEdits, vec![rule.clone()]);
+    let expected = [
+        (Effect::Files, Mode::Ask, vec![]),
+        with_rule(Effect::Any),
+        // `outer`, and the `look` that it calls.
+        with_rule(Effect::None),
+        with_rule(Effect::None),
+    ];
+    assert_eq!(seen, expected);
+    let listed = s.tools.list(&ToolFilter::Only(vec!["write".into()]));
+    assert_eq!(listed[0].effect, Effect::Files);
     s.runtime.shutdown().await;
 }

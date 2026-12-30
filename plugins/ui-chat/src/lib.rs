@@ -1,7 +1,12 @@
 //! The conversation, the input and the approvals.
 
 mod chat;
+mod choice;
 mod directory;
+#[cfg(any(test, feature = "measure"))]
+#[doc(hidden)]
+pub mod frames;
+mod permissions;
 mod row;
 mod send;
 mod transcript;
@@ -9,9 +14,11 @@ mod transcript;
 use contract_agent::AgentService;
 use contract_ui::{Slot, UiShell};
 use mh_core::{Context, Manifest, Plugin, async_trait};
-use ui_native_api::{ViewFactory, ViewHost};
+use ui_native_api::{ViewFactory, ViewHost, ViewInfo};
 
 use crate::chat::Chat;
+use crate::choice::Choices;
+use crate::permissions::Permissions;
 
 pub struct UiChat;
 
@@ -28,10 +35,20 @@ impl Plugin for UiChat {
         let agent = ctx.require::<dyn AgentService>()?;
         let shell = ctx.require::<dyn UiShell>()?;
         let views = ctx.require::<dyn ViewHost>()?;
-        let for_view = ctx.clone();
+        let choices = Choices::load(shell.clone());
+
+        let (plugin, for_view, chosen) = (ctx.clone(), agent.clone(), choices.clone());
+        let to = shell.clone();
         let view =
-            ViewFactory::new(move |window, cx| Chat::new(for_view, agent, shell, window, cx));
-        views.add_view(&ctx, Slot::WorkspaceTabs, view)?;
+            ViewFactory::new(move |window, cx| Chat::new(plugin, for_view, to, chosen, window, cx));
+        let info = ViewInfo::new("chat", "Conversation");
+        views.add_view(&ctx, Slot::WorkspaceTabs, info, view)?;
+
+        let plugin = ctx.clone();
+        let page =
+            ViewFactory::new(move |_, cx| Permissions::new(plugin, agent, shell, choices, cx));
+        let info = ViewInfo::new("settings.permissions", "Permissions").in_group("Agent");
+        views.add_view(&ctx, Slot::Settings, info, page)?;
         Ok(())
     }
 }

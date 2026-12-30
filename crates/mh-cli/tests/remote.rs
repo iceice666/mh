@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use auth_siwc::AuthSiwc;
 use common::remote::{Proxy, TOKEN, free_addr, plugins, rpc_server};
-use common::{App, FakeLlm, Step, app, input, key, opts, plugin, soon, text};
+use common::{App, FakeLlm, PromptNow, Step, app, input, key, opts, plugin, soon, text};
 use contract_agent::{
     AgentError, AgentService, LiveEvent, Seq, SessionEvent, SessionId, SessionItem, SessionListItem,
 };
@@ -146,7 +146,7 @@ impl Watch {
 
 fn durable(items: &[SessionItem]) -> Vec<(Seq, SessionEvent)> {
     let durable = items.iter().filter_map(|item| match item {
-        SessionItem::Durable { seq, event } => Some((*seq, event.clone())),
+        SessionItem::Durable { seq, event, .. } => Some((*seq, event.clone())),
         _ => None,
     });
     durable.collect()
@@ -210,7 +210,11 @@ async fn a_cut_in_a_turn() {
 
     let session = client.agent.create_session(opts(), key("s")).await.unwrap();
     let watch = client.watch(&session).await;
-    let prompt = |name: &'static str| client.agent.prompt(session.clone(), input(name), key(name));
+    let prompt = |name: &'static str| {
+        client
+            .agent
+            .prompt_now(session.clone(), input(name), key(name))
+    };
     prompt("one").await.unwrap();
     watch.until_turns_ended(1).await;
     let turn = prompt("two").await.unwrap();
@@ -301,7 +305,11 @@ async fn answers_that_are_lost() {
     ));
 
     proxy.is_deaf.store(true, Ordering::SeqCst);
-    let prompt = || client.agent.prompt(session.clone(), input("p"), key("p"));
+    let prompt = || {
+        client
+            .agent
+            .prompt_now(session.clone(), input("p"), key("p"))
+    };
     let (answer, ()) = tokio::join!(prompt(), async {
         until(|| !app.llm.requests.lock().unwrap().is_empty()).await;
         proxy.cut();
@@ -322,7 +330,7 @@ async fn answers_that_are_lost() {
     assert_eq!(prompt().await.unwrap(), turn);
     let other = client
         .agent
-        .prompt(session.clone(), input("other"), key("p"));
+        .prompt_now(session.clone(), input("other"), key("p"));
     assert_eq!(other.await, Err(AgentError::KeyConflict));
     let log = log(&app, &session).await;
     let started = log
@@ -684,7 +692,7 @@ async fn imported_credentials_are_used() {
     assert!(!account.unwrap().signed_out);
     let session = client.agent.create_session(opts(), key("s")).await.unwrap();
     let watch = client.watch(&session).await;
-    let prompt = client.agent.prompt(session, input("p"), key("p"));
+    let prompt = client.agent.prompt_now(session, input("p"), key("p"));
     prompt.await.unwrap();
     watch.until_turns_ended(1).await;
     let has_reply = watch.durable().iter().any(|(_, event)| {
@@ -733,6 +741,7 @@ async fn commands_of_the_server() {
                     }
                 });
                 let command = Command {
+                    name: None,
                     title: "Count".into(),
                     shortcut: None,
                     action: Action::new("count"),
@@ -818,5 +827,120 @@ async fn the_state_of_the_link_for_a_late_plugin() {
         .await
         .unwrap();
     client.shutdown().await;
+    app.stop().await;
+}
+
+/// The calls of the second version of the protocol arrive, with what they return.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_session_can_do_from_far() {
+    use contract_agent::{Answer, KeySource, Mode, Prompted, SessionState, TurnOutcome, WhenBusy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let llm = FakeLlm::default();
+    let (parts, slow) = mpsc::unbounded_channel();
+    llm.push([Step::Slow(slow), Step::Reply(vec![text("second")])]);
+    let addr = free_addr();
+    let server = rpc_server(dir.path(), addr, "agent.service");
+    let app = app(dir.path(), llm.clone(), server).await;
+    let client = Client::start(dir.path(), addr).await;
+    let agent = &client.agent;
+
+    let session = agent.create_session(opts(), key("s")).await.unwrap();
+    let mut list = agent.watch_sessions().await.unwrap();
+    while soon(list.next()).await != Some(SessionListItem::SnapshotEnd) {}
+    let first = agent.prompt(session.clone(), input("one"), key("one"), WhenBusy::Queue);
+    let Ok(Prompted::Turn(first)) = first.await else {
+        panic!("no turn started");
+    };
+    parts.send("x".to_string()).unwrap();
+    app.streaming(&session).await;
+
+    // An input waits, and the one that the user takes back does not come again.
+    let queue =
+        |name: &'static str, busy| agent.prompt(session.clone(), input(name), key(name), busy);
+    let Ok(Prompted::Queued(two)) = queue("two", WhenBusy::Queue).await else {
+        panic!("the input did not wait");
+    };
+    let Ok(Prompted::Queued(three)) = queue("three", WhenBusy::Steer).await else {
+        panic!("the input did not wait");
+    };
+    assert_ne!(two, three);
+    assert_eq!(
+        queue("four", WhenBusy::Reject).await,
+        Err(AgentError::SessionBusy)
+    );
+    agent.unqueue(session.clone(), three).await.unwrap();
+    assert_eq!(
+        queue("three", WhenBusy::Steer).await,
+        Err(AgentError::Unqueued)
+    );
+
+    agent
+        .rename_session(session.clone(), Some("A name".into()))
+        .await
+        .unwrap();
+    let too_long = agent.rename_session(session.clone(), Some("x".repeat(300)));
+    assert!(matches!(too_long.await, Err(AgentError::InvalidTitle(_))));
+    agent.set_mode(session.clone(), Mode::Full).await.unwrap();
+    agent.set_archived(session.clone(), true).await.unwrap();
+    assert_eq!(
+        agent.delete_session(session.clone()).await,
+        Err(AgentError::SessionBusy)
+    );
+    let listed = agent
+        .list_sessions(None, 10)
+        .await
+        .unwrap()
+        .sessions
+        .remove(0);
+    assert_eq!(listed.title, "A name");
+    assert_eq!((listed.mode, listed.archived), (Mode::Full, true));
+    assert_eq!(listed.state, SessionState::Running);
+
+    drop(parts);
+    assert_eq!(app.ended(&session, &first).await, TurnOutcome::Completed);
+    let watch = client.watch(&session).await;
+    watch.until_turns_ended(2).await;
+    let wrong = Answer::Reject { note: None };
+    let unknown = agent.respond(session.clone(), contract_agent::ApprovalId::new("?"), wrong);
+    assert!(matches!(unknown.await, Err(AgentError::NotFound(_))));
+
+    // A key goes through this connection, because it ends at the same machine.
+    let fake = || ProviderId::new("fake");
+    assert_eq!(
+        agent.list_providers().await.unwrap()[0].key,
+        KeySource::None
+    );
+    agent
+        .set_api_key(fake(), Some(Secret::new("sk-far")))
+        .await
+        .unwrap();
+    assert_eq!(
+        agent.list_providers().await.unwrap()[0].key,
+        KeySource::File
+    );
+    assert_eq!(
+        llm.keys.lock().unwrap()[0],
+        ("fake".to_string(), Some("sk-far".to_string()))
+    );
+    let refused = agent.set_api_key(ProviderId::new("other"), None).await;
+    assert!(matches!(refused, Err(AgentError::Refused(_))));
+    assert_eq!(agent.list_rules(None).await.unwrap(), []);
+    agent
+        .remove_rule(contract_agent::RuleId("none".into()))
+        .await
+        .unwrap();
+
+    // The end of the session ends the subscription to it, and the list says so.
+    agent.delete_session(session.clone()).await.unwrap();
+    watch
+        .until(|all| all.last() == Some(&SessionItem::Reset))
+        .await;
+    soon(async { while list.next().await != Some(SessionListItem::Removed(session.clone())) {} })
+        .await;
+    let gone = agent.subscribe(session.clone(), None).await;
+    assert!(matches!(gone, Err(AgentError::NotFound(_))));
+    agent.delete_session(session).await.unwrap();
+    client.runtime.shutdown().await;
     app.stop().await;
 }

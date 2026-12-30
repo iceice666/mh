@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use contract_llm::{Block, ModelId, Origin, Usage};
-use contract_session::{AgentId, ApprovalId, NewEvent, SessionId, ToolCallId, TurnId};
-use contract_tools::{ToolCall, ToolOutput};
+use contract_llm::{Block, Effort, ModelId, Origin, Usage};
+use contract_session::{AgentId, ApprovalId, NewEvent, QueuedId, SessionId, ToolCallId, TurnId};
+use contract_tools::{Mode, Rule, ToolCall, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -24,17 +24,50 @@ pub enum SessionEvent {
         /// The request named no directory, so `cwd` is the default of the server.
         #[serde(default)]
         cwd_is_default: bool,
+        #[serde(default)]
+        effort: Option<Effort>,
+        #[serde(default)]
+        mode: Mode,
     },
     UserMessage {
         input: UserInput,
+        /// The input waited in the queue under this id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queued: Option<QueuedId>,
     },
-    /// Written together with the `UserMessage` before it.
+    /// Written together with the `UserMessage` before it. For an input from the queue,
+    /// `key` is the one of the `prompt` that put it there.
     TurnStarted {
         turn: TurnId,
         key: RequestKey,
     },
     ModelChanged {
         model: Option<ModelId>,
+        #[serde(default)]
+        effort: Option<Effort>,
+    },
+    ModeChanged {
+        mode: Mode,
+    },
+    /// `None` goes back to the start of the first user message.
+    SessionRenamed {
+        title: Option<String>,
+        by: RenamedBy,
+    },
+    SessionArchived {
+        archived: bool,
+    },
+    /// An input waits for the running turn. It is still waiting as long as no
+    /// `UserMessage` and no `InputUnqueued` names it.
+    InputQueued {
+        queued: QueuedId,
+        input: UserInput,
+        key: RequestKey,
+        how: QueueKind,
+    },
+    InputUnqueued {
+        queued: QueuedId,
+        reason: UnqueueReason,
     },
     AssistantMessage {
         turn: TurnId,
@@ -55,6 +88,9 @@ pub enum SessionEvent {
         call: ToolCall,
         #[serde(default)]
         parent: Option<ToolCallId>,
+        /// The rules that the answer can keep.
+        #[serde(default)]
+        offers: Vec<Rule>,
     },
     ApprovalResolved {
         approval: ApprovalId,
@@ -92,6 +128,30 @@ pub enum TurnOutcome {
     Failed { reason: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenamedBy {
+    User,
+    /// A title that a model wrote. It never replaces one of the user.
+    Model,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueKind {
+    Queue,
+    Steer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnqueueReason {
+    /// The user took it out.
+    User,
+    /// The turn was cancelled or failed, so nothing starts the next one.
+    TurnStopped,
+}
+
 /// How a child session ended: the outcome of its last turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +178,23 @@ pub enum LiveEvent {
         call: ToolCallId,
         text: String,
     },
+    /// A part of the readable reasoning of a reply. `reply`, `attempt` and `offset` are
+    /// like those of `AssistantDelta`, and count the reasoning on its own.
+    ReasoningDelta {
+        turn: TurnId,
+        reply: u32,
+        attempt: u32,
+        offset: u64,
+        text: String,
+    },
+    /// A model call failed and starts again after a wait. `attempt` is the next one.
+    Retrying {
+        turn: TurnId,
+        reply: u32,
+        attempt: u32,
+        error: String,
+        wait_ms: u64,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -132,14 +209,24 @@ impl SessionEvent {
     pub const USER_MESSAGE: &str = "user_message";
     pub const TURN_STARTED: &str = "turn_started";
     pub const MODEL_CHANGED: &str = "model_changed";
+    pub const MODE_CHANGED: &str = "mode_changed";
+    pub const SESSION_RENAMED: &str = "session_renamed";
+    pub const SESSION_ARCHIVED: &str = "session_archived";
+    pub const INPUT_QUEUED: &str = "input_queued";
+    pub const INPUT_UNQUEUED: &str = "input_unqueued";
     pub const APPROVAL_RESOLVED: &str = "approval_resolved";
     pub const TURN_ENDED: &str = "turn_ended";
 
-    const KINDS: [&str; 12] = [
+    const KINDS: [&str; 17] = [
         Self::SESSION_CREATED,
         Self::USER_MESSAGE,
         Self::TURN_STARTED,
         Self::MODEL_CHANGED,
+        Self::MODE_CHANGED,
+        Self::SESSION_RENAMED,
+        Self::SESSION_ARCHIVED,
+        Self::INPUT_QUEUED,
+        Self::INPUT_UNQUEUED,
         "assistant_message",
         "approval_requested",
         Self::APPROVAL_RESOLVED,
@@ -181,10 +268,15 @@ impl SessionEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Remember, RuleScope};
 
     #[test]
     fn events_survive_the_log() {
         let turn = TurnId::new("t");
+        let rule = Rule {
+            tool: "shell".into(),
+            prefix: Some("cargo test".into()),
+        };
         let all = [
             SessionEvent::SessionCreated {
                 key: RequestKey("k".into()),
@@ -193,21 +285,46 @@ mod tests {
                 parent: None,
                 cwd: "/tmp".into(),
                 cwd_is_default: true,
+                effort: Some(Effort("high".into())),
+                mode: Mode::AcceptEdits,
             },
             SessionEvent::UserMessage {
                 input: UserInput { text: "hi".into() },
+                queued: Some(QueuedId::new("q")),
             },
             SessionEvent::TurnStarted {
                 turn: turn.clone(),
                 key: RequestKey("k".into()),
             },
-            SessionEvent::ModelChanged { model: None },
+            SessionEvent::ModelChanged {
+                model: None,
+                effort: Some(Effort("low".into())),
+            },
+            SessionEvent::ModeChanged { mode: Mode::Full },
+            SessionEvent::SessionRenamed {
+                title: Some("a name".into()),
+                by: RenamedBy::User,
+            },
+            SessionEvent::SessionArchived { archived: true },
+            SessionEvent::InputQueued {
+                queued: QueuedId::new("q"),
+                input: UserInput {
+                    text: "then".into(),
+                },
+                key: RequestKey("k2".into()),
+                how: QueueKind::Steer,
+            },
+            SessionEvent::InputUnqueued {
+                queued: QueuedId::new("q"),
+                reason: UnqueueReason::TurnStopped,
+            },
             SessionEvent::AssistantMessage {
                 turn: turn.clone(),
                 reply: 0,
                 origin: None,
                 content: vec![Block::Reasoning {
                     data: json!({"type": "reasoning"}),
+                    summary: "It thought.".into(),
                 }],
                 usage: Usage::default(),
                 incomplete: false,
@@ -221,10 +338,16 @@ mod tests {
                     arguments: json!({}),
                 },
                 parent: None,
+                offers: vec![rule.clone()],
             },
             SessionEvent::ApprovalResolved {
                 approval: ApprovalId::new("a"),
-                answer: Answer::Reject,
+                answer: Answer::Approve {
+                    remember: Some(Remember {
+                        rule,
+                        scope: RuleScope::Directory,
+                    }),
+                },
             },
             SessionEvent::ToolResult {
                 turn: turn.clone(),
@@ -254,6 +377,69 @@ mod tests {
             let back = SessionEvent::from_stored(&stored.kind, stored.json).unwrap();
             assert_eq!(back.as_ref(), Some(event));
         }
+    }
+
+    /// The events of the first version have fewer fields, and an answer was only a name.
+    #[test]
+    fn an_older_log_can_still_be_read() {
+        let read = |kind: &str, json: Value| SessionEvent::from_stored(kind, json).unwrap();
+        let created = json!({"key": "k", "agent": "default", "cwd": "/tmp"});
+        assert_eq!(
+            read("session_created", created),
+            Some(SessionEvent::SessionCreated {
+                key: RequestKey("k".into()),
+                agent: AgentId::new("default"),
+                model: None,
+                parent: None,
+                cwd: "/tmp".into(),
+                cwd_is_default: false,
+                effort: None,
+                mode: Mode::Ask,
+            })
+        );
+        assert_eq!(
+            read("user_message", json!({"input": {"text": "hi"}})),
+            Some(SessionEvent::UserMessage {
+                input: UserInput { text: "hi".into() },
+                queued: None,
+            })
+        );
+        for (answer, expected) in [
+            (json!("approve"), Answer::approve()),
+            (json!("reject"), Answer::reject()),
+            (json!({"approve": {}}), Answer::approve()),
+            (
+                json!({"reject": {"note": "use rg"}}),
+                Answer::Reject {
+                    note: Some("use rg".into()),
+                },
+            ),
+        ] {
+            assert_eq!(
+                read(
+                    "approval_resolved",
+                    json!({"approval": "a", "answer": answer})
+                ),
+                Some(SessionEvent::ApprovalResolved {
+                    approval: ApprovalId::new("a"),
+                    answer: expected,
+                })
+            );
+        }
+        let reasoning =
+            json!({"turn": "t", "reply": 0, "content": [{"type": "reasoning", "data": 1}]});
+        let Some(SessionEvent::AssistantMessage { content, .. }) =
+            read("assistant_message", reasoning)
+        else {
+            panic!("not a reply");
+        };
+        assert_eq!(
+            content,
+            [Block::Reasoning {
+                data: json!(1),
+                summary: String::new(),
+            }]
+        );
     }
 
     #[test]

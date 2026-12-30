@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use contract_session::{AgentId, SessionId, ToolCallId, TurnId};
 use contract_tools::{
-    CallError, ProgressSink, RegisterError, ToolCall, ToolCx, ToolDef, ToolFilter, ToolInfo,
-    ToolOutput, ToolRegistry,
+    CallError, Effect, Policy, ProgressSink, RegisterError, ToolCall, ToolCx, ToolDef, ToolFilter,
+    ToolInfo, ToolOutput, ToolRegistry,
 };
 use mh_core::{CancellationToken, Context, Manifest, Plugin, Runtime, async_trait};
 use serde_json::{Value, json};
@@ -57,7 +57,7 @@ async fn shell() -> Shell {
     runtime.add(Arc::new(ToolShell)).unwrap();
     runtime.start().await.unwrap();
     let tool = registry.0.lock().unwrap().take().unwrap();
-    assert!(tool.side_effect);
+    assert_eq!(tool.effect, Effect::Any);
     Shell {
         dir: tempfile::tempdir().unwrap(),
         _runtime: runtime,
@@ -79,6 +79,7 @@ impl Shell {
             cancel: CancellationToken::new(),
             progress: ProgressSink::new(move |text| seen.lock().unwrap().push_str(&text)),
             parent: None,
+            policy: Policy::default(),
         };
         let call = ToolCall {
             id: ToolCallId::new("c"),

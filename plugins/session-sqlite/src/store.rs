@@ -20,6 +20,10 @@ enum Request {
         events: Vec<NewEvent>,
         reply: oneshot::Sender<Result<Vec<StoredEvent>, StoreError>>,
     },
+    Delete {
+        session: SessionId,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     Stop,
 }
 
@@ -85,22 +89,30 @@ fn write(
     mut inbox: mpsc::UnboundedReceiver<Request>,
     commits: broadcast::Sender<Committed>,
 ) {
-    while let Some(Request::Append {
-        session,
-        events,
-        reply,
-    }) = inbox.blocking_recv()
-    {
-        let result = db::append(&mut db, &session, events).map_err(store_error);
-        if let Ok([.., last]) = result.as_deref() {
-            // An error means that nobody watches.
-            let _ = commits.send(Committed {
+    while let Some(request) = inbox.blocking_recv() {
+        match request {
+            Request::Append {
                 session,
-                last_seq: last.seq,
-            });
+                events,
+                reply,
+            } => {
+                let result = db::append(&mut db, &session, events).map_err(store_error);
+                if let Ok([.., last]) = result.as_deref() {
+                    // An error means that nobody watches.
+                    let _ = commits.send(Committed {
+                        session,
+                        last_seq: last.seq,
+                    });
+                }
+                // The caller may be gone. The batch stays.
+                let _ = reply.send(result);
+            }
+            // In the order of the writes, so no batch from before comes after it.
+            Request::Delete { session, reply } => {
+                let _ = reply.send(db::delete(&db, &session).map_err(store_error));
+            }
+            Request::Stop => break,
         }
-        // The caller may be gone. The batch stays.
-        let _ = reply.send(result);
     }
 }
 
@@ -147,6 +159,17 @@ impl SessionStore for Store {
 
     async fn heads(&self) -> Result<Vec<SessionHead>, StoreError> {
         self.query(db::heads).await
+    }
+
+    async fn delete(&self, session: &SessionId) -> Result<(), StoreError> {
+        let (reply, result) = oneshot::channel();
+        let request = Request::Delete {
+            session: session.clone(),
+            reply,
+        };
+        let closed = || StoreError("the database is closed".into());
+        self.writer.send(request).map_err(|_| closed())?;
+        result.await.map_err(|_| closed())?
     }
 
     fn watch(&self) -> broadcast::Receiver<Committed> {

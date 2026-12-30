@@ -14,7 +14,12 @@ pub struct Reader {
     stop: Option<StopReason>,
     /// The last event has only the counts that changed.
     usage: Map<String, Value>,
+    /// Readable thinking went to the sink already.
+    has_thought: bool,
 }
+
+/// Between the thinking of two blocks.
+const BLOCKS: &str = "\n\n";
 
 impl Reader {
     /// Takes one event. Returns the reply when this was the last one.
@@ -31,6 +36,13 @@ impl Reader {
                 if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
                     sink.send(LlmEvent::Text(text.to_string()));
                 }
+                if block["type"] == "thinking" {
+                    // The thinking of a reply is one text for the user.
+                    if self.has_thought {
+                        sink.send(LlmEvent::Reasoning(BLOCKS.to_string()));
+                    }
+                    self.think(block["thinking"].as_str().unwrap_or_default(), sink);
+                }
                 self.blocks.insert(index, (block, String::new()));
             }
             "content_block_delta" => {
@@ -45,7 +57,14 @@ impl Reader {
                         "input_json_delta" => {
                             input.push_str(delta["partial_json"].as_str().unwrap_or_default());
                         }
-                        "thinking_delta" => add(block, delta, "thinking"),
+                        "thinking_delta" => {
+                            add(block, delta, "thinking");
+                            let text = delta["thinking"].as_str().unwrap_or_default();
+                            if !text.is_empty() {
+                                self.has_thought = true;
+                                sink.send(LlmEvent::Reasoning(text.to_string()));
+                            }
+                        }
                         "signature_delta" => add(block, delta, "signature"),
                         _ => {}
                     }
@@ -67,6 +86,13 @@ impl Reader {
             _ => {}
         }
         Ok(None)
+    }
+
+    fn think(&mut self, text: &str, sink: &LlmSink) {
+        if !text.is_empty() {
+            self.has_thought = true;
+            sink.send(LlmEvent::Reasoning(text.to_string()));
+        }
     }
 
     fn count(&mut self, usage: &Value) {
@@ -127,7 +153,10 @@ fn finished((block, input): (Value, String)) -> Option<Block> {
                 false => input,
             },
         }),
-        "thinking" | "redacted_thinking" => Some(Block::Reasoning { data: block }),
+        "thinking" | "redacted_thinking" => Some(Block::Reasoning {
+            summary: text("thinking"),
+            data: block,
+        }),
         kind => {
             tracing::warn!(kind, "the reply has a block of an unknown kind");
             None

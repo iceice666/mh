@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{App, FakeLlm, Step, app, check_log, input, key, opts, plugin, soon, text};
+use common::{App, FakeLlm, PromptNow, Step, app, check_log, input, key, opts, plugin, soon, text};
 use contract_agent::{
     AgentDef, AgentError, AgentId, AgentRegistry, Answer, ApprovalRequest, Approvals,
     MAX_INPUT_BYTES, MAX_PAGE, ParentTurn, SessionEvent, SessionItem, SessionOpts, SessionState,
@@ -85,7 +85,7 @@ async fn prompt_with_a_known_key() {
     assert_eq!(a.prompt(&session, "k").await, turn);
     let conflict = a
         .agent
-        .prompt(session.clone(), input("different"), key("k"));
+        .prompt_now(session.clone(), input("different"), key("k"));
     assert_eq!(conflict.await, Err(AgentError::KeyConflict));
     a.agent.cancel(turn.clone()).await.unwrap();
     a.ended(&session, &turn).await;
@@ -102,7 +102,7 @@ async fn prompt_with_a_known_key() {
     assert_eq!(b.prompt(&session, "k").await, turn);
     let conflict = b
         .agent
-        .prompt(session.clone(), input("different"), key("k"));
+        .prompt_now(session.clone(), input("different"), key("k"));
     assert_eq!(conflict.await, Err(AgentError::KeyConflict));
     b.stop().await;
 }
@@ -114,9 +114,11 @@ async fn a_running_session_is_busy() {
     let turn = a.prompt(&session, "one").await;
     a.streaming(&session).await;
     let model = Some("p/m".parse().unwrap());
-    let second = a.agent.prompt(session.clone(), input("two"), key("two"));
+    let second = a
+        .agent
+        .prompt_now(session.clone(), input("two"), key("two"));
     assert_eq!(second.await, Err(AgentError::SessionBusy));
-    let change = a.agent.set_model(session.clone(), model.clone());
+    let change = a.agent.set_model(session.clone(), model.clone(), None);
     assert_eq!(change.await, Err(AgentError::SessionBusy));
     let page = a.agent.list_sessions(None, 10).await.unwrap();
     assert_eq!(page.sessions[0].state, SessionState::Running);
@@ -124,7 +126,7 @@ async fn a_running_session_is_busy() {
     a.agent.cancel(turn.clone()).await.unwrap();
     a.ended(&session, &turn).await;
     // Whoever sees `TurnEnded` can go on at once.
-    let change = a.agent.set_model(session.clone(), model.clone());
+    let change = a.agent.set_model(session.clone(), model.clone(), None);
     change.await.unwrap();
     let turn = a.prompt(&session, "two").await;
     a.ended(&session, &turn).await;
@@ -175,7 +177,9 @@ async fn prompt_without_the_agent_definition() {
     assert!(outcome.contains("Cancelled"), "{outcome}");
 
     let before = a.log(&session).await;
-    let prompt = a.agent.prompt(session.clone(), input("two"), key("two"));
+    let prompt = a
+        .agent
+        .prompt_now(session.clone(), input("two"), key("two"));
     let unavailable = AgentError::AgentUnavailable(AgentId::new("extra"));
     assert_eq!(prompt.await, Err(unavailable.clone()));
     assert_eq!(a.log(&session).await, before);
@@ -253,7 +257,7 @@ async fn a_child_session_ends_with_the_turn_that_opened_it() {
     assert_eq!(ends[1], (unused.clone(), "Unused".to_string()));
 
     for session in [&child, &unused] {
-        let prompt = a.agent.prompt(session.clone(), input("x"), key("x"));
+        let prompt = a.agent.prompt_now(session.clone(), input("x"), key("x"));
         assert_eq!(prompt.await, Err(AgentError::SessionClosed));
     }
     assert_eq!(make("late").await, Err(AgentError::SessionClosed));
@@ -263,7 +267,7 @@ async fn a_child_session_ends_with_the_turn_that_opened_it() {
     a.stop().await;
 
     let b = app(dir.path(), FakeLlm::default(), vec![]).await;
-    let prompt = b.agent.prompt(child.clone(), input("x"), key("x"));
+    let prompt = b.agent.prompt_now(child.clone(), input("x"), key("x"));
     assert_eq!(prompt.await, Err(AgentError::SessionClosed));
     b.stop().await;
 }
@@ -273,11 +277,11 @@ async fn an_input_that_is_too_large() {
     let (_dir, a) = start([say("ok")]).await;
     let session = a.session("s").await;
     let large = "x".repeat(MAX_INPUT_BYTES + 1);
-    let prompt = a.agent.prompt(session.clone(), input(&large), key("k"));
+    let prompt = a.agent.prompt_now(session.clone(), input(&large), key("k"));
     assert_eq!(prompt.await, Err(AgentError::TooLarge));
     assert_eq!(a.log(&session).await.len(), 1);
     let largest = input(&large[1..]);
-    let turn = a.agent.prompt(session.clone(), largest, key("k")).await;
+    let turn = a.agent.prompt_now(session.clone(), largest, key("k")).await;
     a.ended(&session, &turn.unwrap()).await;
     a.stop().await;
 }
@@ -324,6 +328,7 @@ async fn answers_to_an_approval_request() {
             arguments: json!({"path": "x"}),
         },
         parent: None,
+        offers: Vec::new(),
     };
     let ids = async |n: usize| {
         soon(async {
@@ -356,13 +361,13 @@ async fn answers_to_an_approval_request() {
         }
     })
     .await;
-    respond(id.clone(), Answer::Approve).await.unwrap();
-    assert_eq!(soon(answers.recv()).await, Some(Ok(Answer::Approve)));
-    respond(id.clone(), Answer::Approve).await.unwrap();
-    let different = respond(id.clone(), Answer::Reject).await;
-    let resolved = Err(AgentError::AlreadyResolved(Answer::Approve));
+    respond(id.clone(), Answer::approve()).await.unwrap();
+    assert_eq!(soon(answers.recv()).await, Some(Ok(Answer::approve())));
+    respond(id.clone(), Answer::approve()).await.unwrap();
+    let different = respond(id.clone(), Answer::reject()).await;
+    let resolved = Err(AgentError::AlreadyResolved(Answer::approve()));
     assert_eq!(different, resolved);
-    let unknown = respond(contract_agent::ApprovalId::new("?"), Answer::Approve).await;
+    let unknown = respond(contract_agent::ApprovalId::new("?"), Answer::approve()).await;
     assert!(matches!(unknown, Err(AgentError::NotFound(_))));
 
     // The end of the turn is not an answer for who asked, but the log gets one.
@@ -373,9 +378,9 @@ async fn answers_to_an_approval_request() {
     let answer = soon(answers.recv()).await.unwrap();
     assert!(matches!(answer, Err(AgentError::Internal(_))), "{answer:?}");
     check_log(&a.log(&session).await);
-    respond(second.clone(), Answer::Reject).await.unwrap();
-    let late = respond(second, Answer::Approve).await;
-    assert_eq!(late, Err(AgentError::AlreadyResolved(Answer::Reject)));
+    respond(second.clone(), Answer::reject()).await.unwrap();
+    let late = respond(second, Answer::approve()).await;
+    assert_eq!(late, Err(AgentError::AlreadyResolved(Answer::reject())));
     // No request without a running turn.
     ask.send(request).unwrap();
     let answer = soon(answers.recv()).await.unwrap();
@@ -384,7 +389,7 @@ async fn answers_to_an_approval_request() {
 
     // The answers are in the log.
     let b = app(dir.path(), FakeLlm::default(), vec![]).await;
-    let again = b.agent.respond(session.clone(), id, Answer::Reject).await;
+    let again = b.agent.respond(session.clone(), id, Answer::reject()).await;
     assert_eq!(again, resolved);
     b.stop().await;
 }
@@ -506,7 +511,7 @@ async fn requests_that_cannot_work() {
     };
     let a = app(dir.path(), llm, vec![]).await;
     let session = a.session("s").await;
-    let prompt = a.agent.prompt(session.clone(), input("x"), key("x"));
+    let prompt = a.agent.prompt_now(session.clone(), input("x"), key("x"));
     assert_eq!(prompt.await, Err(AgentError::NoModel));
     assert_eq!(a.log(&session).await.len(), 1);
     std::fs::write(dir.path().join("file"), "").unwrap();

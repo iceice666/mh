@@ -150,6 +150,7 @@ fn with_window(runtime: tokio::runtime::Runtime, mut launch: Launch) -> ExitCode
     launch.window = Some(mh_cli::Window {
         ui: ui.clone(),
         closed,
+        notifier: None,
     });
     let handle = runtime.handle().clone();
     let (send, code) = std::sync::mpsc::channel();

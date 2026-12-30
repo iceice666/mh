@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 # An app without a display, for tests.
-test-support = ["dep:gpui-base", "dep:serde_json", "gpui-base/test-support", "gpui/test-support", "gpui-component/test-support"]
+test-support = ["dep:gpui-base", "dep:serde_json", "gpui-base/test-support", "gpui/test-support", "gpui-component/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 anyhow.workspace = true

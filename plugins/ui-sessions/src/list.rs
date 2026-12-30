@@ -1,13 +1,77 @@
-use std::collections::HashSet;
+//! The sessions from `watch_sessions`, and what the list shows of them.
 
-use contract_agent::{SessionId, SessionInfo};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-/// The sessions from `watch_sessions`, the newest first.
+use contract_agent::{Outcome, Seq, SessionId, SessionInfo, SessionState, Timestamp};
+use contract_ui::AlertKind;
+use serde::{Deserialize, Serialize};
+
 #[derive(Default)]
 pub struct List {
     sessions: Vec<SessionInfo>,
     /// The sessions in the snapshot that is arriving.
-    seen: HashSet<SessionId>,
+    arriving: HashSet<SessionId>,
+    /// The first snapshot is complete.
+    is_live: bool,
+    /// How far the user has looked at each session.
+    pub seen: HashMap<SessionId, Seen>,
+}
+
+/// The newest of a session that was on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub seq: Seq,
+    /// The time of its last turn event then. A new name is nothing to read.
+    pub at: Timestamp,
+}
+
+/// The one thing about a session that matters most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    NeedsYou,
+    Running,
+    Failed,
+    Unread,
+    None,
+}
+
+impl Mark {
+    /// What a screen reader says after the title.
+    pub fn text(self) -> Option<&'static str> {
+        match self {
+            Self::NeedsYou => Some("waits for you"),
+            Self::Running => Some("running"),
+            Self::Failed => Some("failed"),
+            Self::Unread => Some("unread"),
+            Self::None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    NeedsYou,
+    Running,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    /// The sessions of one directory follow.
+    Group {
+        dir: PathBuf,
+        title: String,
+        count: usize,
+        is_open: bool,
+    },
+    Session {
+        info: SessionInfo,
+        /// How many sessions are above it.
+        depth: usize,
+        mark: Mark,
+    },
 }
 
 /// What the row of a session says.
@@ -23,75 +87,475 @@ pub fn title(session: &SessionInfo) -> String {
     }
 }
 
+/// The name of a directory for the heading of its group.
+pub fn dir_title(dir: &Path) -> String {
+    match dir.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => dir.to_string_lossy().into_owned(),
+    }
+}
+
+/// How long ago something was, in a few characters.
+pub fn ago(at: Timestamp, now: Timestamp) -> String {
+    let seconds = now.0.saturating_sub(at.0) / 1000;
+    match seconds {
+        0..60 => "now".to_string(),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
 impl List {
     pub fn sessions(&self) -> &[SessionInfo] {
         &self.sessions
     }
 
+    pub fn get(&self, id: &SessionId) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|session| session.id == *id)
+    }
+
+    /// Whether the list knows all sessions. Before that, a session that is not in it
+    /// can still exist.
+    pub fn is_live(&self) -> bool {
+        self.is_live
+    }
+
     /// A snapshot begins. The old sessions stay until its end, so that the list does not
     /// become empty for a moment.
     pub fn start(&mut self) {
-        self.seen.clear();
+        self.arriving.clear();
     }
 
-    pub fn set(&mut self, session: SessionInfo) {
-        self.seen.insert(session.id.clone());
-        match self.sessions.iter_mut().find(|s| s.id == session.id) {
-            Some(old) => *old = session,
-            None => self.sessions.push(session),
+    /// Takes over a session. Returns what the user should hear about it, if the change
+    /// is one of those.
+    pub fn set(&mut self, session: SessionInfo) -> Option<AlertKind> {
+        self.arriving.insert(session.id.clone());
+        let old = self.sessions.iter_mut().find(|s| s.id == session.id);
+        let Some(old) = old else {
+            self.sessions.push(session);
+            return None;
+        };
+        let before = std::mem::replace(old, session.clone());
+        // What a child session does is a part of the turn above it.
+        if session.parent.is_some() {
+            return None;
+        }
+        let waits = |info: &SessionInfo| info.state == SessionState::WaitingApproval;
+        let is_idle = |info: &SessionInfo| info.state == SessionState::Idle;
+        if waits(&session) && !waits(&before) {
+            Some(AlertKind::NeedsYou)
+        } else if is_idle(&session) && !is_idle(&before) {
+            match session.outcome {
+                Some(Outcome::Completed) => Some(AlertKind::Done),
+                Some(Outcome::Failed) => Some(AlertKind::Failed),
+                // The user stopped it.
+                Some(Outcome::Cancelled) | None => None,
+            }
+        } else {
+            None
         }
     }
 
     pub fn end(&mut self) {
-        let seen = std::mem::take(&mut self.seen);
-        self.sessions.retain(|session| seen.contains(&session.id));
+        let arrived = std::mem::take(&mut self.arriving);
+        self.sessions
+            .retain(|session| arrived.contains(&session.id));
+        if !self.is_live {
+            // What was there before this window knew about it is not new.
+            for session in &self.sessions {
+                let seen = Seen {
+                    seq: session.last_seq,
+                    at: session.active_at,
+                };
+                self.seen.entry(session.id.clone()).or_insert(seen);
+            }
+        }
+        self.is_live = true;
+        let sessions = &self.sessions;
+        self.seen
+            .retain(|id, _| sessions.iter().any(|s| s.id == *id));
     }
 
-    pub fn sort(&mut self) {
-        self.sessions
-            .sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+    /// The session was deleted.
+    pub fn remove(&mut self, id: &SessionId) {
+        self.sessions.retain(|session| session.id != *id);
+        self.seen.remove(id);
+    }
+
+    /// The session is on the screen. Returns whether that was news.
+    pub fn look(&mut self, id: &SessionId) -> bool {
+        let Some(session) = self.get(id) else {
+            return false;
+        };
+        let seen = Seen {
+            seq: session.last_seq,
+            at: session.active_at,
+        };
+        self.seen.insert(id.clone(), seen) != Some(seen)
+    }
+
+    fn is_unread(&self, session: &SessionInfo) -> bool {
+        let has_news = match self.seen.get(&session.id) {
+            Some(seen) => session.active_at > seen.at,
+            None => true,
+        };
+        has_news && session.outcome.is_some() && session.state == SessionState::Idle
+    }
+
+    /// The session that the user made, for a session at any depth, and that depth.
+    fn root<'a>(&'a self, session: &'a SessionInfo) -> (&'a SessionInfo, usize) {
+        let (mut top, mut depth) = (session, 0);
+        while let Some(parent) = &top.parent
+            && let Some(above) = self.get(&parent.session)
+            // A log that somebody broke cannot keep the list in a loop.
+            && depth < self.sessions.len()
+        {
+            (top, depth) = (above, depth + 1);
+        }
+        (top, depth)
+    }
+
+    /// The sessions below this one, at any depth.
+    fn below<'a>(&'a self, top: &'a SessionInfo) -> impl Iterator<Item = &'a SessionInfo> {
+        let is_below = |s: &&SessionInfo| s.parent.is_some() && self.root(s).0.id == top.id;
+        self.sessions.iter().filter(is_below)
+    }
+
+    /// The mark of a session that the user made. A call in a session below it that
+    /// waits for an answer counts for it.
+    pub fn mark(&self, session: &SessionInfo) -> Mark {
+        let waits = |s: &SessionInfo| s.state == SessionState::WaitingApproval;
+        if waits(session) || self.below(session).any(waits) {
+            Mark::NeedsYou
+        } else if session.state == SessionState::Running {
+            Mark::Running
+        } else if session.outcome == Some(Outcome::Failed) {
+            Mark::Failed
+        } else if self.is_unread(session) {
+            Mark::Unread
+        } else {
+            Mark::None
+        }
+    }
+
+    /// The archived sessions that the user made, the newest first.
+    pub fn archived(&self) -> Vec<&SessionInfo> {
+        let is_archived = |s: &&SessionInfo| s.archived && s.parent.is_none();
+        let mut archived: Vec<_> = self.sessions.iter().filter(is_archived).collect();
+        archived.sort_by_key(|s| std::cmp::Reverse((s.active_at, s.id.clone())));
+        archived
+    }
+
+    /// The rows of the list: the directories with their sessions, the newest first.
+    pub fn rows(&self, filter: Filter, query: &str, closed: &HashSet<PathBuf>) -> Vec<Row> {
+        let query = query.trim().to_lowercase();
+        let fits = |session: &SessionInfo, mark: Mark| {
+            let is_wanted = match filter {
+                Filter::All => true,
+                Filter::NeedsYou => mark == Mark::NeedsYou,
+                Filter::Running => matches!(mark, Mark::NeedsYou | Mark::Running),
+            };
+            let dir = session.cwd.to_string_lossy().to_lowercase();
+            let has_query = title(session).to_lowercase().contains(&query) || dir.contains(&query);
+            is_wanted && has_query
+        };
+        let mut tops: Vec<(&SessionInfo, Mark)> = Vec::new();
+        for session in &self.sessions {
+            let mark = self.mark(session);
+            if session.parent.is_none() && !session.archived && fits(session, mark) {
+                tops.push((session, mark));
+            }
+        }
+        let newest = |s: &SessionInfo| std::cmp::Reverse((s.active_at, s.id.clone()));
+        tops.sort_by_key(|(session, _)| newest(session));
+
+        // The directory of the newest session comes first.
+        let mut dirs: Vec<&PathBuf> = Vec::new();
+        for (session, _) in &tops {
+            if !dirs.contains(&&session.cwd) {
+                dirs.push(&session.cwd);
+            }
+        }
+        let mut rows = Vec::new();
+        for dir in dirs {
+            let of_dir = tops.iter().filter(|(session, _)| session.cwd == *dir);
+            let is_open = !closed.contains(dir);
+            rows.push(Row::Group {
+                dir: dir.clone(),
+                title: dir_title(dir),
+                count: of_dir.clone().count(),
+                is_open,
+            });
+            if !is_open {
+                continue;
+            }
+            for (session, mark) in of_dir {
+                rows.push(Row::Session {
+                    info: (*session).clone(),
+                    depth: 0,
+                    mark: *mark,
+                });
+                // The sessions below are of interest only while the turn runs.
+                if session.state == SessionState::Idle {
+                    continue;
+                }
+                let mut below: Vec<_> = self.below(session).collect();
+                below.sort_by_key(|s| (s.active_at, s.id.clone()));
+                for child in below {
+                    let mark = match child.state {
+                        SessionState::WaitingApproval => Mark::NeedsYou,
+                        SessionState::Running => Mark::Running,
+                        SessionState::Idle => Mark::None,
+                    };
+                    rows.push(Row::Session {
+                        info: child.clone(),
+                        depth: self.root(child).1,
+                        mark,
+                    });
+                }
+            }
+        }
+        rows
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use contract_agent::{AgentId, SessionState, Timestamp};
+    use contract_agent::{AgentId, Mode, ParentTurn, TurnId};
 
     use super::*;
 
-    fn session(id: &str, updated_at: u64) -> SessionInfo {
+    fn session(id: &str, active_at: u64) -> SessionInfo {
         SessionInfo {
             id: SessionId::new(id),
             agent: AgentId::new("default"),
             model: None,
             parent: None,
-            cwd: "/".into(),
+            cwd: "/work/app".into(),
             title: format!("{id}\n"),
             state: SessionState::Idle,
             last_seq: 1,
-            updated_at: Timestamp(updated_at),
+            updated_at: Timestamp(active_at),
+            archived: false,
+            effort: None,
+            mode: Mode::Ask,
+            outcome: None,
+            active_at: Timestamp(active_at),
         }
+    }
+
+    fn below(id: &str, parent: &str, active_at: u64) -> SessionInfo {
+        SessionInfo {
+            parent: Some(ParentTurn {
+                session: SessionId::new(parent),
+                turn: TurnId::new("t"),
+            }),
+            ..session(id, active_at)
+        }
+    }
+
+    /// The rows as lines: a directory, or a session with its depth and its mark.
+    fn lines(list: &List, filter: Filter, query: &str) -> Vec<String> {
+        let rows = list.rows(filter, query, &HashSet::new());
+        let line = |row: Row| match row {
+            Row::Group { title, count, .. } => format!("{title} ({count})"),
+            Row::Session { info, depth, mark } => {
+                let mark = mark.text().map(|mark| format!(", {mark}"));
+                format!(
+                    "{}{}{}",
+                    "  ".repeat(depth + 1),
+                    title(&info),
+                    mark.unwrap_or_default()
+                )
+            }
+        };
+        rows.into_iter().map(line).collect()
     }
 
     #[test]
     fn a_snapshot_takes_the_place_of_the_list() {
         let mut list = List::default();
-        let titles = |list: &mut List| -> Vec<String> {
-            list.sort();
-            list.sessions().iter().map(title).collect()
+        let titles = |list: &List| -> Vec<String> {
+            let sessions = lines(list, Filter::All, "").into_iter().skip(1);
+            sessions.map(|line| line.trim().to_string()).collect()
         };
         list.start();
         list.set(session("a", 1));
         list.set(session("b", 2));
+        assert!(!list.is_live());
         list.end();
-        assert_eq!(titles(&mut list), ["b", "a"]);
+        assert!(list.is_live());
+        assert_eq!(titles(&list), ["b", "a"]);
         list.set(session("a", 3));
-        assert_eq!(titles(&mut list), ["a", "b"]);
+        assert_eq!(titles(&list), ["a", "b"]);
         list.start();
         list.set(session("c", 4));
-        assert_eq!(titles(&mut list), ["c", "a", "b"]);
-        list.set(session("b", 2));
+        assert_eq!(titles(&list), ["c", "a", "b"]);
         list.end();
-        assert_eq!(titles(&mut list), ["c", "b"]);
+        assert_eq!(titles(&list), ["c"]);
+        list.remove(&SessionId::new("c"));
+        assert!(titles(&list).is_empty());
+    }
+
+    #[test]
+    fn the_sessions_are_grouped_by_their_directory() {
+        let mut list = List::default();
+        list.start();
+        let other = SessionInfo {
+            cwd: "/work/site".into(),
+            ..session("old in site", 1)
+        };
+        let archived = SessionInfo {
+            archived: true,
+            ..session("archived", 9)
+        };
+        let running = SessionInfo {
+            state: SessionState::Running,
+            ..session("running", 5)
+        };
+        let failed = SessionInfo {
+            outcome: Some(Outcome::Failed),
+            ..session("failed", 3)
+        };
+        let asking = SessionInfo {
+            state: SessionState::WaitingApproval,
+            ..below("child that asks", "running", 6)
+        };
+        let deeper = below("deeper", "child that asks", 7);
+        let idle_child = below("child of an idle one", "failed", 4);
+        for info in [other, archived, running, failed, asking, deeper, idle_child] {
+            list.set(info);
+        }
+        list.end();
+        let expected = [
+            "app (2)",
+            // A call below it waits, so the session that the user made says so.
+            "  running, waits for you",
+            "    child that asks, waits for you",
+            "      deeper",
+            "  failed, failed",
+            "site (1)",
+            "  old in site",
+        ];
+        assert_eq!(lines(&list, Filter::All, ""), expected);
+        assert_eq!(lines(&list, Filter::NeedsYou, "").len(), 4);
+        assert_eq!(lines(&list, Filter::Running, "").len(), 4);
+        // The search looks at the title and at the directory.
+        assert_eq!(
+            lines(&list, Filter::All, "SITE"),
+            ["site (1)", "  old in site"]
+        );
+        assert_eq!(
+            lines(&list, Filter::All, " fail "),
+            ["app (1)", "  failed, failed"]
+        );
+        assert!(lines(&list, Filter::All, "nothing").is_empty());
+        let titles: Vec<String> = list.archived().into_iter().map(title).collect();
+        assert_eq!(titles, ["archived"]);
+
+        // A closed directory keeps its heading.
+        let closed = HashSet::from([PathBuf::from("/work/app")]);
+        let rows = list.rows(Filter::All, "", &closed);
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(
+            &rows[0],
+            Row::Group {
+                is_open: false,
+                count: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn what_the_user_has_not_seen_is_unread() {
+        let mut list = List::default();
+        let done = |id: &str, at: u64| SessionInfo {
+            outcome: Some(Outcome::Completed),
+            ..session(id, at)
+        };
+        list.start();
+        list.set(done("old", 1));
+        list.end();
+        // What was there at the start is not news.
+        assert_eq!(list.mark(&done("old", 1)), Mark::None);
+        // A turn of another client ended.
+        list.set(done("old", 5));
+        list.set(done("new", 6));
+        let marks =
+            |list: &List| -> Vec<Mark> { list.sessions().iter().map(|s| list.mark(s)).collect() };
+        assert_eq!(marks(&list), [Mark::Unread, Mark::Unread]);
+        assert!(list.look(&SessionId::new("old")));
+        assert!(!list.look(&SessionId::new("old")));
+        assert!(!list.look(&SessionId::new("none")));
+        assert_eq!(marks(&list), [Mark::None, Mark::Unread]);
+        // A new name is nothing to read.
+        let renamed = SessionInfo {
+            last_seq: 9,
+            updated_at: Timestamp(8),
+            ..done("old", 5)
+        };
+        list.set(renamed);
+        assert_eq!(marks(&list)[0], Mark::None);
+        // A deleted session leaves nothing.
+        list.remove(&SessionId::new("old"));
+        assert!(!list.seen.contains_key(&SessionId::new("old")));
+    }
+
+    #[test]
+    fn the_user_hears_what_a_session_did() {
+        let mut list = List::default();
+        let with = |state, outcome| SessionInfo {
+            state,
+            outcome,
+            ..session("s", 1)
+        };
+        use SessionState::{Idle, Running, WaitingApproval};
+        assert_eq!(list.set(with(Running, None)), None);
+        assert_eq!(
+            list.set(with(WaitingApproval, None)),
+            Some(AlertKind::NeedsYou)
+        );
+        assert_eq!(list.set(with(WaitingApproval, None)), None);
+        assert_eq!(list.set(with(Running, None)), None);
+        let done = with(Idle, Some(Outcome::Completed));
+        assert_eq!(list.set(done.clone()), Some(AlertKind::Done));
+        assert_eq!(list.set(done), None);
+        list.set(with(Running, Some(Outcome::Completed)));
+        let failed = with(Idle, Some(Outcome::Failed));
+        assert_eq!(list.set(failed), Some(AlertKind::Failed));
+        list.set(with(Running, Some(Outcome::Failed)));
+        // The user stopped it, and knows.
+        assert_eq!(list.set(with(Idle, Some(Outcome::Cancelled))), None);
+
+        // A session below another one says nothing.
+        let child = |state| SessionInfo {
+            state,
+            ..below("c", "s", 2)
+        };
+        list.set(child(Running));
+        assert_eq!(list.set(child(WaitingApproval)), None);
+        assert_eq!(list.set(child(Idle)), None);
+    }
+
+    #[test]
+    fn a_time_is_short() {
+        let now = Timestamp(10 * 86_400_000);
+        let before = |seconds: u64| Timestamp(now.0 - seconds * 1000);
+        for (seconds, expected) in [
+            (0, "now"),
+            (59, "now"),
+            (60, "1m"),
+            (3599, "59m"),
+            (3600, "1h"),
+            (86_399, "23h"),
+            (86_400, "1d"),
+            (5 * 86_400, "5d"),
+        ] {
+            assert_eq!(ago(before(seconds), now), expected);
+        }
+        // The clock of the agent can be ahead.
+        assert_eq!(ago(Timestamp(now.0 + 5000), now), "now");
     }
 }
