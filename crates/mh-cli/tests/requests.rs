@@ -54,6 +54,17 @@ async fn create_session_with_a_known_key() {
         assert_eq!(error, Err(AgentError::KeyConflict));
     }
     let second = a.agent.create_session(elsewhere.clone(), key("e")).await;
+    // `~` is the home of the agent, and the same request again is still the same.
+    let at_home = SessionOpts {
+        cwd: Some("~".into()),
+        ..opts()
+    };
+    let home = a.agent.create_session(at_home.clone(), key("h")).await;
+    assert_eq!(a.agent.create_session(at_home, key("h")).await, home);
+    let page = a.agent.list_sessions(None, 10).await.unwrap();
+    let home = page.sessions.iter().find(|s| Ok(&s.id) == home.as_ref());
+    let expected = std::fs::canonicalize(std::env::home_dir().unwrap()).unwrap();
+    assert_eq!(home.unwrap().cwd, expected);
     a.stop().await;
 
     // The key is in the log.
@@ -463,6 +474,7 @@ async fn requests_that_cannot_work() {
         dir.path().join("nope"),
         dir.path().join("file"),
         "relative".into(),
+        "~/there is no such directory".into(),
     ] {
         let opts = SessionOpts {
             cwd: Some(cwd),

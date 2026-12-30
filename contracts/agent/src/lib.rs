@@ -43,6 +43,7 @@ pub struct SessionOpts {
     /// The turn that opens this session. `None` means that the user does.
     #[serde(default)]
     pub parent: Option<ParentTurn>,
+    /// On the machine of the agent: an absolute path, or one that begins with `~/`.
     /// `None` uses the default directory of the server.
     #[serde(default)]
     pub cwd: Option<PathBuf>,

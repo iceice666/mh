@@ -2,7 +2,7 @@
 //! from the turn in progress.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use contract_agent::{
@@ -65,6 +65,14 @@ pub struct Running {
     pub reason: Option<String>,
 }
 
+/// `~` is the home directory of the agent. A client on another machine cannot know it.
+pub fn from_home(cwd: &Path) -> PathBuf {
+    match cwd.strip_prefix("~").ok().zip(std::env::home_dir()) {
+        Some((rest, home)) => home.join(rest),
+        None => cwd.to_path_buf(),
+    }
+}
+
 impl Session {
     /// The session of a `SessionCreated` event, and its request key. `None` for any
     /// other event.
@@ -117,7 +125,10 @@ impl Session {
             None => self.cwd_is_default,
             Some(_) if self.cwd_is_default => false,
             // The directory can be gone in the meantime.
-            Some(cwd) => std::fs::canonicalize(cwd).as_ref().unwrap_or(cwd) == &self.cwd,
+            Some(cwd) => {
+                let cwd = from_home(cwd);
+                std::fs::canonicalize(&cwd).unwrap_or(cwd) == self.cwd
+            }
         };
         same_cwd
             && self.agent == opts.agent

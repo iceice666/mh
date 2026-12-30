@@ -33,6 +33,11 @@ enum Command {
         /// Go on with this session instead of a new one
         #[arg(long)]
         session: Option<String>,
+        /// The working directory of the new session. For a server it is a path over
+        /// there, like '~/code' in quotes. The default is this directory, or the one of
+        /// the server
+        #[arg(long, value_name = "DIR", conflicts_with = "session")]
+        cwd: Option<PathBuf>,
         prompt: String,
     },
     /// Sign in with ChatGPT, for this machine or for another one
@@ -153,12 +158,13 @@ async fn start(args: Args, paths: Paths) -> anyhow::Result<ExitCode> {
         Some(Command::Run {
             profile,
             session,
+            cwd,
             prompt,
         }) => {
             let request = cli_run::Request {
                 prompt,
                 session: session.map(SessionId),
-                cwd: Some(std::env::current_dir().context("cannot find the working directory")?),
+                cwd,
                 // `run` finds that out from the profile.
                 is_remote: false,
             };

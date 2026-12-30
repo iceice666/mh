@@ -129,7 +129,7 @@ default_model = "<provider>/<model>"
 | 命令 | 載入的插件 | 做什麼 |
 | --- | --- | --- |
 | `mh --profile <name>` | Profile 列出的全部 | 啟動，直到視窗關閉或收到訊號 |
-| `mh run [--profile <name>] [--session <id>] <prompt>` | Profile 的插件，去掉名稱以 `ui-` 開頭的，加上 `cli-run` | 送一個 prompt，把事件印成文字，turn 結束後離開 |
+| `mh run [--profile <name>] [--session <id>] [--cwd <dir>] <prompt>` | Profile 的插件，去掉名稱以 `ui-` 開頭的，加上 `cli-run` | 送一個 prompt，把事件印成文字，turn 結束後離開 |
 | `mh auth login <provider>` | `auth-siwc`、`cli-auth` | 在本機登入，憑證存在本機 |
 | `mh auth push [--profile <name>]` | `rpc-client`、`cli-auth` | 替 server 登入，把憑證交給它 |
 | `mh auth export --host-id <id> [--file <file>]` | `cli-auth` | 替另一台機器登入，把憑證寫成新的檔案，預設是 `mh-credentials.json` |
@@ -137,6 +137,7 @@ default_model = "<provider>/<model>"
 | `mh auth host-id` | `cli-auth` | 印出這台機器的 host id |
 
 - `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
+- `--cwd` 是新 session 的工作目錄，不能跟 `--session` 一起用。在本機預設是目前的目錄，也可以寫相對路徑。連到 server 時是那一台的路徑，要用絕對路徑或 `~/` 開頭；寫 `~/` 時要加引號，不然 shell 會先換成本機的家目錄。
 - `mh run` 的 exit code：turn 完成是 0，失敗、取消或啟動不了是 1，被 SIGINT 中斷是 130，SIGTERM 是 143。模型的文字印到 stdout，其餘的都印到 stderr。印出來之前拿掉控制字元，讓模型和檔案的內容不能控制終端機。
 - stdout 是 TTY 時，模型的文字邊收邊印。重試時從第一個不同的地方接著印；新的文字跟印過的對不上時，換行、在 stderr 說明，再從頭印。stdout 不是 TTY 時，每則回覆完成後才印，所以檔案裡不會有重試留下的文字。
 - `mh auth` 的命令不用 profile 的插件清單。只有 `push` 例外：它從 profile（預設 `remote`）讀 `rpc-client` 的設定區塊，profile 沒有這個插件就失敗。其餘的命令現在沒有設定可讀，所以沒有 `--profile`。

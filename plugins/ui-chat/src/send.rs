@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use contract_agent::{
@@ -16,6 +17,8 @@ pub struct Prompt {
     /// `None` makes a new session.
     pub session: Option<SessionId>,
     pub model: Option<ModelId>,
+    /// The working directory of a new session.
+    pub cwd: Option<PathBuf>,
     pub text: String,
     session_key: RequestKey,
     key: RequestKey,
@@ -26,10 +29,16 @@ fn new_key() -> RequestKey {
 }
 
 impl Prompt {
-    pub fn new(session: Option<SessionId>, model: Option<ModelId>, text: String) -> Self {
+    pub fn new(
+        session: Option<SessionId>,
+        model: Option<ModelId>,
+        cwd: Option<PathBuf>,
+        text: String,
+    ) -> Self {
         Self {
             session,
             model,
+            cwd,
             text,
             session_key: new_key(),
             key: new_key(),
@@ -37,8 +46,8 @@ impl Prompt {
     }
 
     pub fn is_same(&self, other: &Self) -> bool {
-        let parts = |p: &Self| (p.session.clone(), p.model.clone(), p.text.clone());
-        parts(self) == parts(other)
+        let what = |p: &Self| (p.session.clone(), p.model.clone(), p.cwd.clone());
+        what(self) == what(other) && self.text == other.text
     }
 
     /// Returns the session. It can be there also when the prompt was not accepted.
@@ -50,7 +59,7 @@ impl Prompt {
                     agent: AgentId::new("default"),
                     model: self.model,
                     parent: None,
-                    cwd: None,
+                    cwd: self.cwd,
                 };
                 match agent.create_session(opts, self.session_key).await {
                     Ok(session) => session,

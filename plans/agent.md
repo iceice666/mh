@@ -110,7 +110,7 @@ pub enum SessionListItem {
 - `title` 取第一則 `UserMessage` 的前 60 個字（建議值），所以也是從 log 推導出來的。
 - 第一版沒有刪除和改名 session 的入口。
 - 哪裡都沒有指定模型時，`prompt` 回傳 `NoModel`，不寫任何事件。
-- `cwd` 要是存在的目錄的絕對路徑，不是就回傳 `InvalidCwd`。`SessionCreated` 另外記下這次請求有沒有指定 `cwd`，重送時才比對得出來。
+- `cwd` 要是存在的目錄的絕對路徑，不是就回傳 `InvalidCwd`。開頭可以是 `~`，由 agent 這一端換成自己的家目錄，因為遠端的 client 不知道它在哪裡。`SessionCreated` 另外記下這次請求有沒有指定 `cwd`，重送時才比對得出來。
 - 開子 session 時先在父 session 寫 `ChildSessionStarted`，再寫 `SessionCreated`。中間斷掉的話，父 turn 結束時把它記成 `Unused`。
 - 請求一旦開始就會做完，呼叫者中途放棄也一樣。
 

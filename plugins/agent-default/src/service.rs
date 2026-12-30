@@ -17,7 +17,7 @@ use mh_core::{CancellationToken, Context, async_trait};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::follow;
-use crate::session::{ApprovalState, Running, Session, decode};
+use crate::session::{ApprovalState, Running, Session, decode, from_home};
 use crate::turn::Turn;
 
 /// How many changes a slow `watch_sessions` can be behind before it starts again.
@@ -222,7 +222,10 @@ impl Service {
             return Err(AgentError::AgentUnavailable(opts.agent));
         }
         let cwd_is_default = opts.cwd.is_none();
-        let cwd = opts.cwd.unwrap_or_else(|| self.default_cwd.clone());
+        let cwd = match &opts.cwd {
+            Some(cwd) => from_home(cwd),
+            None => self.default_cwd.clone(),
+        };
         let invalid = |why: String| AgentError::InvalidCwd(format!("{}: {why}", cwd.display()));
         if !cwd.is_absolute() {
             return Err(invalid("the path is not absolute".to_string()));

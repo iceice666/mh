@@ -204,6 +204,49 @@ fn without_a_display_server() {
     test.wait(async move { runtime.shutdown().await });
 }
 
+#[test]
+fn a_directory_for_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("only-here.txt"), "").unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let list = || Step::Reply(vec![call("c", "list_dir", json!({}))]);
+    llm.push([list(), Step::Reply(vec![text("Seen.")])]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.click("Directory");
+    test.screen.write(project.join("nope").to_str().unwrap());
+    // Enter goes on to the message.
+    test.screen.press("enter");
+    test.screen.write("Look");
+    test.screen.press("enter");
+    test.screen.shows("the working directory cannot be used");
+    // The message is still there. Only the directory has to be corrected.
+    test.screen.click("Directory");
+    test.screen.press("secondary-a");
+    test.screen.write(project.to_str().unwrap());
+    test.screen.press("enter");
+    test.screen.press("enter");
+    test.screen.shows("Answer: Seen.");
+    let seen = format!("{:?}", llm.last_request().messages);
+    assert!(seen.contains("only-here.txt"), "{seen}");
+    let real = std::fs::canonicalize(&project).unwrap();
+    test.screen.shows(&format!("Directory {}", real.display()));
+
+    // The next session can take the same one from the menu.
+    test.screen.click("New session");
+    test.screen.click("Directory");
+    test.screen.press("secondary-a");
+    test.screen.press("backspace");
+    test.screen.click("Recent");
+    test.screen.press("down");
+    test.screen.press("enter");
+    test.screen.shows(&real.display().to_string());
+    test.wait(async move { runtime.shutdown().await });
+}
+
 /// The client of the profile `remote`, connected to `addr`.
 fn remote(test: &Test, dir: &Path, addr: SocketAddr) -> (Runtime, Plugins) {
     let paths = Paths::under(&dir.join("client/mh"));

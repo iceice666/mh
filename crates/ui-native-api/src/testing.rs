@@ -95,7 +95,7 @@ impl Screen {
         self.text().iter().any(|text| text.contains(part))
     }
 
-    /// Waits for a button and clicks on it.
+    /// Waits for a button or an input and clicks on it.
     pub fn click(&mut self, label: &str) {
         let mut at = None;
         self.until(label, |screen| {
@@ -106,7 +106,8 @@ impl Screen {
                     window.draw(cx).clear(cx);
                     let mut all = snapshots(window).into_iter();
                     let is_it = |e: &ElementSnapshot| {
-                        e.role() == Some(Role::Button) && e.label() == Some(label) && e.visible()
+                        let is_control = matches!(e.role(), Some(Role::Button | Role::TextInput));
+                        is_control && e.label() == Some(label) && e.visible()
                     };
                     all.find(is_it).map(|element| element.bounds().center())
                 })

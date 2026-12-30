@@ -705,7 +705,15 @@ async fn a_server_and_its_text_client() {
     };
     let limit = Duration::from_secs(30);
     tokio::time::timeout(limit, up).await.expect("the server");
-    let (status, out, err) = output(run()).await;
+    let there = |cwd: &str| {
+        let args = ["run", "--profile", "remote", "--cwd", cwd, "look"];
+        mh(home.path(), &args)
+    };
+    // The client is in this directory, but the server is not.
+    let (status, _, err) = output(there("work")).await;
+    assert_eq!(status.status.code(), Some(1));
+    assert!(err.contains("work: the path is not absolute"), "{err}");
+    let (status, out, err) = output(there("~/work")).await;
     assert!(status.status.success(), "{err}");
     assert_eq!(out, "It is 42\n");
     assert!(err.contains("the answer is 42"), "{err}");
@@ -746,6 +754,27 @@ async fn a_server_and_its_text_client() {
     let (status, _, err) = output(mh(home.path(), &push)).await;
     assert_eq!(status.status.code(), Some(1));
     assert!(err.contains("has no plugin `rpc-client`"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_for_a_new_session() {
+    let read = |id| item(0, call(id, "read_file", json!({"path": "a.txt"})));
+    let (url, _) = model_server(vec![
+        vec![read("1"), done()],
+        vec![item(0, message("one")), done()],
+        vec![read("2"), done()],
+        vec![item(0, message("two")), done()],
+    ])
+    .await;
+    let home = home(&url);
+    for cwd in ["../work", "~/work"] {
+        let mut command = mh(home.path(), &["run", "--cwd", cwd, "look"]);
+        std::fs::create_dir_all(home.path().join("other")).unwrap();
+        command.current_dir(home.path().join("other"));
+        let (status, _, err) = output(command).await;
+        assert!(status.status.success(), "{err}");
+        assert!(err.contains("the answer is 42"), "{err}");
+    }
 }
 
 /// macOS always has a display server. gpui by itself panics without one, or opens a

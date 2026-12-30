@@ -175,8 +175,14 @@ pub async fn run(launch_: Launch, mut request: Request) -> anyhow::Result<ExitCo
     let (runtime, mut plugins) = launch_.plugins(wanted)?;
     if plugins.iter().any(|p| p.manifest().name == REMOTE) {
         request.is_remote = true;
-        // A directory of this machine means nothing on the server.
-        request.cwd = None;
+    } else {
+        // A directory of this machine would mean nothing on a server.
+        let here = std::env::current_dir().context("cannot find the working directory")?;
+        request.cwd = Some(match request.cwd {
+            Some(cwd) if cwd.starts_with("~") => cwd,
+            Some(cwd) => here.join(cwd),
+            None => here,
+        });
     }
     plugins.push(Arc::new(CliRun::new(request, ready.clone(), done)));
     command(runtime, plugins, ready, result).await

@@ -1,6 +1,7 @@
 //! What a conversation looks like, made from the events of its session.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use contract_agent::{
     Answer, ApprovalId, LiveEvent, ModelId, SessionEvent, SessionId, SessionItem,
@@ -79,6 +80,8 @@ pub struct Transcript {
     pub turn: Option<TurnId>,
     /// The model that the session names.
     pub model: Option<ModelId>,
+    /// The working directory. `None` until the first event is there.
+    pub cwd: Option<PathBuf>,
     /// All events up to now were delivered.
     pub is_complete: bool,
 }
@@ -214,7 +217,10 @@ impl Transcript {
 
     fn event(&mut self, event: SessionEvent, changes: &mut Vec<Change>) {
         match event {
-            SessionEvent::SessionCreated { model, .. } => self.model = model,
+            SessionEvent::SessionCreated { model, cwd, .. } => {
+                self.model = model;
+                self.cwd = Some(cwd);
+            }
             SessionEvent::ModelChanged { model } => self.model = model,
             SessionEvent::UserMessage { input } => {
                 self.push(Entry::User(readable(&input.text)), changes);
