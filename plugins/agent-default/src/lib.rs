@@ -28,13 +28,16 @@ read the error and find another way, or say what stopped you. When the task is d
 briefly what you did and what you did not check.";
 
 pub struct AgentDefault {
-    default_cwd: PathBuf,
+    default_cwd: Option<PathBuf>,
 }
 
 impl AgentDefault {
-    /// `default_cwd` is for sessions that do not name a working directory.
-    pub fn new(default_cwd: PathBuf) -> Self {
-        Self { default_cwd }
+    /// `default_cwd` is for sessions that do not name a working directory. Without one,
+    /// they have to.
+    pub fn new(default_cwd: impl Into<Option<PathBuf>>) -> Self {
+        Self {
+            default_cwd: default_cwd.into(),
+        }
     }
 }
 

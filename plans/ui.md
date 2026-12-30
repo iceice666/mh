@@ -140,7 +140,12 @@ pub enum DataContribution {
 
 - Enter 送出，Shift+Enter 換行。每個 session 各有自己的草稿，切換 session 和斷線都不會丟掉它。
 - 送出時產生一個 [`RequestKey`](agent.md#agentservice)，重試用同一個 key。送不到時文字還在輸入框裡，錯誤顯示在輸入框上方。
-- 新的 session 可以填工作目錄，空白就用 agent 的預設值。旁邊的選單列出最近的 session 用過的 10 個目錄（建議值）。目錄不能用時，打好的訊息還在，改掉目錄再送一次就好。已經開始的 session 顯示它的目錄，不能改。
+- 新的 session 可以選工作目錄，選的是 agent 那台機器上的目錄：
+  - Browse 打開目錄瀏覽，點名稱進去，Up 回上一層，「Use this directory」選定正在看的這一個。也可以直接打路徑，打到一半時列出開頭相符的。隱藏的目錄要打了 `.` 才列出來。
+  - Recent 列出最近的 session 用過的 10 個目錄（建議值）。
+  - 空白就用 agent 的預設值，它顯示在空的欄位裡。Agent 沒有預設值時，欄位先填上一個 session 的目錄；一個 session 都沒有時直接打開目錄瀏覽，從家目錄開始。
+  - 目錄不能用時，打好的訊息還在，改掉目錄再送一次就好。
+- 已經開始的 session 顯示它的工作目錄，不能改。
 - 核准請求顯示整份參數，按鈕是 Approve 和 Reject。
 - 回覆用 markdown 顯示。mh 沒有給 gpui HTTP client，所以回覆裡的遠端圖片不會被下載。這是故意的：模型可以把對話的內容放進圖片的網址。
 

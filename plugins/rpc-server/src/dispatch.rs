@@ -74,8 +74,8 @@ async fn agent_method(
     params: Value,
 ) {
     use agent::{
-        Cancel, CreateSession, ListAgents, ListModels, ListSessions, Prompt, Respond, SetModel,
-        Subscribe, WatchSessions,
+        Cancel, CreateSession, ListAgents, ListDirectories, ListModels, ListSessions, Prompt,
+        Respond, SetModel, Subscribe, WatchSessions,
     };
     match method {
         ListAgents::NAME => {
@@ -89,6 +89,10 @@ async fn agent_method(
         CreateSession::NAME => {
             let run = |p: CreateSession| to.create_session(p.opts, p.key);
             client.reply(id, call(params, run).await).await;
+        }
+        ListDirectories::NAME => {
+            let result = call(params, |p: ListDirectories| to.list_directories(p.path)).await;
+            client.reply(id, result).await;
         }
         ListSessions::NAME => {
             let run = |p: ListSessions| to.list_sessions(p.after, p.limit);

@@ -144,6 +144,9 @@ async fn begin(
             let key = new_key();
             let make = || agent.create_session(opts.clone(), key.clone());
             let made = again(Some(PATIENCE), make).await;
+            if made == Err(AgentError::NoDirectory) {
+                bail!("this server has no default directory: name one with `--cwd`");
+            }
             made.context("cannot make a session")?
         }
     };

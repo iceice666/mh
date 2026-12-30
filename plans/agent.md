@@ -12,6 +12,9 @@ pub trait AgentService: Send + Sync {
     async fn list_agents(&self) -> Result<Vec<AgentInfo>>;
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;
 
+    /// 列出一個目錄底下的目錄，讓使用者挑工作目錄。`None` 是預設的工作目錄。
+    async fn list_directories(&self, path: Option<PathBuf>) -> Result<Listing>;
+
     /// `key` 讓重送的請求不會開出第二個 session。
     async fn create_session(&self, opts: SessionOpts, key: RequestKey) -> Result<SessionId>;
     /// 依 `updated_at` 由新到舊，一次一頁。
@@ -41,6 +44,13 @@ pub struct SessionOpts {
     pub model: Option<ModelId>,     // None 表示用 agent 定義的模型
     pub parent: Option<ParentTurn>, // 由哪個 turn 開出來；None 表示使用者開的
     pub cwd: Option<PathBuf>,       // None 表示用 server 的預設工作目錄
+}
+
+pub struct Listing {
+    pub path: PathBuf, // 絕對路徑，symlink 已經解析過
+    pub parent: Option<PathBuf>,
+    pub names: Vec<String>, // 照名稱排，包括隱藏的
+    pub is_cut: bool,       // 超過 2000 個，後面的沒有列出來
 }
 
 pub struct ParentTurn {
@@ -110,7 +120,8 @@ pub enum SessionListItem {
 - `title` 取第一則 `UserMessage` 的前 60 個字（建議值），所以也是從 log 推導出來的。
 - 第一版沒有刪除和改名 session 的入口。
 - 哪裡都沒有指定模型時，`prompt` 回傳 `NoModel`，不寫任何事件。
-- `cwd` 要是存在的目錄的絕對路徑，不是就回傳 `InvalidCwd`。開頭可以是 `~`，由 agent 這一端換成自己的家目錄，因為遠端的 client 不知道它在哪裡。`SessionCreated` 另外記下這次請求有沒有指定 `cwd`，重送時才比對得出來。
+- `cwd` 要是存在的目錄的絕對路徑，不是就回傳 `InvalidCwd`。開頭可以是 `~`，由 agent 這一端換成自己的家目錄，因為遠端的 client 不知道它在哪裡。沒有指定 `cwd`、agent 也沒有預設值時回傳 `NoDirectory`；[daemon](profiles.md#daemon) 就沒有預設值。`SessionCreated` 另外記下這次請求有沒有指定 `cwd`，重送時才比對得出來。
+- `list_directories` 可以列出 agent 那台機器上使用者讀得到的任何目錄，不限於某個 `cwd`。這沒有多給 client 權限，因為它本來就能用任何目錄開 session。它只給名稱，不給檔案，模型也呼叫不到它。
 - 開子 session 時先在父 session 寫 `ChildSessionStarted`，再寫 `SessionCreated`。中間斷掉的話，父 turn 結束時把它記成 `Unused`。
 - 請求一旦開始就會做完，呼叫者中途放棄也一樣。
 

@@ -20,6 +20,9 @@ struct Args {
     /// The profile: a file in the config directory, or one that is built in
     #[arg(long, default_value = "desktop")]
     profile: String,
+    /// New sessions have to name their directory, instead of using this one
+    #[arg(long)]
+    no_directory: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -35,7 +38,7 @@ enum Command {
         session: Option<String>,
         /// The working directory of the new session. For a server it is a path over
         /// there, like '~/code' in quotes. The default is this directory, or the one of
-        /// the server
+        /// the server. A daemon has none
         #[arg(long, value_name = "DIR", conflicts_with = "session")]
         cwd: Option<PathBuf>,
         prompt: String,
@@ -50,7 +53,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Daemon {
-    /// Start it now and whenever the machine starts. New sessions work in this directory
+    /// Start it now and whenever the machine starts
     Start {
         /// A profile with `rpc-server` and without a window
         #[arg(long, default_value = "server")]
@@ -127,7 +130,8 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
         .context("cannot start the async runtime")?;
     #[cfg(feature = "gui")]
     if args.command.is_none() {
-        let launch = Launch::new(paths.clone(), args.profile.clone());
+        let mut launch = Launch::new(paths.clone(), args.profile.clone());
+        launch.no_directory = args.no_directory;
         if launch.has_window()? {
             return Ok(with_window(runtime, launch));
         }
@@ -182,7 +186,11 @@ async fn start(args: Args, paths: Paths) -> anyhow::Result<ExitCode> {
         }
         Some(Command::Auth(Auth::Push { profile })) => mh_cli::push(launch(profile)).await,
         Some(Command::Auth(auth)) => mh_cli::auth(&paths, auth.into()).await,
-        None => Ok(mh_cli::serve(launch(args.profile), None).await?.into()),
+        None => {
+            let mut launch = launch(args.profile);
+            launch.no_directory = args.no_directory;
+            Ok(mh_cli::serve(launch, None).await?.into())
+        }
         Some(Command::Run {
             profile,
             session,

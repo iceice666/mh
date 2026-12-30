@@ -103,11 +103,11 @@ async fn start(launch: &Launch, manager: &Manager, log: &Path) -> anyhow::Result
     if TcpStream::connect(address).await.is_ok() {
         bail!("another program already listens on {address}: stop it, or change `bind`");
     }
-    let directory = std::env::current_dir().context("cannot find the working directory")?;
+    let directory = std::env::home_dir().context("cannot find the home directory")?;
     let service = Service {
         program: std::env::current_exe().context("cannot find the program mh")?,
         profile: launch.profile.clone(),
-        directory: directory.clone(),
+        directory,
         log: log.to_path_buf(),
         environment: environment(),
     };
@@ -137,8 +137,7 @@ async fn start(launch: &Launch, manager: &Manager, log: &Path) -> anyhow::Result
         }
     };
     println!("The daemon runs as the process {pid} and listens on {address}");
-    println!("New sessions work in {}", directory.display());
-    println!("Connect to it with `mh --profile remote`");
+    println!("Connect to it with `mh --profile remote`. Each session chooses its directory");
     if let Some(note) = manager.note() {
         println!("{note}");
     }
@@ -214,7 +213,7 @@ fn still_runs(manager: &Manager, log: &Path) -> anyhow::Result<()> {
 struct Service {
     program: PathBuf,
     profile: String,
-    /// The default for new sessions.
+    /// Not one for sessions: a client chooses that for each of them.
     directory: PathBuf,
     log: PathBuf,
     environment: Vec<(String, String)>,
@@ -235,7 +234,7 @@ impl Service {
 <dict>
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key>
-  <array>{program}<string>--profile</string>{profile}</array>
+  <array>{program}<string>--no-directory</string><string>--profile</string>{profile}</array>
   <key>WorkingDirectory</key>{directory}
   <key>EnvironmentVariables</key>
   <dict>{variables}
@@ -270,7 +269,7 @@ impl Service {
              Description=mh, a coding agent\n\
              \n\
              [Service]\n\
-             ExecStart={program} --profile {profile}\n\
+             ExecStart={program} --no-directory --profile {profile}\n\
              WorkingDirectory={directory}\n\
              {variables}\
              StandardError=append:{log}\n\
@@ -498,7 +497,7 @@ mod tests {
     fn a_unit_of_systemd() {
         let unit = service().unit();
         for line in [
-            r#"ExecStart="/opt/a \"b\" $$c 100%%/mh" --profile "server""#,
+            r#"ExecStart="/opt/a \"b\" $$c 100%%/mh" --no-directory --profile "server""#,
             "WorkingDirectory=/home/u/a & b 5%%",
             r#"Environment="PATH=/bin:/x\\y<z>%%""#,
             "StandardError=append:/state/daemon.log",
@@ -511,7 +510,7 @@ mod tests {
     fn an_agent_of_launchd() {
         let agent = service().agent();
         for part in [
-            "<string>/opt/a \"b\" $c 100%/mh</string><string>--profile</string><string>server</string>",
+            "<string>/opt/a \"b\" $c 100%/mh</string><string>--no-directory</string><string>--profile</string><string>server</string>",
             "<string>/home/u/a &amp; b 5%</string>",
             "<key>PATH</key><string>/bin:/x\\y&lt;z&gt;%</string>",
         ] {

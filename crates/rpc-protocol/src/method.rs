@@ -48,9 +48,11 @@ pub struct Subscribed {
 pub mod agent {
     //! `AgentService`.
 
+    use std::path::PathBuf;
+
     use contract_agent::{
-        AGENT_SERVICE, AgentError, AgentInfo, Answer, ApprovalId, ModelId, ModelInfo, RequestKey,
-        Seq, SessionCursor, SessionId, SessionOpts, SessionPage, TurnId, UserInput,
+        AGENT_SERVICE, AgentError, AgentInfo, Answer, ApprovalId, Listing, ModelId, ModelInfo,
+        RequestKey, Seq, SessionCursor, SessionId, SessionOpts, SessionPage, TurnId, UserInput,
     };
 
     use super::Subscribed;
@@ -59,6 +61,7 @@ pub mod agent {
         "agent.service.list_agents" ListAgents {} -> Vec<AgentInfo>;
         "agent.service.list_models" ListModels {} -> Vec<ModelInfo>;
         "agent.service.create_session" CreateSession { opts: SessionOpts, key: RequestKey } -> SessionId;
+        "agent.service.list_directories" ListDirectories { path: Option<PathBuf> } -> Listing;
         "agent.service.list_sessions" ListSessions { after: Option<SessionCursor>, limit: u32 } -> SessionPage;
         "agent.service.watch_sessions" WatchSessions {} -> Subscribed;
         "agent.service.set_model" SetModel { session: SessionId, model: Option<ModelId> } -> ();

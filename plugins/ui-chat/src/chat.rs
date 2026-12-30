@@ -1,9 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use contract_agent::{AgentError, AgentService, Answer, MAX_PAGE, ModelId, SessionId, SessionItem};
+use contract_agent::{AgentError, AgentService, Answer, ModelId, SessionId, SessionItem};
 use contract_ui::UiShell;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -11,7 +10,7 @@ use gpui::{
     Task, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Enter, Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -19,14 +18,13 @@ use mh_core::Context as Plugin;
 use tokio::sync::mpsc;
 use ui_native_api::{Followed, follow, on_runtime};
 
+use crate::directory::{Directory, Done};
 use crate::row::{Row, RowEvent};
 use crate::send::{Prompt, respond};
 use crate::transcript::{Change, Transcript, readable};
 
 /// How many events are applied before the next frame.
 const BATCH: usize = 512;
-/// How many directories of earlier sessions the menu offers.
-const RECENT: usize = 10;
 
 type Items = mpsc::Receiver<Followed<SessionItem, AgentError>>;
 
@@ -50,15 +48,12 @@ pub struct Chat {
     models: Vec<ModelId>,
     /// The model for a new session.
     new_model: Option<ModelId>,
-    /// The working directory for a new session. Empty is the default of the agent.
-    directory: Entity<InputState>,
-    /// The directories of the last sessions, on the machine of the agent.
-    recent: Vec<String>,
+    /// The working directory for a new session.
+    directory: Entity<Directory>,
     /// Reads the events of the session. It ends when it is replaced.
     _follow: Option<Task<()>>,
     _switch: Task<()>,
     _models: Task<()>,
-    _recent: Task<()>,
     _inputs: [Subscription; 2],
 }
 
@@ -83,14 +78,12 @@ impl Chat {
                 chat.send(window, cx);
             }
         });
-        let directory = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Directory, like ~/code/project. Empty for the default")
-        });
-        let on_directory = cx.subscribe_in(&directory, window, |chat, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                chat.input.update(cx, |input, cx| input.focus(window, cx));
-            }
+        let directory = {
+            let (plugin, agent) = (plugin.clone(), agent.clone());
+            cx.new(|cx| Directory::new(plugin, agent, window, cx))
+        };
+        let on_directory = cx.subscribe_in(&directory, window, |chat, _, _: &Done, window, cx| {
+            chat.input.update(cx, |input, cx| input.focus(window, cx));
         });
         let mut session = shell.session();
         let switch = cx.spawn_in(window, async move |chat, cx| {
@@ -121,11 +114,9 @@ impl Chat {
             models: Vec::new(),
             new_model: None,
             directory,
-            recent: Vec::new(),
             _follow: None,
             _switch: switch,
             _models: Task::ready(()),
-            _recent: Task::ready(()),
             _inputs: [on_input, on_directory],
         }
     }
@@ -134,7 +125,8 @@ impl Chat {
     fn show(&mut self, session: Option<SessionId>, window: &mut Window, cx: &mut Context<Self>) {
         self.load_models(cx);
         if session.is_none() {
-            self.load_recent(cx);
+            self.directory
+                .update(cx, |directory, cx| directory.start(window, cx));
         }
         if session == self.session {
             return;
@@ -242,8 +234,7 @@ impl Chat {
         if text.trim().is_empty() || self.is_sending || self.transcript.turn.is_some() {
             return;
         }
-        let cwd = self.directory.read(cx).value().trim().to_string();
-        let cwd = (!cwd.is_empty()).then(|| PathBuf::from(cwd));
+        let cwd = self.directory.read(cx).value(cx);
         let new = Prompt::new(self.session.clone(), self.new_model.clone(), cwd, text);
         let prompt = match self.prompt.take() {
             Some(old) if old.is_same(&new) => old,
@@ -346,59 +337,20 @@ impl Chat {
         });
     }
 
-    fn load_recent(&mut self, cx: &mut Context<Self>) {
-        let agent = self.agent.clone();
-        let page = on_runtime(&self.plugin, async move {
-            agent.list_sessions(None, MAX_PAGE).await
-        });
-        self._recent = cx.spawn(async move |chat, cx| {
-            // Without the list, the user can still type a path.
-            if let Ok(Ok(page)) = page.await {
-                let mut recent: Vec<String> = Vec::new();
-                for session in page.sessions {
-                    let cwd = session.cwd.to_string_lossy().into_owned();
-                    if recent.len() < RECENT && !recent.contains(&cwd) {
-                        recent.push(cwd);
-                    }
-                }
-                let _ = chat.update(cx, |chat, cx| {
-                    chat.recent = recent;
-                    cx.notify();
-                });
-            }
-        });
-    }
-
     /// Where the agent works: a choice for a new session, a fact for the others.
-    fn directory(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.session.is_some() {
-            let cwd = self.transcript.cwd.as_ref()?;
-            let cwd = readable(&cwd.to_string_lossy());
-            let line = div()
-                .id("directory")
-                .role(Role::Label)
-                .aria_label(format!("Directory {cwd}"));
-            let color = cx.theme().muted_foreground;
-            let line = line.min_w_0().truncate().text_sm().text_color(color);
-            return Some(line.child(cwd).into_any_element());
+    fn directory(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.session.is_none() {
+            return Some(self.directory.clone().into_any_element());
         }
-        let (directory, recent) = (self.directory.clone(), self.recent.clone());
-        let button = Button::new("recent").label("Recent").ghost().small();
-        let menu = button.disabled(recent.is_empty());
-        let menu = menu.dropdown_menu(move |menu, _, _| {
-            let mut menu = menu.scrollable(true);
-            for cwd in &recent {
-                let (directory, new) = (directory.clone(), cwd.clone());
-                let item = PopupMenuItem::new(readable(cwd));
-                menu = menu.item(item.on_click(move |_, window, cx| {
-                    directory.update(cx, |input, cx| input.set_value(new.clone(), window, cx));
-                }));
-            }
-            menu
-        });
-        let input = Input::new(&self.directory).small().aria_label("Directory");
-        let row = h_flex().gap_2().child(div().flex_1().child(input));
-        Some(row.child(menu).into_any_element())
+        let cwd = self.transcript.cwd.as_ref()?;
+        let cwd = readable(&cwd.to_string_lossy());
+        let line = div()
+            .id("directory")
+            .role(Role::Label)
+            .aria_label(format!("Directory {cwd}"));
+        let color = cx.theme().muted_foreground;
+        let line = line.min_w_0().truncate().text_sm().text_color(color);
+        Some(line.child(cwd).into_any_element())
     }
 
     fn set_model(&mut self, model: Option<ModelId>, cx: &mut Context<Self>) {

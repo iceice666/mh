@@ -28,6 +28,9 @@ pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 /// The most sessions on one page of `list_sessions`.
 pub const MAX_PAGE: u32 = 200;
 
+/// The most names in a [`Listing`].
+pub const MAX_NAMES: usize = 2000;
+
 /// Chosen by the client. A request that is sent again with the same key has no second
 /// effect.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,6 +50,18 @@ pub struct SessionOpts {
     /// `None` uses the default directory of the server.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+}
+
+/// The directories in a directory, on the machine of the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    /// Absolute, and without links.
+    pub path: PathBuf,
+    pub parent: Option<PathBuf>,
+    /// Sorted, also the hidden ones. Links to directories are in it.
+    pub names: Vec<String>,
+    /// There are more than [`MAX_NAMES`].
+    pub is_cut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +192,8 @@ pub enum AgentError {
     NoModel,
     #[error("the working directory cannot be used: {0}")]
     InvalidCwd(String),
+    #[error("choose a working directory: this agent has no default")]
+    NoDirectory,
     #[error("the approval request was already answered")]
     AlreadyResolved(Answer),
     #[error("the log of the session is shorter than the cursor")]
@@ -203,6 +220,11 @@ pub trait AgentService: Send + Sync {
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;
 
     async fn create_session(&self, opts: SessionOpts, key: RequestKey) -> Result<SessionId>;
+
+    /// For a user who looks for a working directory. `None` is the default one, and the
+    /// error is [`AgentError::NoDirectory`] when there is none. A path is like
+    /// [`SessionOpts::cwd`].
+    async fn list_directories(&self, path: Option<PathBuf>) -> Result<Listing>;
 
     /// The sessions from the newest `updated_at` to the oldest. `limit` is at most
     /// [`MAX_PAGE`].

@@ -247,6 +247,81 @@ fn a_directory_for_a_new_session() {
     test.wait(async move { runtime.shutdown().await });
 }
 
+/// A daemon has no directory. The user walks to one on the machine of the agent.
+#[test]
+fn a_walk_through_the_directories_of_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(dir.path()).unwrap();
+    for name in ["code/first", "code/second/src", "code/.git", "music"] {
+        std::fs::create_dir_all(dir.join("files").join(name)).unwrap();
+    }
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    llm.push([Step::Reply(vec![text("Hello.")])]);
+    let addr = free_addr();
+    let mut paths = Paths::under(&dir.join("server/mh"));
+    std::fs::create_dir_all(&paths.config).unwrap();
+    std::fs::write(paths.config.join("token"), format!("{TOKEN}\n")).unwrap();
+    let block = format!("[plugin.rpc-server]\nbind = \"{addr}\"\n");
+    let profile = format!("[profile]\nextends = \"server\"\n{block}");
+    std::fs::write(paths.config.join("server.toml"), profile).unwrap();
+    let profiles = Profiles {
+        builtin: BUILT_IN_PROFILES,
+        dir: std::mem::take(&mut paths.config),
+    };
+    paths.config = profiles.dir.clone();
+    let profile = profiles.read("server").unwrap();
+    let host = Host::new(paths, dir.clone(), Runtime::new()).without_directory();
+    let wanted = |name: &str| !name.starts_with("llm-");
+    let mut plugins = build(&Table::built_in(), &profile, &host, wanted).unwrap();
+    plugins.push(Arc::new(llm.clone()));
+    let server = test.wait(launch(host.runtime, plugins)).unwrap();
+
+    let (runtime, plugins) = remote(&test, &dir, addr);
+    let client = test.wait(launch(runtime, plugins)).unwrap();
+    // It is the first session, so the browser is open, in the home directory.
+    let home = std::fs::canonicalize(std::env::home_dir().unwrap()).unwrap();
+    test.screen.shows(&format!("In {}", home.display()));
+    let field = |test: &mut Test, text: &str| {
+        test.screen.click("Directory");
+        test.screen.press("secondary-a");
+        test.screen.write(text);
+    };
+    // A part of a name shows what fits.
+    let files = dir.join("files");
+    field(&mut test, &format!("{}/co", files.display()));
+    test.screen.shows("Open code");
+    assert!(!test.screen.has("Open music"));
+    test.screen.click("Open code");
+    test.screen.shows("Open first");
+    assert!(!test.screen.has("Open .git"));
+    test.screen.click("Open second");
+    test.screen.shows("Open src");
+    test.screen.click("Up");
+    test.screen.shows("Open first");
+    test.screen.click("Up");
+    test.screen.shows("Open music");
+    field(&mut test, &format!("{}/nope/x", files.display()));
+    test.screen.shows("the working directory cannot be used");
+    field(&mut test, &format!("{}/code/second", files.display()));
+    test.screen.shows("Open src");
+    // The focus goes to the message.
+    test.screen.click("Use this directory");
+    assert!(!test.screen.has("Open src"));
+    test.screen.write("Hi");
+    test.screen.press("enter");
+    test.screen.shows("Answer: Hello.");
+    let chosen = files.join("code/second");
+    test.screen
+        .shows(&format!("Directory {}", chosen.display()));
+    // The next session begins with the same one.
+    test.screen.click("New session");
+    test.screen.shows(&chosen.display().to_string());
+    assert!(!test.screen.has("Open src"));
+    test.wait(async move { client.shutdown().await });
+    test.wait(async move { server.shutdown().await });
+}
+
 /// The client of the profile `remote`, connected to `addr`.
 fn remote(test: &Test, dir: &Path, addr: SocketAddr) -> (Runtime, Plugins) {
     let paths = Paths::under(&dir.join("client/mh"));

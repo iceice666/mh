@@ -785,13 +785,15 @@ echo "$*" >> calls
 begin() {
   if [[ $(basename "$0") == launchctl ]]; then
     get() { plutil -extract "$1" raw -o - file; }
-    directory=$(get WorkingDirectory) log=$(get StandardErrorPath) profile=$(get ProgramArguments.2)
+    directory=$(get WorkingDirectory) log=$(get StandardErrorPath) command=()
+    for ((i = 0; i < $(get ProgramArguments); i++)); do command+=("$(get ProgramArguments.$i)"); done
   else
     get() { sed -n "s/^$1=//p" file; }
-    directory=$(get WorkingDirectory) log=$(get StandardError) profile=$(get ExecStart)
-    log=${log#append:} profile=${profile##* \"} profile=${profile%\"}
+    directory=$(get WorkingDirectory) log=$(get StandardError)
+    log=${log#append:}
+    eval "command=($(get ExecStart))"
   fi
-  (cd "$directory" && exec "$MH" --profile "$profile" < /dev/null > /dev/null 2>> "$log") &
+  (cd "$directory" && exec "${command[@]}" < /dev/null > /dev/null 2>> "$log") &
   echo $! > pid
 }
 end() {
@@ -834,9 +836,7 @@ async fn a_daemon() {
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let daemon = async |args: &[&str]| {
         let mut command = mh(home.path(), &[&["daemon"], args].concat());
-        command
-            .env("PATH", &path)
-            .env("MH", env!("CARGO_BIN_EXE_mh"));
+        command.env("PATH", &path);
         let (status, out, err) = output(command).await;
         (status.status.success(), format!("{out}{err}"))
     };
@@ -873,6 +873,15 @@ async fn a_daemon() {
     desktop.env("PATH", &path);
     let (_, _, err) = output(desktop).await;
     assert!(err.contains("That is the daemon"), "{err}");
+    // It has no directory of its own.
+    let remote =
+        format!("[profile]\nextends = \"remote\"\n[plugin.rpc-client]\nurl = \"ws://{addr}\"\n");
+    std::fs::write(config.join("remote.toml"), remote).unwrap();
+    let (_, _, err) = output(mh(home.path(), &["run", "--profile", "remote", "x"])).await;
+    assert!(err.contains("name one with `--cwd`"), "{err}");
+    let args = ["run", "--profile", "remote", "--cwd", "~/work", "x"];
+    let (_, _, err) = output(mh(home.path(), &args)).await;
+    assert!(err.contains("there is no model"), "{err}");
     let (_, before) = daemon(&["status"]).await;
     let (ok, said) = daemon(&["restart"]).await;
     assert!(ok, "{said}");

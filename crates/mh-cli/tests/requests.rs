@@ -458,6 +458,46 @@ async fn a_cursor_that_is_ahead() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn directories_to_choose_from() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let (dir, a) = start([]).await;
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("root");
+    for name in ["b", "A", ".hidden", "c/d", "closed"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("file"), "").unwrap();
+    symlink(root.join("c"), root.join("link")).unwrap();
+    symlink(root.join("nowhere"), root.join("broken")).unwrap();
+    let list = |path: std::path::PathBuf| a.agent.list_directories(Some(path));
+    let listing = list(root.clone()).await.unwrap();
+    assert_eq!(listing.path, root);
+    assert_eq!(listing.parent.as_deref(), root.parent());
+    assert_eq!(listing.names, [".hidden", "A", "b", "c", "closed", "link"]);
+    assert!(!listing.is_cut);
+    assert_eq!(list(root.join("link")).await.unwrap().path, root.join("c"));
+    assert_eq!(list("/".into()).await.unwrap().parent, None);
+    let home = std::fs::canonicalize(std::env::home_dir().unwrap()).unwrap();
+    assert_eq!(list("~".into()).await.unwrap().path, home);
+    let default = a.agent.list_directories(None).await.unwrap().path;
+    assert!(default.ends_with("work"), "{default:?}");
+
+    let closed = root.join("closed");
+    let mode = std::fs::Permissions::from_mode;
+    std::fs::set_permissions(&closed, mode(0o000)).unwrap();
+    // Root can read everything.
+    if std::fs::read_dir(&closed).is_err() {
+        let error = list(closed.clone()).await;
+        assert!(matches!(error, Err(AgentError::InvalidCwd(_))), "{error:?}");
+    }
+    std::fs::set_permissions(&closed, mode(0o700)).unwrap();
+    for path in [root.join("file"), root.join("nope"), "b".into()] {
+        let error = list(path).await;
+        assert!(matches!(error, Err(AgentError::InvalidCwd(_))), "{error:?}");
+    }
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requests_that_cannot_work() {
     let dir = tempfile::tempdir().unwrap();
     let llm = FakeLlm {

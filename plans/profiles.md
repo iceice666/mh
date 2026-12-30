@@ -139,7 +139,7 @@ default_model = "<provider>/<model>"
 | `mh daemon stop`、`restart`、`status` | — | 停止、重新啟動、看它有沒有在跑 |
 
 - `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
-- `--cwd` 是新 session 的工作目錄，不能跟 `--session` 一起用。在本機預設是目前的目錄，也可以寫相對路徑。連到 server 時是那一台的路徑，要用絕對路徑或 `~/` 開頭；寫 `~/` 時要加引號，不然 shell 會先換成本機的家目錄。
+- `--cwd` 是新 session 的工作目錄，不能跟 `--session` 一起用。在本機預設是目前的目錄，也可以寫相對路徑。連到 server 時是那一台的路徑，沒寫就用 server 的預設值，要用絕對路徑或 `~/` 開頭；寫 `~/` 時要加引號，不然 shell 會先換成本機的家目錄。
 - `mh run` 的 exit code：turn 完成是 0，失敗、取消或啟動不了是 1，被 SIGINT 中斷是 130，SIGTERM 是 143。模型的文字印到 stdout，其餘的都印到 stderr。印出來之前拿掉控制字元，讓模型和檔案的內容不能控制終端機。
 - stdout 是 TTY 時，模型的文字邊收邊印。重試時從第一個不同的地方接著印；新的文字跟印過的對不上時，換行、在 stderr 說明，再從頭印。stdout 不是 TTY 時，每則回覆完成後才印，所以檔案裡不會有重試留下的文字。
 - `mh auth` 的命令不用 profile 的插件清單。只有 `push` 例外：它從 profile（預設 `remote`）讀 `rpc-client` 的設定區塊，profile 沒有這個插件就失敗。其餘的命令現在沒有設定可讀，所以沒有 `--profile`。
@@ -156,7 +156,8 @@ default_model = "<provider>/<model>"
 - 直接執行 `mh` 的行為不變，agent 還是跟視窗在同一個 process。兩者用同一份 session 資料庫，所以不能同時跑；daemon 在跑時，`mh` 失敗並提示改用 `--profile remote`。
 - `start` 先檢查 profile：有視窗的、沒有 `rpc-server` 的、設定寫錯的都直接拒絕，埠號被別的程式佔用也一樣。接著等到真的連得上才算成功。啟動失敗時印出原因並移除服務，不會留下一個一直重試的服務。
 - 服務檔是 `~/Library/LaunchAgents/dev.mh.daemon.plist` 或 `~/.config/systemd/user/mh.service`。有這個檔案就是有 daemon，`stop` 會刪掉它。一個使用者只有一個 daemon。
-- 服務檔記下 `mh` 的路徑、啟動時所在的目錄，以及 `HOME`、`PATH`、`SHELL`、語言、`MH_LOG` 和 XDG 的環境變數。那個目錄是新 session 的預設工作目錄。這些要改就 `stop` 再 `start`；換了 `mh` 的 binary 或改了 profile 只要 `restart`。
+- Daemon 不綁在某個目錄上，沒有預設的工作目錄：視窗裡[選一個](ui.md#第一版的-ui-插件)，`mh run --profile remote` 要加 `--cwd`。服務檔裡的 `--no-directory` 就是這個意思，`mh --profile <name>` 也可以加。
+- 服務檔記下 `mh` 的路徑，以及 `HOME`、`PATH`、`SHELL`、語言、`MH_LOG` 和 XDG 的環境變數。這些要改就 `stop` 再 `start`；換了 `mh` 的 binary 或改了 profile 只要 `restart`。
 - API key 不會寫進服務檔。只放在環境變數裡的 key，daemon 看不到，要放進 key 檔案。
 - 不正常結束時會自動重新啟動，systemd 等 5 秒，launchd 大約 10 秒。
 - Linux 上使用者登出後服務會停，除非執行過 `loginctl enable-linger`。沒有的話，`start` 會提醒。

@@ -29,6 +29,8 @@ pub struct Launch {
     pub table: Table,
     pub paths: Paths,
     pub profile: String,
+    /// The directory in which mh was started is not the one for new sessions.
+    pub no_directory: bool,
     #[cfg(feature = "gui")]
     pub window: Option<Window>,
 }
@@ -46,6 +48,7 @@ impl Launch {
             table: Table::built_in(),
             paths,
             profile,
+            no_directory: false,
             #[cfg(feature = "gui")]
             window: None,
         }
@@ -87,6 +90,10 @@ impl Launch {
         let cwd = std::env::current_dir().context("cannot find the working directory")?;
         let runtime = Runtime::new();
         let host = Host::new(self.paths.clone(), cwd, runtime.clone());
+        let host = match self.no_directory {
+            true => host.without_directory(),
+            false => host,
+        };
         #[cfg(feature = "gui")]
         let host = host.with_window(self.window.clone());
         let plugins = build(&self.table, &profile, &host, wanted).map_err(all)?;

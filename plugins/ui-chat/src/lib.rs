@@ -1,6 +1,7 @@
 //! The conversation, the input and the approvals.
 
 mod chat;
+mod directory;
 mod row;
 mod send;
 mod transcript;

@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contract_agent::{
     AgentDef, AgentError, AgentId, AgentInfo, AgentRegistry, AgentService, Answer, ApprovalId,
-    ApprovalRequest, Approvals, EventStream, MAX_INPUT_BYTES, MAX_PAGE, ModelId, ModelInfo,
-    RegisterError, RequestKey, Result, Seq, SessionCursor, SessionEvent, SessionId, SessionInfo,
-    SessionListStream, SessionOpts, SessionPage, TurnId, UserInput,
+    ApprovalRequest, Approvals, EventStream, Listing, MAX_INPUT_BYTES, MAX_NAMES, MAX_PAGE,
+    ModelId, ModelInfo, RegisterError, RequestKey, Result, Seq, SessionCursor, SessionEvent,
+    SessionId, SessionInfo, SessionListStream, SessionOpts, SessionPage, TurnId, UserInput,
 };
 use contract_llm::Llm;
 use contract_session::SessionStore;
@@ -32,7 +32,7 @@ pub struct Service {
     pub gone: CancellationToken,
     /// The sessions that changed.
     pub changes: broadcast::Sender<SessionId>,
-    default_cwd: PathBuf,
+    default_cwd: Option<PathBuf>,
     state: Mutex<State>,
     /// One `create_session` at a time, so that two with the same key make one session.
     creating: tokio::sync::Mutex<()>,
@@ -66,7 +66,7 @@ impl Service {
     /// Reads what the log says about all sessions.
     pub async fn load(
         ctx: &Context,
-        default_cwd: PathBuf,
+        default_cwd: Option<PathBuf>,
         gone: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
         let store = ctx.require::<dyn SessionStore>()?;
@@ -207,6 +207,43 @@ impl Service {
         result.await.map_err(|_| stopping())?
     }
 
+    /// The real path of a working directory. `None` is the default one.
+    fn directory(&self, path: Option<&Path>) -> Result<PathBuf> {
+        let path = match path {
+            Some(path) => from_home(path),
+            None => self.default_cwd.clone().ok_or(AgentError::NoDirectory)?,
+        };
+        if !path.is_absolute() {
+            return Err(invalid(&path, "the path is not absolute"));
+        }
+        let real = std::fs::canonicalize(&path).map_err(|e| invalid(&path, e))?;
+        if !real.is_dir() {
+            return Err(invalid(&path, "not a directory"));
+        }
+        Ok(real)
+    }
+
+    fn list(&self, path: Option<&Path>) -> Result<Listing> {
+        let path = self.directory(path)?;
+        let entries = std::fs::read_dir(&path).map_err(|e| invalid(&path, e))?;
+        let names = entries.filter_map(|entry| {
+            let entry = entry.ok()?;
+            // This follows links, and leaves out names that no client could send back.
+            let name = entry.file_name().into_string().ok()?;
+            entry.path().is_dir().then_some(name)
+        });
+        let mut names: Vec<String> = names.collect();
+        names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+        let is_cut = names.len() > MAX_NAMES;
+        names.truncate(MAX_NAMES);
+        Ok(Listing {
+            parent: path.parent().map(Path::to_path_buf),
+            path,
+            names,
+            is_cut,
+        })
+    }
+
     async fn create(self: Arc<Self>, opts: SessionOpts, key: RequestKey) -> Result<SessionId> {
         let _creating = self.creating.lock().await;
         let known = self.state().keys.get(&key).cloned();
@@ -222,18 +259,7 @@ impl Service {
             return Err(AgentError::AgentUnavailable(opts.agent));
         }
         let cwd_is_default = opts.cwd.is_none();
-        let cwd = match &opts.cwd {
-            Some(cwd) => from_home(cwd),
-            None => self.default_cwd.clone(),
-        };
-        let invalid = |why: String| AgentError::InvalidCwd(format!("{}: {why}", cwd.display()));
-        if !cwd.is_absolute() {
-            return Err(invalid("the path is not absolute".to_string()));
-        }
-        let real = std::fs::canonicalize(&cwd).map_err(|e| invalid(e.to_string()))?;
-        if !real.is_dir() {
-            return Err(invalid("not a directory".to_string()));
-        }
+        let cwd = self.directory(opts.cwd.as_deref())?;
 
         // The log of the parent stays locked, so that its turn cannot end in between.
         let parent = match &opts.parent {
@@ -268,7 +294,7 @@ impl Service {
             agent: opts.agent,
             model: opts.model,
             parent: opts.parent,
-            cwd: real,
+            cwd,
             cwd_is_default,
         };
         let stored = self.store.append(&id, vec![created.to_new()]).await;
@@ -440,6 +466,10 @@ impl Service {
     }
 }
 
+fn invalid(path: &Path, why: impl std::fmt::Display) -> AgentError {
+    AgentError::InvalidCwd(format!("{}: {why}", path.display()))
+}
+
 /// The Services. A request needs a task that owns the service, so this holds an `Arc`.
 #[derive(Clone)]
 pub struct Handle(pub Arc<Service>);
@@ -464,6 +494,14 @@ impl AgentService for Handle {
 
     async fn create_session(&self, opts: SessionOpts, key: RequestKey) -> Result<SessionId> {
         self.detached(self.0.clone().create(opts, key)).await
+    }
+
+    async fn list_directories(&self, path: Option<PathBuf>) -> Result<Listing> {
+        let service = self.0.clone();
+        let list = move || service.list(path.as_deref());
+        // A slow disk must not stop the other tasks.
+        let listing = tokio::task::spawn_blocking(list).await;
+        listing.map_err(internal)?
     }
 
     async fn list_sessions(&self, after: Option<SessionCursor>, limit: u32) -> Result<SessionPage> {

@@ -1,9 +1,10 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use contract_agent::{
-    AgentInfo, AgentService, Answer, ApprovalId, EventStream, ModelId, ModelInfo, RequestKey,
-    Result as AgentResult, Seq, SessionCursor, SessionId, SessionListStream, SessionOpts,
-    SessionPage, TurnId, UserInput,
+    AgentInfo, AgentService, Answer, ApprovalId, EventStream, Listing, ModelId, ModelInfo,
+    RequestKey, Result as AgentResult, Seq, SessionCursor, SessionId, SessionListStream,
+    SessionOpts, SessionPage, TurnId, UserInput,
 };
 use contract_auth::{AccountInfo, AuthError, AuthService, CredentialRecord, HostId, ProviderId};
 use contract_ui::{Action, ContributionId, UiError, UiFeed, UiFeedStream};
@@ -34,6 +35,10 @@ impl AgentService for Remote {
 
     async fn create_session(&self, opts: SessionOpts, key: RequestKey) -> AgentResult<SessionId> {
         self.call(agent::CreateSession { opts, key }).await
+    }
+
+    async fn list_directories(&self, path: Option<PathBuf>) -> AgentResult<Listing> {
+        self.call(agent::ListDirectories { path }).await
     }
 
     async fn list_sessions(

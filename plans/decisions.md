@@ -300,7 +300,8 @@ LLM：
 | Daemon 由誰管 | launchd 和 systemd 的 user service，不自己脫離終端機 | 已定案 |
 | 本機的視窗用不用 daemon | 使用者自己選；直接執行 `mh` 的行為不變 | 已定案 |
 | `cwd` 開頭的 `~` | 由 agent 這一端展開 | 建議 |
-| Daemon 的預設工作目錄 | 執行 `mh daemon start` 時所在的目錄，不用家目錄，因為 `tool-fs` 讀那裡的檔案不用核准 | 建議 |
+| Daemon 的預設工作目錄 | 沒有，每個 session 自己選。不退回家目錄，因為 `tool-fs` 讀那裡的檔案不用核准 | 已定案 |
+| 挑工作目錄的方法 | `AgentService::list_directories`，由 agent 列出它那台機器的目錄 | 建議 |
 | `mh daemon` 帶進服務的環境變數 | 固定的幾個，不含 API key | 建議 |
 
 ## 未決問題

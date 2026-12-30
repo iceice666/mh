@@ -16,7 +16,8 @@ pub const BUILT_IN_PROFILES: &[(&str, &str)] = &[
 pub struct Host {
     pub paths: Paths,
     /// The working directory of sessions that do not name one.
-    pub cwd: PathBuf,
+    /// The working directory of sessions that name none.
+    pub cwd: Option<PathBuf>,
     /// The runtime that will get the plugins.
     pub runtime: Runtime,
     keep: Arc<OnceLock<BTreeSet<String>>>,
@@ -37,12 +38,18 @@ impl Host {
     pub fn new(paths: Paths, cwd: PathBuf, runtime: Runtime) -> Self {
         Self {
             paths,
-            cwd,
+            cwd: Some(cwd),
             runtime,
             keep: Arc::default(),
             #[cfg(feature = "gui")]
             window: None,
         }
+    }
+
+    /// Each session has to name its working directory.
+    pub fn without_directory(mut self) -> Self {
+        self.cwd = None;
+        self
     }
 
     #[cfg(feature = "gui")]
