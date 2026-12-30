@@ -260,7 +260,21 @@ LLM：
 | 連線的 token | Server 第一次啟動時自動產生 | 建議 |
 | 遠端的 `mh run` 被中斷 | 取消 server 上的 turn | 建議 |
 | 遠端 session 的工作目錄 | Server 的預設工作目錄；`mh run` 沒有參數可以指定別的 | 未定 |
-| `remote.link` 目前的狀態 | 比較晚啟動的插件會漏掉第一個事件，見[連線狀態](remote.md#連線狀態) | 未定，步驟 4 要解決 |
+| `remote.link` 目前的狀態 | 通知事件 `remote.watch` 帶著一個 channel，`rpc-client` 回一個 `watch::Receiver`，見[連線狀態](remote.md#連線狀態) | 建議 |
+
+## 步驟 4 的實作
+
+寫 GUI 時加進 spec 的選擇，全部還沒確認：
+
+| 項目 | 目前的選擇 | 狀態 |
+| --- | --- | --- |
+| Slot 的型別 | Enum，不是字串，寫錯名稱編不過 | 建議 |
+| `on_action` 的結果 | 給使用者看的文字，或失敗的原因；`invoke` 也回傳它 | 建議 |
+| `UiFeed::subscribe` 的內容 | 每次送整份清單，不送差異 | 建議 |
+| 正在看的 session | `UiShell` 記住並讓插件訂閱 | 建議 |
+| `ui-shell` 自己的快捷鍵 | `secondary-shift-p` 是 Command 清單，`secondary-q` 是結束 | 建議 |
+| 回覆裡的遠端圖片 | 不下載 | 建議 |
+| CI 的除錯資訊 | 只留行號，不然同時連結好幾個含 gpui 的測試時記憶體不夠 | 建議 |
 
 ## 未決問題
 
@@ -277,7 +291,6 @@ LLM：
 
 - [SIWC](milestones.md#siwc-的結果) 剩下的一件事：把憑證真的搬到另一台機器。原本的三個問題都成立。
 - [Zen 上的 Gemini](llm-auth.md#llm-provider) 能不能走 Chat Completions。在 Go 上可以，Zen 還沒測。
-- [gpui 加 tokio](milestones.md#gpui-加-tokio-的結果) 在 macOS 上的啟動、結束和切換 headless。實驗只在 Linux 的 Wayland 上做過。
 - 用 OpenAI 的 API key 的 Responses 串流。OpenCode Go 和方案額度都[測過](milestones.md#responses-的真實串流的結果)了，這一種還沒有。
 - 直接連 Anthropic 和直接連 Chat Completions 的廠商。兩種協定都[只透過 OpenCode Go 測過](milestones.md#chat-completions-和-messages-的真實串流的結果)。
 - 較新的 Claude 模型在歷史被改過時真的會回 400 嗎，以及在 Claude 模型之間切換時推理區塊全部照送會怎樣。目前只看過文件。

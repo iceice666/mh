@@ -39,6 +39,12 @@ macro_rules! methods {
     };
 }
 
+/// The number that the events of a subscription carry.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Subscribed {
+    pub sub: u64,
+}
+
 pub mod agent {
     //! `AgentService`.
 
@@ -47,11 +53,7 @@ pub mod agent {
         Seq, SessionCursor, SessionId, SessionOpts, SessionPage, TurnId, UserInput,
     };
 
-    /// The number that the events of a subscription carry.
-    #[derive(Debug, serde::Serialize, serde::Deserialize)]
-    pub struct Subscribed {
-        pub sub: u64,
-    }
+    use super::Subscribed;
 
     methods! { AGENT_SERVICE, AgentError;
         "agent.service.list_agents" ListAgents {} -> Vec<AgentInfo>;
@@ -79,5 +81,18 @@ pub mod auth {
         "auth.service.import" Import { record: CredentialRecord } -> AccountInfo;
         "auth.service.status" Status { provider: ProviderId } -> Option<AccountInfo>;
         "auth.service.logout" Logout { provider: ProviderId } -> ();
+    }
+}
+
+pub mod ui {
+    //! `UiFeed`.
+
+    use contract_ui::{Action, ContributionId, UI_FEED, UiError};
+
+    use super::Subscribed;
+
+    methods! { UI_FEED, UiError;
+        "ui.feed.subscribe" Subscribe {} -> Subscribed;
+        "ui.feed.invoke" Invoke { id: ContributionId, action: Action } -> Option<String>;
     }
 }

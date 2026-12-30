@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use contract_agent::AgentService;
 use contract_auth::AuthService;
+use contract_ui::UiFeed;
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use mh_profile::{ConfigError, PluginConfig};
 use rpc_protocol::TokenFile;
@@ -49,6 +50,8 @@ enum Export {
     Agent,
     #[serde(rename = "auth.service")]
     Auth,
+    #[serde(rename = "ui.feed")]
+    Ui,
 }
 
 pub struct RpcServer {
@@ -82,6 +85,9 @@ impl Plugin for RpcServer {
         if self.exports(Export::Auth) {
             manifest = manifest.requires::<dyn AuthService>();
         }
+        if self.exports(Export::Ui) {
+            manifest = manifest.requires::<dyn UiFeed>();
+        }
         manifest
     }
 
@@ -98,6 +104,10 @@ impl Plugin for RpcServer {
             },
             auth: match self.exports(Export::Auth) {
                 true => Some(ctx.require::<dyn AuthService>()?),
+                false => None,
+            },
+            ui: match self.exports(Export::Ui) {
+                true => Some(ctx.require::<dyn UiFeed>()?),
                 false => None,
             },
             token: Sha256::digest(token.expose()).into(),

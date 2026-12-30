@@ -20,7 +20,7 @@
 
 ### gpui 加 tokio 的結果
 
-2026-12-29 在 Linux 的 Wayland 上做，用 gpui 0.3.0 和 tokio 1，debug build。macOS、Windows 和 X11 沒有測。
+2026-12-29 在 Linux 的 Wayland 上做，用 gpui 0.3.0 和 tokio 1，debug build。2026-12-30 在 macOS 上跑同一個程式，結果相同，只有一項檢查不適用：它看的是 Linux 的環境變數。Windows 和 X11 沒有測。
 
 做法：`main` 先在背景啟動 tokio，再在主執行緒跑 gpui。Tokio 上的一個 task 代替 mh 的 runtime，只透過 `UiThread` 碰主執行緒。它開一個視窗，把 200 段文字串流進 view，關掉視窗，確認 app 迴圈還在，再開一個視窗，等這個視窗從 UI 那邊被關掉，最後結束。18 項檢查全過。
 
@@ -45,7 +45,7 @@
 - 正常的環境下，連上、開視窗、關視窗、切回 headless、再連上、再開視窗，21 項檢查全過。
 - 上面三種連不上的情況都變成 `request_windowing` 回傳的錯誤，訊息指出原因，app 迴圈繼續跑。
 
-macOS 沒有實測。gpui 0.3.0 的原始碼顯示它在 macOS 上的結束是 `[NSApp terminate:]`，process 直接結束，啟動函式不會回傳；headless 和有視窗在 macOS 上對應的是有沒有 Dock 圖示。
+在 macOS 上，gpui 0.3.0 用 `[NSApp terminate:]` 結束：process 直接以 0 結束，啟動函式不會回傳。Headless 和有視窗在 macOS 上對應的是有沒有 Dock 圖示。
 
 這些結果寫進了[執行緒](ui.md#執行緒)和 [GUI 框架：gpui](ui.md#gui-框架gpui)。
 
@@ -470,18 +470,29 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 
 規格：[ui.md](ui.md)、[remote.md](remote.md)、[llm-auth.md](llm-auth.md)、[profiles.md](profiles.md)
 
-開工前先確認 [GUI 框架：gpui](ui.md#gui-框架gpui) 列的幾件事，再寫其餘的 UI 插件。
+[GUI 框架：gpui](ui.md#gui-框架gpui) 列的幾件事都確認過了，數字在下面的結果裡。
 
 完成條件：
 
-- [ ] `desktop` 和 `remote` 兩個 profile 用同一組 UI 插件，程式碼不用改。
-- [ ] 在 `desktop` 用 `host-admin` 的 Command 停用 `ui-status`，狀態列的項目消失，沒有殘留的 task；再啟用後項目回來。
-- [ ] 測試直接用 `Runtime` 停用再啟用 `ui-shell`，視窗重新打開，process 沒有結束。
-- [ ] 沒有顯示伺服器、或環境指到一個連不上的顯示伺服器時啟動 `desktop`，`ui-shell` 進入 Failed 並指出原因；process 沒有 panic，也沒有開出看不到的視窗。
-- [ ] 斷線重連後，輸入到一半的文字還在；斷線期間狀態列顯示重連中。
-- [ ] 另一個 client 開了新的 session 後，session 清單不用重新整理就會出現。
+- [x] `desktop` 和 `remote` 兩個 profile 用同一組 UI 插件，程式碼不用改。
+- [x] 在 `desktop` 用 `host-admin` 的 Command 停用 `ui-status`，狀態列的項目消失，沒有殘留的 task；再啟用後項目回來。
+- [x] 測試直接用 `Runtime` 停用再啟用 `ui-shell`，視窗重新打開，process 沒有結束。
+- [x] 沒有顯示伺服器、或環境指到一個連不上的顯示伺服器時啟動 `desktop`，`ui-shell` 進入 Failed 並指出原因；process 沒有 panic，也沒有開出看不到的視窗。
+- [x] 斷線重連後，輸入到一半的文字還在；斷線期間狀態列顯示重連中。
+- [x] 另一個 client 開了新的 session 後，session 清單不用重新整理就會出現。
 - [ ] 同一個登入 Command 在 `desktop` 和 `remote` 都能完成登入；`remote` 登入後，本機沒有留下 token。
-- [ ] Server 上的測試插件註冊的 Command 和 StatusItem 出現在 `remote`，Command 在 server 執行；斷線重連後內容仍然正確。
+- [x] Server 上的測試插件註冊的 Command 和 StatusItem 出現在 `remote`，Command 在 server 執行；斷線重連後內容仍然正確。
+
+2026-12-30 的結果：
+
+- 每一項都由測試檢查。`crates/mh-cli/tests/gui.rs` 載入整個 profile 的插件，在沒有顯示伺服器的 gpui app 裡用按鍵和滑鼠操作；`remote` 的測試中間隔著一個能切斷的代理。顯示伺服器連不上的四種環境在 Linux 上用真的 `mh` 測，在 `crates/mh-cli/tests/command.rs`。
+- 登入的測試用的 provider 是假的。還沒有在視窗裡用真的 ChatGPT 帳號登入過，所以登入那一項還沒打勾，跟步驟 3 的 `mh auth push` 一起測。
+- 對話有 5,000 則訊息時，`ui-chat` 的 frame time 第 95 百分位：串流 9.7 毫秒，捲動 8.7 毫秒，門檻是 16 毫秒。在 macOS 上用 release build 量，包含 GPU 畫完並讀回圖片的時間。打開這個 session 用了 0.44 秒。沒有在 Linux 上量。
+- 六個 slot 都能在執行期加入和移除 view，由 `plugins/ui-shell/tests/views.rs` 檢查。
+- 在 macOS 上跑過真的 `mh`：視窗打開，收到 SIGTERM 後 0.1 秒內以 0 結束。
+- 在 Linux 容器裡跑過真的 `mh`：在 X11（Xvfb）和 Wayland（headless 的 sway）上視窗都打開，畫面正確，收到 SIGTERM 後以 0 結束。GPU 是 Mesa 的軟體版本，還沒有在有真的 GPU 的 Linux 桌面上跑過。
+- 機器上沒有字型時，GPUI Kit 一初始化就 panic。所以改成連上顯示伺服器、確認有字型之後才初始化，見[執行緒](ui.md#執行緒)。
+- 整個 `ci/check.sh` 在 Linux 容器的 dev shell 裡通過。
 
 ## 5. JS 插件
 

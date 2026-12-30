@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use contract_agent::{AGENT_SERVICE, AgentService};
 use contract_auth::{AUTH_SERVICE, AuthService};
+use contract_ui::{UI_FEED, UiFeed};
 use futures_util::stream::{BoxStream, FuturesUnordered};
 use futures_util::{SinkExt as _, StreamExt as _};
 use mh_core::CancellationToken;
 use rpc_protocol::{
     Alive, CONNECT_TIMEOUT, MAX_MESSAGE, MAX_READ, Request, SERVICES_HEADER, SILENCE,
-    ServerMessage, VERSION, VERSION_HEADER, WireError, agent, code,
+    ServerMessage, Subscribed, VERSION, VERSION_HEADER, WireError, code,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -31,6 +32,7 @@ const WAITING: usize = 64;
 pub struct Server {
     pub agent: Option<Arc<dyn AgentService>>,
     pub auth: Option<Arc<dyn AuthService>>,
+    pub ui: Option<Arc<dyn UiFeed>>,
     /// The hash of the token. Its comparison says nothing about the token.
     pub token: [u8; 32],
     pub allow_remote_import: bool,
@@ -48,6 +50,7 @@ impl Server {
     pub fn exports(&self, service: &str) -> bool {
         (service == AGENT_SERVICE && self.agent.is_some())
             || (service == AUTH_SERVICE && self.auth.is_some())
+            || (service == UI_FEED && self.ui.is_some())
     }
 
     pub async fn connection(&self, socket: TcpStream, peer: SocketAddr) {
@@ -98,7 +101,7 @@ impl Server {
             let message = format!("the server has version {VERSION} of the protocol");
             return Err(refuse(StatusCode::UPGRADE_REQUIRED, message));
         }
-        let services = [AGENT_SERVICE, AUTH_SERVICE];
+        let services = [AGENT_SERVICE, AUTH_SERVICE, UI_FEED];
         let services = services.into_iter().filter(|name| self.exports(name));
         let services = services.collect::<Vec<_>>().join(",");
         let headers = response.headers_mut();
@@ -227,7 +230,7 @@ impl Client {
         let sub = self.next.fetch_add(1, Ordering::Relaxed);
         let stop = CancellationToken::new();
         self.subs().insert(sub, stop.clone());
-        self.reply(id, Ok(agent::Subscribed { sub })).await;
+        self.reply(id, Ok(Subscribed { sub })).await;
         let work = async {
             while let Some(event) = events.next().await {
                 if !self.send(&ServerMessage::Event { sub, event }).await {

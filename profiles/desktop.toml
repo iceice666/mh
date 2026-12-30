@@ -11,6 +11,13 @@ plugins = [
     "tool-shell",
     "agent-default",
     "approval-default",
+    "contrib-core",
+    "host-admin",
+    "ui-shell",
+    "ui-chat",
+    "ui-sessions",
+    "ui-status",
+    "ui-auth",
 ]
 
 [plugin.llm-core]

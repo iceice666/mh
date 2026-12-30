@@ -8,14 +8,12 @@ use std::sync::Arc;
 use common::{FakeLlm, plugin};
 use contract_llm::Llm;
 use mh_cli::{BUILT_IN_PROFILES, Host, Table, build, launch};
-use mh_core::{Context, Manifest, Plugin, async_trait};
+use mh_core::{Context, Manifest, Plugin, Runtime, async_trait};
 use mh_profile::{Paths, Profile, Profiles};
 
 fn host(dir: &tempfile::TempDir) -> Host {
-    Host {
-        paths: Paths::under(dir.path()),
-        cwd: PathBuf::from("/"),
-    }
+    let paths = Paths::under(dir.path());
+    Host::new(paths, PathBuf::from("/"), Runtime::new())
 }
 
 fn read(host: &Host, name: &str, text: &str) -> Profile {
@@ -42,8 +40,14 @@ async fn the_built_in_profiles_start() {
         let text = format!("[profile]\nextends = \"{name}\"\n{block}");
         let profile = read(&host, name, &text);
         std::fs::write(host.paths.config.join("token"), "t").unwrap();
-        let plugins = build(&Table::built_in(), &profile, &host, |_| true).unwrap();
-        launch(plugins).await.unwrap().shutdown().await;
+        // The window is in `gui.rs`.
+        let wanted = |name: &str| !name.starts_with("ui-");
+        let plugins = build(&Table::built_in(), &profile, &host, wanted).unwrap();
+        launch(host.runtime.clone(), plugins)
+            .await
+            .unwrap()
+            .shutdown()
+            .await;
     }
 }
 
@@ -68,20 +72,30 @@ async fn two_plugins_for_one_service() {
     let mut table = Table::built_in();
     table.add("other-llm", |_| Named(FakeLlm::default()));
 
-    let both = "[profile]\nextends = \"desktop\"\nadd = [\"other-llm\"]\n";
+    let both =
+        "[profile]\nextends = \"server\"\nadd = [\"other-llm\"]\nremove = [\"rpc-server\"]\n";
     let plugins = build(&table, &read(&host, "both", both), &host, |_| true).unwrap();
-    let error = launch(plugins).await.err().unwrap().to_string();
+    let error = launch(host.runtime.clone(), plugins)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
     assert!(
         error.contains("other-llm") && error.contains("llm-core"),
         "{error}"
     );
 
     // One takes the place of the other.
-    let swap = "[profile]\nextends = \"desktop\"\nadd = [\"other-llm\"]\n\
-                remove = [\"llm-core\", \"llm-openai-chat\", \"llm-openai-responses\", \
+    let host = self::host(&dir);
+    let swap = "[profile]\nextends = \"server\"\nadd = [\"other-llm\"]\n\
+                remove = [\"rpc-server\", \"llm-core\", \"llm-openai-chat\", \"llm-openai-responses\", \
                 \"llm-anthropic-messages\"]\n";
     let plugins = build(&table, &read(&host, "swap", swap), &host, |_| true).unwrap();
-    launch(plugins).await.unwrap().shutdown().await;
+    launch(host.runtime.clone(), plugins)
+        .await
+        .unwrap()
+        .shutdown()
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -89,7 +103,11 @@ async fn a_plugin_that_waits_is_an_error() {
     let waits = plugin(Manifest::new("waits").requires::<dyn Llm>(), |_| async {
         Ok(())
     });
-    let error = launch(vec![waits]).await.err().unwrap().to_string();
+    let error = launch(Runtime::new(), vec![waits])
+        .await
+        .err()
+        .unwrap()
+        .to_string();
     assert!(
         error.contains("`waits` waits for") && error.contains("Llm"),
         "{error}"
@@ -100,7 +118,7 @@ async fn a_plugin_that_waits_is_an_error() {
 fn settings_for_a_plugin_without_settings() {
     let dir = tempfile::tempdir().unwrap();
     let host = host(&dir);
-    let text = "[profile]\nextends = \"desktop\"\n[plugin.tool-fs]\nx = 1\n";
+    let text = "[profile]\nextends = \"server\"\n[plugin.tool-fs]\nx = 1\n";
     let errors = build(&Table::built_in(), &read(&host, "x", text), &host, |_| true);
     let errors = errors.err().unwrap();
     assert_eq!((errors.len(), errors[0].line), (1, 4));

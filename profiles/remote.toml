@@ -1,5 +1,12 @@
 [profile]
-plugins = ["rpc-client"]
+plugins = [
+    "rpc-client",
+    "ui-shell",
+    "ui-chat",
+    "ui-sessions",
+    "ui-status",
+    "ui-auth",
+]
 
 [plugin.rpc-client]
 url = "ws://127.0.0.1:7400"

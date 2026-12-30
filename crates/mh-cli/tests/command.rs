@@ -747,3 +747,45 @@ async fn a_server_and_its_text_client() {
     assert_eq!(status.status.code(), Some(1));
     assert!(err.contains("has no plugin `rpc-client`"), "{err}");
 }
+
+/// macOS always has a display server. gpui by itself panics without one, or opens a
+/// window that nobody can see.
+#[cfg(all(target_os = "linux", feature = "gui"))]
+#[tokio::test]
+async fn a_window_needs_a_display_server() {
+    let environments: [&[(&str, &str)]; 4] = [
+        &[],
+        &[("DISPLAY", ":4242")],
+        &[("WAYLAND_DISPLAY", "nobody-is-here")],
+        &[("DISPLAY", ":4242"), ("WAYLAND_DISPLAY", "nobody-is-here")],
+    ];
+    for environment in environments {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mh"));
+        command
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .envs(environment.iter().copied())
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), command.output());
+        let output = output.await.expect("mh did not end").unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        println!("{environment:?}: {error}");
+        assert_eq!(output.status.code(), Some(1), "{environment:?}: {error}");
+        assert!(error.contains("`ui-shell`"), "{environment:?}: {error}");
+        assert!(
+            error.contains("cannot open a window"),
+            "{environment:?}: {error}"
+        );
+        assert!(!error.contains("panicked"), "{environment:?}: {error}");
+    }
+}

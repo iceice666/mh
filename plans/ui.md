@@ -14,22 +14,32 @@ window
 └── statusbar
 ```
 
-Slot 是一個字串 key。第一版只有上面六個，由 `ui-shell` 定義，插件不能宣告新的 slot。
+Slot 是一個 enum，第一版只有上面六個，插件不能宣告新的 slot。
 
 ```rust
 /// 在 contracts/ui。給 client 端的插件加 Command 和 StatusItem。
 pub trait UiShell: Send + Sync {
     /// 註冊者的 scope 結束時自動移除。
-    fn contribute(&self, ctx: &Context, item: DataContribution, on_action: Callback<Action, ()>)
+    fn contribute(&self, ctx: &Context, item: DataContribution, on_action: OnAction)
         -> Result<ContributionId>;
     /// 提早移除。
-    fn remove(&self, id: ContributionId);
+    fn remove(&self, id: &ContributionId);
+
+    /// 短暫顯示一段文字。
+    fn notify(&self, text: String);
+
+    /// 使用者正在看的 session。None 是還沒建立的新 session。
+    fn session(&self) -> watch::Receiver<Option<SessionId>>;
+    fn show_session(&self, session: Option<SessionId>);
 }
+
+/// 成功時可以有一段給使用者看的文字，失敗時是原因。
+pub type OnAction = Callback<Action, Result<Option<String>, String>>;
 
 /// 在 ui-native-api，因為參數是 gpui 的型別。給 in-tree 的畫面插件放 View。
 pub trait ViewHost: Send + Sync {
     /// 註冊者的 scope 結束時自動移除。
-    fn add_view(&self, ctx: &Context, slot: SlotKey, factory: ViewFactory)
+    fn add_view(&self, ctx: &Context, slot: Slot, view: ViewFactory)
         -> Result<ContributionId>;
 }
 ```
@@ -38,7 +48,9 @@ pub trait ViewHost: Send + Sync {
 
 - Slot 只給 View 用。Command 和 StatusItem 不指定 slot：StatusItem 一律放在 `statusbar`，Command 由 `ui-shell` 列出並綁上快捷鍵。從 `UiFeed` 來的項目也一樣。
 - View 工廠不是 `Callback`：它要在 UI 執行緒上同步執行，參數是 gpui 的型別。它的收尾由 `ViewHost` 登記的撤銷負責，見[執行緒](#執行緒)。
-- Action 透過 `on_action` 送回插件。
+- Action 透過 `on_action` 送回插件。結果由 `ui-shell` 顯示：成功的文字和錯誤都是短暫出現的通知。每個 Action 在自己的 task 裡跑，所以一個很久的登入不會擋住別的 Command。
+- 使用者正在看哪一個 session 由 `ui-shell` 記住。`ui-sessions` 改它，`ui-chat` 和 `ui-status` 跟著它，這三個插件互相不認識。
+- 快捷鍵寫成 `secondary-shift-l` 這種形式，`secondary` 在 macOS 是 Command，其他平台是 Ctrl。`ui-shell` 自己用掉兩個：`secondary-shift-p` 打開 Command 清單，`secondary-q` 結束程式。
 - 兩個 Command 用同一個快捷鍵時，插件名稱的字典序排前面的生效，另一個記一筆警告。這樣結果不看啟動順序。Client 本機的 Command 一律優先於從 `UiFeed` 來的。
 
 ## 三種貢獻
@@ -59,19 +71,19 @@ Agent 端的插件，包括所有 JS 插件，可能跑在沒有視窗的 server
 /// Local。給 agent 端的插件用。
 pub trait UiRegistry: Send + Sync {
     /// 註冊者的 scope 結束時自動移除。
-    fn add(&self, ctx: &Context, item: DataContribution, on_action: Callback<Action, ()>)
+    fn add(&self, ctx: &Context, item: DataContribution, on_action: OnAction)
         -> Result<ContributionId>;
-    fn update(&self, id: ContributionId, item: DataContribution) -> Result<()>;
+    fn update(&self, id: &ContributionId, item: DataContribution) -> Result<(), UiError>;
     /// 提早移除。
-    fn remove(&self, id: ContributionId);
+    fn remove(&self, id: &ContributionId);
 }
 
 /// 可遠端。給 ui-shell 用。
 #[async_trait]
 pub trait UiFeed: Send + Sync {
-    /// 先送一份完整的快照，再送之後的變更。
-    async fn subscribe(&self) -> Result<UiFeedStream>;
-    async fn invoke(&self, id: ContributionId, action: Action) -> Result<()>;
+    /// 先送一份完整的清單，之後每次改變再送一份完整的清單。
+    async fn subscribe(&self) -> Result<BoxStream<Vec<Contribution>>, UiError>;
+    async fn invoke(&self, id: ContributionId, action: Action) -> Result<Option<String>, UiError>;
 }
 
 pub enum DataContribution {
@@ -81,6 +93,8 @@ pub enum DataContribution {
 ```
 
 - 兩個 trait 都由 `contrib-core` 提供，它在 `desktop` 和 `server` 裡。`remote` 的 `UiFeed` 由 `rpc-client` 代理。
+- `subscribe` 送整份清單，不送差異：項目不多，client 也不用自己合併，重連後拿到的第一份就是正確的。短時間內的好幾次改變可以合成一份。
+- 每個項目都帶著註冊它的插件名稱，順序照插件名稱排。項目的 id 不會重複使用，所以斷線前的舊 id 不會變成另一個 Command。
 - `ui-shell` 需要 `UiFeed`，把收到的項目跟本機的貢獻顯示在一起。所以 `desktop` 和 `remote` 走同一條路。
 - Command 在哪裡註冊，就在哪裡執行。用 `UiRegistry` 註冊的在 agent 那一端執行；用 `UiShell` 註冊的在 client 執行，例如 `ui-auth` 的登入。
 - 註冊照 [registry 的形狀](contracts.md#registry)，插件不用自己登記撤銷。JS 插件由 `js-host` 用它的子 scope 代為註冊。
@@ -90,7 +104,7 @@ pub enum DataContribution {
 ## 兩層 crate
 
 - `contracts/ui`：`UiShell`、`UiRegistry`、`UiFeed`、slot key、貢獻的中繼資料、Action。沒有框架型別，所以 `server` 也能依賴它。
-- `ui-native-api`：`ViewHost`、View 工廠的型別、把工作送到 UI 執行緒的 `UiThread`，以及啟動 gpui 的程式。綁定 gpui。依賴它的只有 in-tree 的畫面插件、`ui-shell` 和 `mh-cli`。
+- `ui-native-api`：`ViewHost`、View 工廠的型別、把工作送到 UI 執行緒的 `UiThread`、啟動 gpui 的程式，以及[測試](#測試)用的 `Screen`。綁定 gpui。依賴它的只有 in-tree 的畫面插件、`ui-shell` 和 `mh-cli`。
 
 `ViewHost` 是唯一不在 `contracts/` 底下的 contract，因為它的參數是 gpui 的型別。
 
@@ -102,11 +116,14 @@ pub enum DataContribution {
 - `ui-shell` 的建構函式從 `mh-cli` 拿到 `UiThread`，用它把工作送到主執行緒。`ui-shell` 被 dispose 時只關掉視窗、放掉顯示伺服器的連線，app 迴圈還在，所以它可以再次啟用。
 - `UiThread` 在 app 迴圈結束後回傳錯誤。這要 `ui-native-api` 自己記：gpui 結束時不執行也不丟掉還排著的工作，只等回覆的呼叫者會永遠等下去。所以啟動函式在迴圈結束時立一個旗標，`UiThread` 的每次呼叫同時等回覆和這個旗標。
 - 啟動函式讓 gpui 以 headless 啟動，不連顯示伺服器。`ui-shell` 的 `apply` 才用 `App::request_windowing` 連上去，連不上就回傳錯誤；它的撤銷在關掉視窗之後切回 headless。不照 gpui 的預設一啟動就連，是因為那樣連不上時沒有錯誤可以處理：環境裡沒有顯示伺服器時 gpui 開出一個看不到的視窗，環境指到一個連不上的顯示伺服器時它在主執行緒 panic。
+- GPUI Kit 在連上顯示伺服器之後才初始化。它一初始化就找字型，而 gpui 找不到任何一個預設字型時會 panic，沒有畫面的 server 常常沒有字型。`ui-native-api` 先檢查，缺字型時 `ui-shell` 的 `apply` 回傳錯誤，並列出需要哪些字型。
 - 使用者關掉視窗時，`ui-shell` 透過建構時拿到的 channel 通知 `mh-cli`，由 `mh-cli` 呼叫 `Runtime::shutdown`。`shutdown` 回傳之後，`mh-cli` 才透過 `UiThread` 要求 gpui 結束。
-- 結束前要做的事都放在要求 gpui 結束之前，不放在啟動函式回傳之後。在 Linux 上啟動函式會回傳；在 macOS 上 gpui 用 `[NSApp terminate:]` 結束，process 就停在那裡。後面這一點是從 gpui 的原始碼看到的，還沒有實測。
+- 結束前要做的事都放在要求 gpui 結束之前，不放在啟動函式回傳之後。在 Linux 上啟動函式會回傳；在 macOS 上 gpui 用 `[NSApp terminate:]` 結束，process 就停在那裡，exit code 一定是 0。Exit code 不是 0 時，`ui-native-api` 自己結束 process。
 - UI 插件的 `apply` 在 runtime 這邊執行，把 View 工廠交給 `ViewHost`；工廠在 UI 執行緒上被呼叫。
 - 插件的 scope 結束時，`ViewHost` 登記的撤銷會等主執行緒把 view 釋放才完成。所以 dispose 結束時 view 握著的 `Arc` 已經放掉，洩漏檢查不會誤報。
 - 移除 view 的呼叫回傳時 view 還在，所以撤銷要等兩件事：先等 view 的釋放通知，再送一件空的工作到主執行緒並等它回來。gpui 在釋放通知回傳之後才 drop view 的狀態，而這發生在下一件工作執行之前。
+- gpui 在下一次畫畫面時才放掉上一個畫面裡的 view，而被遮住或縮小的視窗不會自己畫。所以 `ui-shell` 移除 view 之後馬上畫一次，不然撤銷會等到使用者再看那個視窗。
+- 註冊的順序是先把 view 或項目送到主執行緒，再登記撤銷。Scope 隨時可能結束，反過來做時，移除可能比加入先到，項目就永遠留在畫面上。
 - View 在 gpui 的 executor 上開的 task 跟著 view 一起結束：`Task` 存在 view 的欄位裡，不 `detach`，view 被 drop 時它就被取消。View 以外的地方不用 gpui 的 executor 開 task；唯一的例外是 `ui-native-api` 自己，它用一個 task 接收 `UiThread` 送來的工作。
 - View 只透過 `AgentService` 和事件訂閱拿資料，不碰其他插件的狀態。
 
@@ -118,6 +135,13 @@ pub enum DataContribution {
 | `ui-sessions` | `sidebar.left` | Session 清單，用 `watch_sessions` 保持更新 |
 | `ui-status` | `statusbar` | 模型、context 用量、花費、[遠端的連線狀態](remote.md#連線狀態) |
 | `ui-auth` | — | 登入 Command，見[在 server 上登入](llm-auth.md#在-server-上登入) |
+
+`ui-chat` 的行為：
+
+- Enter 送出，Shift+Enter 換行。每個 session 各有自己的草稿，切換 session 和斷線都不會丟掉它。
+- 送出時產生一個 [`RequestKey`](agent.md#agentservice)，重試用同一個 key。送不到時文字還在輸入框裡，錯誤顯示在輸入框上方。
+- 核准請求顯示整份參數，按鈕是 Approve 和 Reject。
+- 回覆用 markdown 顯示。mh 沒有給 gpui HTTP client，所以回覆裡的遠端圖片不會被下載。這是故意的：模型可以把對話的內容放進圖片的網址。
 
 第一版只用到 `workspace.tabs`、`sidebar.left`、`statusbar` 三個 slot。其餘三個有定義，但沒有插件往裡面放東西。終端機和檔案樹的插件不在第一版，本機和遠端都一樣。
 
@@ -136,11 +160,18 @@ GUI 用 gpui，從 crates.io 上的 0.3.0 開始。
 - gpui 還在 1.0 之前，每一版都可能有 breaking change。版本釘在確切的版號，升級當成一次獨立的修改。
 - 元件庫用 GPUI Kit，crate 的名稱是 `gpui-component`。Dock、virtual list、markdown 和 diff 都用它的元件，不自己寫。它用 `=` 指定 gpui 的版本，所以兩個要一起升級。
 
-有三件事要先確認，再寫其餘的 UI 插件。第一件會影響 `mh-cli` 怎麼啟動 `Runtime`，所以提前到開工前的實驗，在 Linux 上已經確認，見[結果](milestones.md#gpui-加-tokio-的結果)；另外兩件在[里程碑的步驟 4](milestones.md#4-gui) 一開始做。
+下面三件事都確認過了。第一件是開工前的實驗，見[結果](milestones.md#gpui-加-tokio-的結果)；另外兩件見[步驟 4 的結果](milestones.md#4-gui)。
 
 - 主執行緒跑 gpui、背景跑 tokio 的組合能正常啟動和結束；`ui-shell` 停用再啟用後，視窗能重新打開。
 - 三個 slot 的 shell 能在執行期加入和移除 view。
 - 對話有 5,000 則訊息時，捲動和串流的 frame time 第 95 百分位不超過 16 毫秒。這個門檻是建議值。
+
+## 測試
+
+`ui-native-api` 的 `test-support` feature 提供 `Screen`：一個沒有顯示伺服器的 gpui app，跑在測試的執行緒上。測試從無障礙樹讀畫面上的文字，用按鍵和按鈕的位置操作。所以每個有意義的元素都要有無障礙標籤，沒有標籤的東西測試看不到，螢幕報讀器也看不到。
+
+- `crates/mh-cli/tests/gui.rs` 用整個 profile 的插件測完成條件。
+- 顯示伺服器連不上的情況要用真的 `mh`，只在 Linux 上測，在 `crates/mh-cli/tests/command.rs`。
 
 ## 之後才做
 

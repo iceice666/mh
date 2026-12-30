@@ -9,7 +9,7 @@
 | `rpc-server` | `export` 列出的 Service，最多是 `AgentService`、`AuthService`、`UiFeed` | — | 開一個 listener，把請求轉給本機的 Service |
 | `rpc-client` | — | `AgentService`、`AuthService`、`UiFeed` | 連到 server，把方法呼叫轉成請求；發出連線狀態的事件 |
 
-Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以步驟 3 還沒有 `contrib-core` 時，不匯出 `ui.feed` 就能啟動。
+Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以沒有 `contrib-core` 的 profile 不匯出 `ui.feed` 就能啟動。
 
 WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自己的協定版本，server 在回應的 `mh-protocol` 帶自己的版本，在 `mh-services` 列出匯出的 Service，用逗號分開。Client 呼叫沒有匯出的 Service 時，`rpc-client` 的代理直接回傳 `not_exported`，不送出請求。`ui-shell` 遇到 `UiFeed` 沒有匯出，就當成沒有任何遠端貢獻；`ui-auth` 的登入 Command 則顯示錯誤。
 
@@ -45,7 +45,7 @@ WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自�
 - `watch_sessions` 的快照一筆 session 一則訊息，不會因為 session 多而超過上限。
 - 每條連線有一個有界的送出佇列。網路太慢讓佇列滿了，server 就先不向 `AgentService` 要新的事件，等有空位再要。落後的部分由 `AgentService` 的訂閱補上：durable 事件從 log 讀，漏掉的 live 事件換成一份快照。所以 server 不用因為 client 太慢而結束訂閱。
 - Client 這邊，每個訂閱最多留 64 MB 還沒被讀走的事件。超過時 `rpc-client` 只結束這個訂閱，等留著的事件都被讀走，再從最後的 `seq` 重新訂閱。同一條連線上的其他請求和訂閱不受影響。
-- `UiFeed` 和 `watch_sessions` 的訂閱沒有 `seq`。每次訂閱先收到完整的快照，再收到變更；重新訂閱之後，用新的快照取代舊的內容。
+- `UiFeed` 和 `watch_sessions` 的訂閱沒有 `seq`。每次訂閱先收到完整的內容；重新訂閱之後，用新的內容取代舊的。之後 `watch_sessions` 送變更，`UiFeed` 每次送整份清單。
 - 斷線時 `rpc-client` 不撤回 `AgentService`。進行中的呼叫回傳傳輸錯誤，訂閱暫停；斷線期間的新呼叫也立刻回傳傳輸錯誤，不排隊。它在內部重連，連上後從最後的 `seq` 接續。UI 插件不會因為斷線被卸載，輸入到一半的文字不會消失。
 - 重連後 server 回 `CursorAhead` 時，`rpc-client` 在串流裡送出 [`Reset`](agent.md#agentservice)，再從頭訂閱。UI 插件不用自己處理重連。
 
@@ -59,9 +59,9 @@ WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自�
 | 重連中 | 沒有連線，`rpc-client` 正在重試；帶著斷線的時間和原因 |
 | 版本不符 | 握手被拒絕，不會再重試；帶著兩邊的版本 |
 
-`ui-status` 監聽這個事件，把狀態顯示在狀態列。它只依賴 `contracts/remote`，不依賴 `rpc-client`。`desktop` 沒有人發這個事件，狀態列就不顯示這一項。
+`ui-status` 把狀態顯示在狀態列。它只依賴 `contracts/remote`，不依賴 `rpc-client`。`desktop` 沒有遠端的連線，狀態列就不顯示這一項。
 
-事件只說狀態的改變，不能問目前的狀態。`rpc-client` 等第一次連線有結果才提供 Service，第一個事件也在那時發出，所以比較晚啟動的插件會漏掉它。步驟 4 做 `ui-status` 時要解決這件事。
+事件只說狀態的改變。`rpc-client` 等第一次連線有結果才提供 Service，第一個事件也在那時發出，所以比較晚啟動的插件會漏掉它。這種插件改用另一個通知事件 `remote.watch` 來問：它帶著一個 channel，`rpc-client` 回一個 `watch::Receiver`，裡面是目前的狀態和之後的每次改變。`ui-status` 用這個方法。插件只要 require 一個 `rpc-client` 提供的 Service，就一定比它晚啟動，問題不會沒有人聽到；`desktop` 沒有人回答。
 
 `mh run` 在 turn 進行中也聽這個事件，把斷線和恢復印到 stderr。
 

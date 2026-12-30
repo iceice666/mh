@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 mh-core.workspace = true
+tokio = { workspace = true, features = ["sync"] }

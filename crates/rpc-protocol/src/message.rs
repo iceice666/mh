@@ -2,6 +2,7 @@ use std::fmt::Display;
 
 use contract_agent::AgentError;
 use contract_auth::AuthError;
+use contract_ui::UiError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,17 +51,37 @@ pub struct WireError {
 /// The error of a contract that works over a connection.
 pub trait RemoteError: Display + Serialize + DeserializeOwned + Send {
     fn transport(message: String) -> Self;
+    /// The same call can work after the next connection.
+    fn is_transport(&self) -> bool;
 }
 
 impl RemoteError for AgentError {
     fn transport(message: String) -> Self {
         Self::Transport(message)
     }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
 }
 
 impl RemoteError for AuthError {
     fn transport(message: String) -> Self {
         Self::Transport(message)
+    }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+impl RemoteError for UiError {
+    fn transport(message: String) -> Self {
+        Self::Transport(message)
+    }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
     }
 }
 
@@ -148,6 +169,9 @@ mod tests {
             AuthError::WrongHost(HostId("h".into())),
             AuthError::SignInAgain(ProviderId::new("openai")),
         ] {
+            assert_eq!(back(&error), error);
+        }
+        for error in [UiError::NotFound, UiError::Failed("why".into())] {
             assert_eq!(back(&error), error);
         }
         let error = WireError::from_error(&AgentError::SessionBusy);

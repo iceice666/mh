@@ -18,6 +18,13 @@ async-trait = "0.1"
 clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 eventsource-stream = "0.2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# gpui is before 1.0 and gpui-component names its exact version: change all of them together.
+gpui = "=0.3.0"
+gpui-base = "=1.2.0"
+gpui-component = "=1.2.0"
+gpui-kit-assets = "=1.2.0"
+# `runtime_shaders` does without the Metal compiler of Xcode.
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 # The default TLS of reqwest: rustls, with the certificate store of the platform.
 reqwest = { version = "0.13.6", default-features = false, features = ["http2", "json", "rustls", "stream"] }
 # `bundled` compiles SQLite with the C compiler of the dev shell.
@@ -43,6 +50,7 @@ contract-llm = { path = "contracts/llm" }
 contract-remote = { path = "contracts/remote" }
 contract-session = { path = "contracts/session" }
 contract-tools = { path = "contracts/tools" }
+contract-ui = { path = "contracts/ui" }
 data-lock = { path = "crates/data-lock" }
 llm-http = { path = "crates/llm-http" }
 llm-testkit = { path = "crates/llm-testkit" }
@@ -50,6 +58,7 @@ mh-core = { path = "crates/mh-core" }
 mh-profile = { path = "crates/mh-profile" }
 rpc-protocol = { path = "crates/rpc-protocol" }
 siwc = { path = "crates/siwc" }
+ui-native-api = { path = "crates/ui-native-api" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -13,11 +13,13 @@ use std::sync::Arc;
 
 use contract_agent::AgentService;
 use contract_auth::AuthService;
+use contract_remote::{LinkChanged, LinkWatch};
+use contract_ui::UiFeed;
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use mh_profile::{ConfigError, PluginConfig};
 use rpc_protocol::TokenFile;
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::link::{Address, Link};
 use crate::service::Remote;
@@ -48,17 +50,26 @@ impl Plugin for RpcClient {
         Manifest::new("rpc-client")
             .provides::<dyn AgentService>()
             .provides::<dyn AuthService>()
+            .provides::<dyn UiFeed>()
     }
 
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
         // Without a token no connection can work. A server that is away can come back.
         self.0.token.read()?;
-        let (changes, mut changed) = mpsc::unbounded_channel();
+        let (changes, mut changed) = mpsc::unbounded_channel::<LinkChanged>();
         let link = Arc::new(Link::new());
+        // Nobody can ask before the first try has a result.
+        let last = watch::Sender::new(LinkChanged::Connected);
+        let current = last.subscribe();
+        ctx.on::<LinkWatch>(move |question: Arc<LinkWatch>| {
+            let _ = question.answer.send(current.clone());
+            async { Ok(()) }
+        })?;
         let emitter = ctx.clone();
         // Not in the task of the connection: a handler can use the connection.
         ctx.spawn(async move {
             while let Some(change) = changed.recv().await {
+                last.send_replace(change.clone());
                 emitter.emit(change).await;
             }
         })?;
@@ -77,7 +88,8 @@ impl Plugin for RpcClient {
         link.tried().await;
         let remote = Arc::new(Remote(link));
         ctx.provide::<dyn AgentService>(remote.clone())?;
-        ctx.provide::<dyn AuthService>(remote)?;
+        ctx.provide::<dyn AuthService>(remote.clone())?;
+        ctx.provide::<dyn UiFeed>(remote)?;
         Ok(())
     }
 }

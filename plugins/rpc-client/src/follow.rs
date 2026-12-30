@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contract_agent::{AgentError, Seq, SessionId, SessionItem, SessionListItem};
+use contract_ui::Contribution;
 use futures_util::StreamExt as _;
 use futures_util::stream::{self, BoxStream};
-use rpc_protocol::agent::{Subscribe, Subscribed, WatchSessions};
-use rpc_protocol::{Method, code};
+use rpc_protocol::agent::{Subscribe, WatchSessions};
+use rpc_protocol::{Method, RemoteError as _, Subscribed, code, ui};
 use serde::de::DeserializeOwned;
 
 use crate::connection::{Events, Item};
@@ -19,15 +20,18 @@ const WAIT: Duration = Duration::from_secs(1);
 /// What is subscribed, and how far it got.
 pub trait Source: Send + 'static {
     type Item: DeserializeOwned + Send + 'static;
-    type Method: Method<Output = Subscribed, Error = AgentError>;
+    type Method: Method<Output = Subscribed>;
 
     /// The request for everything that is still missing.
     fn request(&self) -> Self::Method;
 
-    fn took(&mut self, item: &Self::Item);
+    fn took(&mut self, _: &Self::Item) {}
 
-    /// Goes back to the start. Returns what the subscriber has to know about that.
-    fn reset(&mut self) -> Option<Self::Item>;
+    /// When the error says that the server does not have this position: goes back to
+    /// the start, and returns what the subscriber has to know about that.
+    fn reset(&mut self, _: &<Self::Method as Method>::Error) -> Option<Self::Item> {
+        None
+    }
 }
 
 pub struct Session {
@@ -52,8 +56,10 @@ impl Source for Session {
         }
     }
 
-    fn reset(&mut self) -> Option<SessionItem> {
-        self.after.take().map(|_| SessionItem::Reset)
+    fn reset(&mut self, error: &AgentError) -> Option<SessionItem> {
+        let is_ahead = matches!(error, AgentError::CursorAhead);
+        let after = if is_ahead { self.after.take() } else { None };
+        after.map(|_| SessionItem::Reset)
     }
 }
 
@@ -67,11 +73,17 @@ impl Source for Sessions {
     fn request(&self) -> WatchSessions {
         WatchSessions {}
     }
+}
 
-    fn took(&mut self, _: &SessionListItem) {}
+/// Each item has everything, so there is no position either.
+pub struct Feed;
 
-    fn reset(&mut self) -> Option<SessionListItem> {
-        None
+impl Source for Feed {
+    type Item = Vec<Contribution>;
+    type Method = ui::Subscribe;
+
+    fn request(&self) -> ui::Subscribe {
+        ui::Subscribe {}
     }
 }
 
@@ -80,8 +92,9 @@ impl Source for Sessions {
 pub async fn follow<S: Source>(
     link: Arc<Link>,
     source: S,
-) -> Result<BoxStream<'static, S::Item>, AgentError> {
-    let connection = link.connection().map_err(AgentError::Transport)?;
+) -> Result<BoxStream<'static, S::Item>, <S::Method as Method>::Error> {
+    let connection = link.connection();
+    let connection = connection.map_err(<S::Method as Method>::Error::transport)?;
     let events = connection.subscribe(source.request()).await?;
     let follow = Follow {
         link,
@@ -143,18 +156,20 @@ impl<S: Source> Follow<S> {
                 self.events = Some(events);
                 Some(None)
             }
-            Err(AgentError::CursorAhead) => {
-                tracing::warn!("the server knows less than before");
-                Some(Some(self.source.reset()?))
-            }
-            Err(AgentError::Transport(_)) => {
+            Err(error) if error.is_transport() => {
                 tokio::time::sleep(WAIT).await;
                 Some(None)
             }
-            Err(error) => {
-                tracing::error!(%error, "a subscription cannot go on");
-                None
-            }
+            Err(error) => match self.source.reset(&error) {
+                Some(item) => {
+                    tracing::warn!("the server knows less than before");
+                    Some(Some(item))
+                }
+                None => {
+                    tracing::error!(%error, "a subscription cannot go on");
+                    None
+                }
+            },
         }
     }
 }

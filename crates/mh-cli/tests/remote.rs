@@ -4,11 +4,12 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use auth_siwc::AuthSiwc;
+use common::remote::{Proxy, TOKEN, free_addr, plugins, rpc_server};
 use common::{App, FakeLlm, Step, app, input, key, opts, plugin, soon, text};
 use contract_agent::{
     AgentError, AgentService, LiveEvent, Seq, SessionEvent, SessionId, SessionItem, SessionListItem,
@@ -16,11 +17,11 @@ use contract_agent::{
 use contract_auth::{
     AuthError, AuthService, CredentialRecord, Credentials, HostId, ProviderId, Secret, Tokens,
 };
-use contract_remote::LinkChanged;
+use contract_remote::{LinkChanged, LinkWatch};
+use contract_ui::{Action, Command, DataContribution, StatusItem, UiError, UiFeed, UiRegistry};
 use futures_util::{SinkExt as _, StreamExt as _};
-use mh_cli::{BUILT_IN_PROFILES, Host, Table, build, launch};
-use mh_core::{Manifest, Plugin, Runtime};
-use mh_profile::{Paths, Profiles};
+use mh_cli::launch;
+use mh_core::{Manifest, Runtime};
 use rpc_protocol::{MAX_MESSAGE, SERVICES_HEADER, VERSION, VERSION_HEADER};
 use serde_json::{Value, json};
 use siwc::{Endpoints, Siwc, now};
@@ -30,111 +31,12 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::ClientRequestBuilder;
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{WebSocketStream, client_async};
-use tokio_util::sync::CancellationToken;
-
-const TOKEN: &str = "the-token-of-the-test";
-
-/// The network between the two sides.
-struct Proxy {
-    addr: SocketAddr,
-    state: Arc<Mutex<CancellationToken>>,
-    /// Loses everything that the server says.
-    is_deaf: Arc<AtomicBool>,
-}
-
-impl Proxy {
-    async fn start(server: SocketAddr) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = Self {
-            addr: listener.local_addr().unwrap(),
-            state: Arc::default(),
-            is_deaf: Arc::default(),
-        };
-        let (state, is_deaf) = (proxy.state.clone(), proxy.is_deaf.clone());
-        tokio::spawn(async move {
-            loop {
-                let (client, _) = listener.accept().await.unwrap();
-                let cut = state.lock().unwrap().clone();
-                if cut.is_cancelled() {
-                    continue;
-                }
-                let is_deaf = is_deaf.clone();
-                tokio::spawn(async move {
-                    let Ok(server) = TcpStream::connect(server).await else {
-                        return;
-                    };
-                    let (mut from_client, mut to_client) = client.into_split();
-                    let (mut from_server, mut to_server) = server.into_split();
-                    let down = async {
-                        let mut buf = vec![0; 64 * 1024];
-                        loop {
-                            let n = from_server.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            if !is_deaf.load(Ordering::SeqCst)
-                                && to_client.write_all(&buf[..n]).await.is_err()
-                            {
-                                return;
-                            }
-                        }
-                    };
-                    tokio::select! {
-                        () = down => {}
-                        _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
-                        () = cut.cancelled() => {}
-                    }
-                });
-            }
-        });
-        proxy
-    }
-
-    fn cut(&self) {
-        self.state.lock().unwrap().cancel();
-    }
-
-    fn restore(&self) {
-        self.is_deaf.store(false, Ordering::SeqCst);
-        *self.state.lock().unwrap() = CancellationToken::new();
-    }
-}
-
-/// The plugins of a profile in `dir`, which also gets the token.
-fn plugins(dir: &Path, text: &str) -> Vec<Arc<dyn Plugin>> {
-    let paths = Paths::under(dir);
-    std::fs::create_dir_all(&paths.config).unwrap();
-    std::fs::write(paths.config.join("token"), format!("{TOKEN}\n")).unwrap();
-    std::fs::write(paths.config.join("test.toml"), text).unwrap();
-    let profiles = Profiles {
-        builtin: BUILT_IN_PROFILES,
-        dir: paths.config.clone(),
-    };
-    let profile = profiles.read("test").unwrap();
-    let host = Host {
-        paths,
-        cwd: dir.to_path_buf(),
-    };
-    build(&Table::built_in(), &profile, &host, |_| true).unwrap()
-}
-
-fn rpc_server(dir: &Path, addr: SocketAddr, export: &str) -> Vec<Arc<dyn Plugin>> {
-    let text = format!(
-        "[profile]\nplugins = [\"rpc-server\"]\n[plugin.rpc-server]\nbind = \"{addr}\"\n\
-         export = [\"{export}\"]\n"
-    );
-    plugins(&dir.join("server"), &text)
-}
-
-fn free_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
-}
 
 struct Client {
     runtime: Runtime,
     agent: Arc<dyn AgentService>,
     auth: Arc<dyn AuthService>,
+    ui: Arc<dyn UiFeed>,
     changes: Arc<Mutex<Vec<LinkChanged>>>,
 }
 
@@ -160,21 +62,26 @@ impl Client {
         let cell = services.clone();
         let manifest = Manifest::new("services")
             .requires::<dyn AgentService>()
-            .requires::<dyn AuthService>();
+            .requires::<dyn AuthService>()
+            .requires::<dyn UiFeed>();
         plugins.push(plugin(manifest, move |ctx| {
             let cell = cell.clone();
             async move {
-                let agent = ctx.require::<dyn AgentService>()?;
-                *cell.lock().unwrap() = Some((agent, ctx.require::<dyn AuthService>()?));
+                *cell.lock().unwrap() = Some((
+                    ctx.require::<dyn AgentService>()?,
+                    ctx.require::<dyn AuthService>()?,
+                    ctx.require::<dyn UiFeed>()?,
+                ));
                 Ok(())
             }
         }));
-        let runtime = launch(plugins).await.unwrap();
-        let (agent, auth) = services.lock().unwrap().take().unwrap();
+        let runtime = launch(Runtime::new(), plugins).await.unwrap();
+        let (agent, auth, ui) = services.lock().unwrap().take().unwrap();
         Self {
             runtime,
             agent,
             auth,
+            ui,
             changes,
         }
     }
@@ -723,7 +630,7 @@ async fn credentials_of_a_server() {
             Ok(())
         }
     }));
-    let server = launch(plugins).await.unwrap();
+    let server = launch(Runtime::new(), plugins).await.unwrap();
     let credentials: Arc<dyn Credentials> = credentials.lock().unwrap().take().unwrap();
     let client = Client::start(dir.path(), addr).await;
 
@@ -764,7 +671,11 @@ async fn imported_credentials_are_used() {
          [plugin.llm-core.auth]\nopenai = \"siwc\"\n\
          [plugin.llm-core.provider.openai]\nbase_url = {{ openai-responses = \"{url}\" }}\n"
     );
-    let server = launch(plugins(&dir.path().join("server"), &profile)).await;
+    let server = launch(
+        Runtime::new(),
+        plugins(&dir.path().join("server"), &profile),
+    )
+    .await;
     let server = server.unwrap();
     let client = Client::start(dir.path(), addr).await;
 
@@ -785,4 +696,127 @@ async fn imported_credentials_are_used() {
     assert!(request.contains("authorization: bearer of-the-plan"));
     client.runtime.shutdown().await;
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_of_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = free_addr();
+    let count = Arc::new(AtomicUsize::new(0));
+    let start = || async {
+        let mut plugins = rpc_server(dir.path(), addr, "ui.feed");
+        plugins.push(Arc::new(contrib_core::ContribCore));
+        let count = count.clone();
+        let manifest = Manifest::new("counter").requires::<dyn UiRegistry>();
+        plugins.push(plugin(manifest, move |ctx| {
+            let count = count.clone();
+            async move {
+                let registry = ctx.require::<dyn UiRegistry>()?;
+                let item = |n: usize| {
+                    DataContribution::StatusItem(StatusItem {
+                        text: format!("count {n}"),
+                        action: None,
+                    })
+                };
+                let never = ctx.callback(|_: Action| async { Ok(None) });
+                let shown = registry.add(&ctx, item(count.load(Ordering::SeqCst)), never)?;
+                let changer = registry.clone();
+                let on_action = ctx.callback(move |action: Action| {
+                    let (count, registry, shown) = (count.clone(), changer.clone(), shown.clone());
+                    async move {
+                        if action.id == "fail" {
+                            return Err("it cannot be done".to_string());
+                        }
+                        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                        registry.update(&shown, item(n)).unwrap();
+                        Ok(Some(format!("now {n}")))
+                    }
+                });
+                let command = Command {
+                    title: "Count".into(),
+                    shortcut: None,
+                    action: Action::new("count"),
+                };
+                registry.add(&ctx, DataContribution::Command(command), on_action)?;
+                Ok(())
+            }
+        }));
+        launch(Runtime::new(), plugins).await.unwrap()
+    };
+    let server = start().await;
+    let proxy = Proxy::start(addr).await;
+    let client = Client::start(dir.path(), proxy.addr).await;
+    let mut feed = client.ui.subscribe().await.unwrap();
+    let status = |all: &[contract_ui::Contribution]| match &all[0].item {
+        DataContribution::StatusItem(item) => item.text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let all = soon(feed.next()).await.unwrap();
+    assert_eq!((all.len(), status(&all)), (2, "count 0".to_string()));
+    assert_eq!(all[1].plugin, "counter");
+    let command = all[1].id.clone();
+    let invoke = |id: &str| client.ui.invoke(command.clone(), Action::new(id));
+    assert_eq!(invoke("count").await, Ok(Some("now 1".to_string())));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(status(&soon(feed.next()).await.unwrap()), "count 1");
+    let error = UiError::Failed("it cannot be done".into());
+    assert_eq!(invoke("fail").await, Err(error));
+
+    // A change that the client could not see.
+    proxy.cut();
+    client.until_down().await;
+    assert!(matches!(invoke("count").await, Err(UiError::Transport(_))));
+    server.shutdown().await;
+    count.store(5, Ordering::SeqCst);
+    let server = start().await;
+    proxy.restore();
+    client.until_up().await;
+    let all = soon(feed.next()).await.unwrap();
+    assert_eq!((all.len(), status(&all)), (2, "count 5".to_string()));
+    // The command of the server from before is another one.
+    assert_eq!(invoke("count").await, Err(UiError::NotFound));
+    let gone = server.disable("counter");
+    gone.await.unwrap();
+    assert!(
+        soon(async {
+            loop {
+                if feed.next().await.unwrap().is_empty() {
+                    return true;
+                }
+            }
+        })
+        .await
+    );
+    client.runtime.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_of_the_link_for_a_late_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = free_addr();
+    let text = format!(
+        "[profile]\nplugins = [\"rpc-client\"]\n[plugin.rpc-client]\nurl = \"ws://{addr}\"\n"
+    );
+    let mut plugins = plugins(&dir.path().join("client"), &text);
+    let (send, mut answers) = mpsc::unbounded_channel();
+    let manifest = Manifest::new("late").requires::<dyn AgentService>();
+    plugins.push(plugin(manifest, move |ctx| {
+        let answer = send.clone();
+        async move {
+            ctx.emit(LinkWatch { answer }).await;
+            Ok(())
+        }
+    }));
+    let client = launch(Runtime::new(), plugins).await.unwrap();
+    let mut state = soon(answers.recv()).await.unwrap();
+    let is_down = |state: &LinkChanged| matches!(state, LinkChanged::Reconnecting { .. });
+    soon(state.wait_for(is_down)).await.unwrap();
+    let server = rpc_server(dir.path(), addr, "agent.service");
+    let app = app(dir.path(), FakeLlm::default(), server).await;
+    soon(state.wait_for(|state| *state == LinkChanged::Connected))
+        .await
+        .unwrap();
+    client.shutdown().await;
+    app.stop().await;
 }

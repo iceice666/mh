@@ -14,6 +14,7 @@ async-trait.workspace = true
 contract-agent.workspace = true
 contract-auth.workspace = true
 contract-remote.workspace = true
+contract-ui.workspace = true
 futures-util.workspace = true
 mh-core.workspace = true
 mh-profile.workspace = true

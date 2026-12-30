@@ -2,7 +2,8 @@ use std::net::IpAddr;
 
 use contract_agent::{AGENT_SERVICE, AgentService};
 use contract_auth::{AUTH_SERVICE, AuthError, AuthService};
-use rpc_protocol::{Method, Request, UNSUBSCRIBE, WireError, agent, auth, code};
+use contract_ui::{UI_FEED, UiFeed};
+use rpc_protocol::{Method, Request, UNSUBSCRIBE, WireError, agent, auth, code, ui};
 use serde_json::{Value, json};
 
 use crate::connection::{Client, Server};
@@ -46,11 +47,12 @@ impl Server {
             return client.reply(id, Ok(())).await;
         }
         let service = method.rsplit_once('.').map_or("", |(service, _)| service);
-        match (service, &self.agent, &self.auth) {
-            (AGENT_SERVICE, Some(agent), _) => {
+        match (service, &self.agent, &self.auth, &self.ui) {
+            (AGENT_SERVICE, Some(agent), ..) => {
                 agent_method(&**agent, client, id, &method, params).await;
             }
-            (AUTH_SERVICE, _, Some(auth)) => {
+            (UI_FEED, .., Some(ui)) => ui_method(&**ui, client, id, &method, params).await,
+            (AUTH_SERVICE, _, Some(auth), _) => {
                 let may_import = self.allow_remote_import || is_local(client.peer.ip());
                 auth_method(&**auth, client, id, &method, params, may_import).await;
             }
@@ -159,6 +161,20 @@ async fn auth_method(
         Logout::NAME => {
             let result = call(params, |p: Logout| to.logout(p.provider)).await;
             client.reply(id, result).await;
+        }
+        _ => client.fail(id, unknown(method)).await,
+    }
+}
+
+async fn ui_method(to: &dyn UiFeed, client: &Client, id: u64, method: &str, params: Value) {
+    match method {
+        ui::Subscribe::NAME => match to.subscribe().await {
+            Ok(events) => client.follow(id, events).await,
+            Err(error) => client.fail(id, WireError::from_error(&error)).await,
+        },
+        ui::Invoke::NAME => {
+            let run = |p: ui::Invoke| to.invoke(p.id, p.action);
+            client.reply(id, call(params, run).await).await;
         }
         _ => client.fail(id, unknown(method)).await,
     }

@@ -6,12 +6,14 @@ use auth_siwc::AuthSiwc;
 use cli_auth::CliAuth;
 use cli_run::{CliRun, Request};
 use mh_core::{Plugin, PluginState, Runtime};
-use mh_profile::{ConfigError, Paths, Profiles};
+use mh_profile::{ConfigError, Paths, Profile, Profiles};
 use siwc::Siwc;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "gui")]
+use crate::plugins::Window;
 use crate::plugins::{BUILT_IN_PROFILES, Host, Table, build};
 
 /// What the shell expects of a program that a signal ended: 128 and the number.
@@ -26,31 +28,59 @@ pub struct Launch {
     pub table: Table,
     pub paths: Paths,
     pub profile: String,
+    #[cfg(feature = "gui")]
+    pub window: Option<Window>,
+}
+
+type Launched = (Runtime, Vec<Arc<dyn Plugin>>);
+
+fn all(errors: Vec<ConfigError>) -> anyhow::Error {
+    let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    anyhow!("{}", lines.join("\n"))
 }
 
 impl Launch {
-    fn plugins(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Vec<Arc<dyn Plugin>>> {
+    pub fn new(paths: Paths, profile: String) -> Self {
+        Self {
+            table: Table::built_in(),
+            paths,
+            profile,
+            #[cfg(feature = "gui")]
+            window: None,
+        }
+    }
+
+    fn read(&self) -> anyhow::Result<Profile> {
         let profiles = Profiles {
             builtin: BUILT_IN_PROFILES,
             dir: self.paths.config.clone(),
         };
-        let all = |errors: Vec<ConfigError>| {
-            let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
-            anyhow!("{}", lines.join("\n"))
-        };
-        let profile = profiles.read(&self.profile)?;
+        Ok(profiles.read(&self.profile)?)
+    }
+
+    /// Whether the profile has a window, so that the main thread has to run gpui.
+    #[cfg(feature = "gui")]
+    pub fn has_window(&self) -> anyhow::Result<bool> {
+        let profile = self.read()?;
+        let plugins = profile.plugins(&self.table.names()).map_err(all)?;
+        Ok(plugins.iter().any(|plugin| plugin.name == "ui-shell"))
+    }
+
+    /// Also returns the runtime that has to get the plugins.
+    fn plugins(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Launched> {
+        let profile = self.read()?;
         let cwd = std::env::current_dir().context("cannot find the working directory")?;
-        let host = Host {
-            paths: self.paths.clone(),
-            cwd,
-        };
-        build(&self.table, &profile, &host, wanted).map_err(all)
+        let runtime = Runtime::new();
+        let host = Host::new(self.paths.clone(), cwd, runtime.clone());
+        #[cfg(feature = "gui")]
+        let host = host.with_window(self.window.clone());
+        let plugins = build(&self.table, &profile, &host, wanted).map_err(all)?;
+        Ok((runtime, plugins))
     }
 }
 
 /// Starts the plugins. It is an error when one of them does not run afterwards.
-pub async fn launch(plugins: Vec<Arc<dyn Plugin>>) -> anyhow::Result<Runtime> {
-    let runtime = Runtime::new();
+pub async fn launch(runtime: Runtime, plugins: Vec<Arc<dyn Plugin>>) -> anyhow::Result<Runtime> {
     for plugin in plugins {
         runtime.add(plugin)?;
     }
@@ -110,39 +140,53 @@ impl Signals {
     }
 }
 
-/// `mh --profile <name>`: runs until a signal comes.
-pub async fn serve(launch_: Launch) -> anyhow::Result<ExitCode> {
+/// `mh --profile <name>`: runs until a signal comes or `closed` has a message, which means
+/// that the user closed the window.
+pub async fn serve(
+    launch_: Launch,
+    mut closed: Option<mpsc::UnboundedReceiver<()>>,
+) -> anyhow::Result<u8> {
     let mut signals = Signals::new()?;
-    let plugins = launch_.plugins(|_| true)?;
+    let (runtime, plugins) = launch_.plugins(|_| true)?;
     // A signal during the start drops the runtime, and the process ends.
     let runtime = tokio::select! {
-        runtime = launch(plugins) => runtime?,
-        code = signals.recv() => return Ok(code.into()),
+        runtime = launch(runtime, plugins) => runtime?,
+        code = signals.recv() => return Ok(code),
     };
-    signals.recv().await;
+    let closed = async {
+        match &mut closed {
+            Some(closed) => closed.recv().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = signals.recv() => {}
+        _ = closed => {}
+    }
     stop(&runtime).await;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 /// `mh run`: one prompt.
 pub async fn run(launch_: Launch, mut request: Request) -> anyhow::Result<ExitCode> {
     let ready = CancellationToken::new();
     let (done, result) = mpsc::unbounded_channel();
-    let mut plugins = launch_.plugins(|name| !name.starts_with("ui-") && name != "cli-run")?;
+    let wanted = |name: &str| !name.starts_with("ui-") && name != "cli-run";
+    let (runtime, mut plugins) = launch_.plugins(wanted)?;
     if plugins.iter().any(|p| p.manifest().name == REMOTE) {
         request.is_remote = true;
         // A directory of this machine means nothing on the server.
         request.cwd = None;
     }
     plugins.push(Arc::new(CliRun::new(request, ready.clone(), done)));
-    command(plugins, ready, result).await
+    command(runtime, plugins, ready, result).await
 }
 
 /// `mh auth push`: signs in for the server of the profile.
 pub async fn push(launch_: Launch) -> anyhow::Result<ExitCode> {
     let siwc = Siwc::new(launch_.paths.data.clone())?;
     let (done, result) = mpsc::unbounded_channel();
-    let mut plugins = launch_.plugins(|name| name == REMOTE)?;
+    let (runtime, mut plugins) = launch_.plugins(|name| name == REMOTE)?;
     let profile = &launch_.profile;
     ensure!(
         !plugins.is_empty(),
@@ -150,7 +194,7 @@ pub async fn push(launch_: Launch) -> anyhow::Result<ExitCode> {
     );
     let request = cli_auth::Request::Push;
     plugins.push(Arc::new(CliAuth::new(request, siwc, done)));
-    command(plugins, CancellationToken::new(), result).await
+    command(runtime, plugins, CancellationToken::new(), result).await
 }
 
 /// The other `mh auth ...`. The profile has no part in it: `auth-siwc` has no settings.
@@ -162,19 +206,20 @@ pub async fn auth(paths: &Paths, request: cli_auth::Request) -> anyhow::Result<E
         plugins.push(Arc::new(AuthSiwc::new(paths.data.clone(), siwc.clone())));
     }
     plugins.push(Arc::new(CliAuth::new(request, siwc, done)));
-    command(plugins, CancellationToken::new(), result).await
+    command(Runtime::new(), plugins, CancellationToken::new(), result).await
 }
 
 /// Runs the plugins until `result` says whether the command did its work, or until a
 /// signal comes. `ready` is cancelled when all plugins run.
 async fn command(
+    runtime: Runtime,
     plugins: Vec<Arc<dyn Plugin>>,
     ready: CancellationToken,
     mut result: mpsc::UnboundedReceiver<bool>,
 ) -> anyhow::Result<ExitCode> {
     let mut signals = Signals::new()?;
     let runtime = tokio::select! {
-        runtime = launch(plugins) => runtime?,
+        runtime = launch(runtime, plugins) => runtime?,
         code = signals.recv() => return Ok(code.into()),
     };
     ready.cancel();

@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod remote;
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
@@ -248,7 +250,7 @@ pub async fn app(dir: &Path, llm: FakeLlm, more: Vec<Arc<dyn Plugin>>) -> App {
         probe,
     ];
     plugins.extend(more);
-    let runtime = mh_cli::launch(plugins).await.unwrap();
+    let runtime = mh_cli::launch(Runtime::new(), plugins).await.unwrap();
     let services: Services = cell.lock().unwrap().take().unwrap();
     App {
         runtime,

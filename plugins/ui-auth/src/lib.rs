@@ -1,0 +1,81 @@
+//! The command that signs in with ChatGPT, for the machine with the agent.
+//!
+//! The browser is always on this machine. In the profile `remote`, `AuthService` is the
+//! one of the server, so the credentials go there and are never in a file here.
+
+use std::sync::Arc;
+
+use contract_auth::AuthService;
+use contract_ui::{Action, ActionResult, Command, DataContribution, UiShell};
+use mh_core::{Context, Manifest, Plugin, async_trait};
+use siwc::Siwc;
+use tokio::sync::Mutex;
+
+pub struct UiAuth {
+    siwc: Siwc,
+}
+
+impl UiAuth {
+    pub fn new(siwc: Siwc) -> Self {
+        Self { siwc }
+    }
+}
+
+struct SignIn {
+    siwc: Siwc,
+    auth: Arc<dyn AuthService>,
+    shell: Arc<dyn UiShell>,
+    /// Held during a sign-in.
+    running: Mutex<()>,
+}
+
+#[async_trait]
+impl Plugin for UiAuth {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("ui-auth")
+            .requires::<dyn AuthService>()
+            .requires::<dyn UiShell>()
+    }
+
+    async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
+        let shell = ctx.require::<dyn UiShell>()?;
+        let sign_in = Arc::new(SignIn {
+            siwc: self.siwc.clone(),
+            auth: ctx.require::<dyn AuthService>()?,
+            shell: shell.clone(),
+            running: Mutex::new(()),
+        });
+        let on_action = ctx.callback(move |_: Action| {
+            let sign_in = sign_in.clone();
+            async move { sign_in.run().await }
+        });
+        let command = Command {
+            title: "Sign in with ChatGPT".into(),
+            shortcut: None,
+            action: Action::new("sign-in"),
+        };
+        shell.contribute(&ctx, DataContribution::Command(command), on_action)?;
+        Ok(())
+    }
+}
+
+impl SignIn {
+    async fn run(&self) -> ActionResult {
+        let Ok(_running) = self.running.try_lock() else {
+            return Err("a sign-in is already waiting for the browser".into());
+        };
+        let say = |text: &str| self.shell.notify(text.to_string());
+        let sign_in = async {
+            // First, so that a problem with the server is known before the sign-in.
+            let host = self.auth.host_id().await?;
+            let record = self.siwc.sign_in_with_browser(host, say).await?;
+            siwc::deliver(&*self.auth, record, say).await
+        };
+        let account = sign_in.await.map_err(|error| error.to_string())?;
+        let email = account.email.unwrap_or_else(|| "ChatGPT".to_string());
+        Ok(Some(format!(
+            "Signed in as {email}. To use the ChatGPT plan, the profile of the agent needs \
+             `openai = \"siwc\"` in [plugin.llm-core.auth]."
+        )))
+    }
+}

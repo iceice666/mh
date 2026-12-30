@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use mh_core::Plugin;
+use mh_core::{Plugin, Runtime};
 use mh_profile::{ConfigError, NoSettings, Paths, PluginConfig, Profile};
 
 /// The profiles in the program.
@@ -16,6 +17,60 @@ pub struct Host {
     pub paths: Paths,
     /// The working directory of sessions that do not name one.
     pub cwd: PathBuf,
+    /// The runtime that will get the plugins.
+    pub runtime: Runtime,
+    keep: Arc<OnceLock<BTreeSet<String>>>,
+    #[cfg(feature = "gui")]
+    window: Option<Window>,
+}
+
+/// What `ui-shell` needs from the program.
+#[cfg(feature = "gui")]
+#[derive(Clone)]
+pub struct Window {
+    pub ui: ui_native_api::UiThread,
+    /// Gets a message when the user closes the window.
+    pub closed: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl Host {
+    pub fn new(paths: Paths, cwd: PathBuf, runtime: Runtime) -> Self {
+        Self {
+            paths,
+            cwd,
+            runtime,
+            keep: Arc::default(),
+            #[cfg(feature = "gui")]
+            window: None,
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn with_window(mut self, window: Option<Window>) -> Self {
+        self.window = window;
+        self
+    }
+}
+
+/// The plugins that bring the commands of `host-admin` to the user, with everything that
+/// they need. Without one of them, nobody could start it again.
+fn keep(plugins: &[Arc<dyn Plugin>]) -> BTreeSet<String> {
+    let manifests: Vec<_> = plugins.iter().map(|plugin| plugin.manifest()).collect();
+    let mut keep = BTreeSet::new();
+    let mut open = vec!["host-admin", "ui-shell", "rpc-server"];
+    while let Some(name) = open.pop() {
+        let Some(manifest) = manifests.iter().find(|manifest| manifest.name == name) else {
+            continue;
+        };
+        if keep.insert(name.to_string()) {
+            let needs = |other: &&mh_core::Manifest| {
+                let mut requires = manifest.requires.iter();
+                requires.any(|key| other.provides.contains(key))
+            };
+            open.extend(manifests.iter().filter(needs).map(|m| m.name));
+        }
+    }
+    keep
 }
 
 type Make =
@@ -41,6 +96,10 @@ impl Table {
             let siwc = siwc::Siwc::new(host.paths.data.clone());
             let siwc = siwc.map_err(|e| config.error(e.to_string()))?;
             Ok(auth_siwc::AuthSiwc::new(host.paths.data.clone(), siwc))
+        });
+        table.add("contrib-core", |_| contrib_core::ContribCore);
+        table.add("host-admin", |host| {
+            host_admin::HostAdmin::new(host.runtime.clone(), host.keep.clone())
         });
         table.add("llm-anthropic-messages", |_| {
             llm_anthropic_messages::LlmAnthropicMessages
@@ -69,7 +128,43 @@ impl Table {
         table.add("tools-core", |host| {
             tools_core::ToolsCore::new(host.paths.data.clone())
         });
+        table.add_window();
         table
+    }
+
+    #[cfg(feature = "gui")]
+    fn add_window(&mut self) {
+        self.add_with("ui-auth", |host, config| {
+            config.parse::<NoSettings>()?;
+            let siwc = siwc::Siwc::new(host.paths.data.clone());
+            Ok(ui_auth::UiAuth::new(
+                siwc.map_err(|e| config.error(e.to_string()))?,
+            ))
+        });
+        self.add("ui-chat", |_| ui_chat::UiChat);
+        self.add("ui-sessions", |_| ui_sessions::UiSessions);
+        self.add_with("ui-shell", |host, config| {
+            config.parse::<NoSettings>()?;
+            let window = host.window.clone();
+            let window = window.ok_or_else(|| config.error("there is no window here"))?;
+            Ok(ui_shell::UiShellPlugin::new(window.ui, window.closed))
+        });
+        self.add("ui-status", |_| ui_status::UiStatus);
+    }
+
+    /// `mh run` can still use a profile that names these.
+    #[cfg(not(feature = "gui"))]
+    fn add_window(&mut self) {
+        for name in ["ui-auth", "ui-chat", "ui-sessions", "ui-shell", "ui-status"] {
+            let make: Make = Box::new(|_, config| {
+                Err(config.error("this mh was built without the window (feature `gui`)"))
+            });
+            self.0.push((name, make));
+        }
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.0.iter().map(|(name, _)| *name).collect()
     }
 
     /// Adds a plugin without settings.
@@ -103,7 +198,7 @@ pub fn build(
     host: &Host,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<Vec<Arc<dyn Plugin>>, Vec<ConfigError>> {
-    let known: Vec<&str> = table.0.iter().map(|(name, _)| *name).collect();
+    let known = table.names();
     let mut plugins = Vec::new();
     let mut errors = Vec::new();
     for enabled in profile.plugins(&known)? {
@@ -118,6 +213,7 @@ pub fn build(
         }
     }
     if errors.is_empty() {
+        let _ = host.keep.set(keep(&plugins));
         Ok(plugins)
     } else {
         Err(errors)

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use rpc_protocol::{
-    MAX_MESSAGE, Method, PING, RemoteError as _, Request, ServerMessage, UNSUBSCRIBE, WireError,
-    agent::Subscribed,
+    MAX_MESSAGE, Method, PING, RemoteError as _, Request, ServerMessage, Subscribed, UNSUBSCRIBE,
+    WireError,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};

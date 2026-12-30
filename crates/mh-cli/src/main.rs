@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use contract_auth::{HostId, ProviderId};
 use contract_session::SessionId;
-use mh_cli::{Launch, Table};
+use mh_cli::Launch;
 use mh_profile::Paths;
 
 /// How long the program waits at the end for work that blocks, like a file tool.
@@ -81,37 +81,75 @@ impl From<Auth> for cli_auth::Request {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-    let result = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("cannot start the async runtime")
-        .and_then(|runtime| {
-            let result = runtime.block_on(start(args));
-            runtime.shutdown_timeout(LAST_WAIT);
-            result
-        });
-    result.unwrap_or_else(|error| {
-        let _ = writeln!(std::io::stderr(), "error: {error:#}");
+    run(Args::parse()).unwrap_or_else(|error| {
+        report(&error);
         ExitCode::FAILURE
     })
 }
 
-async fn start(args: Args) -> anyhow::Result<ExitCode> {
+fn report(error: &anyhow::Error) {
+    let _ = writeln!(std::io::stderr(), "error: {error:#}");
+}
+
+fn run(args: Args) -> anyhow::Result<ExitCode> {
     let paths = Paths::from_env()?;
     paths
         .create()
         .context("cannot make the directories of mh")?;
     mh_cli::log::start(&paths.state, std::env::var("MH_LOG").ok().as_deref())?;
-    let launch = |profile| Launch {
-        table: Table::built_in(),
-        paths: paths.clone(),
-        profile,
-    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?;
+    #[cfg(feature = "gui")]
+    if args.command.is_none() {
+        let launch = Launch::new(paths.clone(), args.profile.clone());
+        if launch.has_window()? {
+            return Ok(with_window(runtime, launch));
+        }
+    }
+    let result = runtime.block_on(start(args, paths));
+    runtime.shutdown_timeout(LAST_WAIT);
+    result
+}
+
+/// The window system needs the main thread, so everything else runs on the threads of
+/// tokio.
+#[cfg(feature = "gui")]
+fn with_window(runtime: tokio::runtime::Runtime, mut launch: Launch) -> ExitCode {
+    let (ui, app) = ui_native_api::ui_thread();
+    let (closed, is_closed) = tokio::sync::mpsc::unbounded_channel();
+    launch.window = Some(mh_cli::Window {
+        ui: ui.clone(),
+        closed,
+    });
+    let handle = runtime.handle().clone();
+    let (send, code) = std::sync::mpsc::channel();
+    // Not `spawn` for the end: that has to wait for the runtime itself.
+    std::thread::spawn(move || {
+        let served = handle.block_on(handle.spawn(mh_cli::serve(launch, Some(is_closed))));
+        let code = match served.map_err(anyhow::Error::from).flatten() {
+            Ok(code) => code,
+            Err(error) => {
+                report(&error);
+                1
+            }
+        };
+        runtime.shutdown_timeout(LAST_WAIT);
+        let _ = send.send(code);
+        // On macOS, this is the end of the process.
+        ui.quit(code);
+    });
+    app.run();
+    code.recv().unwrap_or(1).into()
+}
+
+async fn start(args: Args, paths: Paths) -> anyhow::Result<ExitCode> {
+    let launch = |profile| Launch::new(paths.clone(), profile);
     match args.command {
         Some(Command::Auth(Auth::Push { profile })) => mh_cli::push(launch(profile)).await,
         Some(Command::Auth(auth)) => mh_cli::auth(&paths, auth.into()).await,
-        None => mh_cli::serve(launch(args.profile)).await,
+        None => Ok(mh_cli::serve(launch(args.profile), None).await?.into()),
         Some(Command::Run {
             profile,
             session,

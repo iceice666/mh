@@ -2,14 +2,15 @@ use std::sync::Arc;
 
 use contract_agent::{
     AgentInfo, AgentService, Answer, ApprovalId, EventStream, ModelId, ModelInfo, RequestKey,
-    Result, Seq, SessionCursor, SessionId, SessionListStream, SessionOpts, SessionPage, TurnId,
-    UserInput,
+    Result as AgentResult, Seq, SessionCursor, SessionId, SessionListStream, SessionOpts,
+    SessionPage, TurnId, UserInput,
 };
 use contract_auth::{AccountInfo, AuthError, AuthService, CredentialRecord, HostId, ProviderId};
+use contract_ui::{Action, ContributionId, UiError, UiFeed, UiFeedStream};
 use mh_core::async_trait;
-use rpc_protocol::{Method, RemoteError as _, agent, auth};
+use rpc_protocol::{Method, RemoteError as _, agent, auth, ui};
 
-use crate::follow::{Session, Sessions, follow};
+use crate::follow::{Feed, Session, Sessions, follow};
 use crate::link::Link;
 
 pub struct Remote(pub Arc<Link>);
@@ -23,27 +24,31 @@ impl Remote {
 
 #[async_trait]
 impl AgentService for Remote {
-    async fn list_agents(&self) -> Result<Vec<AgentInfo>> {
+    async fn list_agents(&self) -> AgentResult<Vec<AgentInfo>> {
         self.call(agent::ListAgents {}).await
     }
 
-    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+    async fn list_models(&self) -> AgentResult<Vec<ModelInfo>> {
         self.call(agent::ListModels {}).await
     }
 
-    async fn create_session(&self, opts: SessionOpts, key: RequestKey) -> Result<SessionId> {
+    async fn create_session(&self, opts: SessionOpts, key: RequestKey) -> AgentResult<SessionId> {
         self.call(agent::CreateSession { opts, key }).await
     }
 
-    async fn list_sessions(&self, after: Option<SessionCursor>, limit: u32) -> Result<SessionPage> {
+    async fn list_sessions(
+        &self,
+        after: Option<SessionCursor>,
+        limit: u32,
+    ) -> AgentResult<SessionPage> {
         self.call(agent::ListSessions { after, limit }).await
     }
 
-    async fn watch_sessions(&self) -> Result<SessionListStream> {
+    async fn watch_sessions(&self) -> AgentResult<SessionListStream> {
         follow(self.0.clone(), Sessions).await
     }
 
-    async fn set_model(&self, session: SessionId, model: Option<ModelId>) -> Result<()> {
+    async fn set_model(&self, session: SessionId, model: Option<ModelId>) -> AgentResult<()> {
         self.call(agent::SetModel { session, model }).await
     }
 
@@ -52,7 +57,7 @@ impl AgentService for Remote {
         session: SessionId,
         input: UserInput,
         key: RequestKey,
-    ) -> Result<TurnId> {
+    ) -> AgentResult<TurnId> {
         let params = agent::Prompt {
             session,
             input,
@@ -61,7 +66,7 @@ impl AgentService for Remote {
         self.call(params).await
     }
 
-    async fn cancel(&self, turn: TurnId) -> Result<()> {
+    async fn cancel(&self, turn: TurnId) -> AgentResult<()> {
         self.call(agent::Cancel { turn }).await
     }
 
@@ -70,7 +75,7 @@ impl AgentService for Remote {
         session: SessionId,
         approval: ApprovalId,
         answer: Answer,
-    ) -> Result<()> {
+    ) -> AgentResult<()> {
         let params = agent::Respond {
             session,
             approval,
@@ -79,7 +84,7 @@ impl AgentService for Remote {
         self.call(params).await
     }
 
-    async fn subscribe(&self, session: SessionId, after: Option<Seq>) -> Result<EventStream> {
+    async fn subscribe(&self, session: SessionId, after: Option<Seq>) -> AgentResult<EventStream> {
         follow(self.0.clone(), Session { session, after }).await
     }
 }
@@ -100,5 +105,16 @@ impl AuthService for Remote {
 
     async fn logout(&self, provider: ProviderId) -> Result<(), AuthError> {
         self.call(auth::Logout { provider }).await
+    }
+}
+
+#[async_trait]
+impl UiFeed for Remote {
+    async fn subscribe(&self) -> Result<UiFeedStream, UiError> {
+        follow(self.0.clone(), Feed).await
+    }
+
+    async fn invoke(&self, id: ContributionId, action: Action) -> Result<Option<String>, UiError> {
+        self.call(ui::Invoke { id, action }).await
     }
 }
