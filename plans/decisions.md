@@ -163,6 +163,9 @@ JS：
 | Scope 結束後的 `emit` | 通知事件不送；攔截事件回傳 `Rejected`，原因是 `Disposed`，`by` 是發送者。原本寫每個方法都回傳錯誤 | 已定案 |
 | Handler 的寫法 | 維持 `ctx.on::<E>(handler)`；closure 要自己標參數的型別 | 已定案 |
 | 時限的設定 | `Runtime::with_limits(Limits)`；`Runtime::new` 用建議值 | 已定案 |
+| `child` 的回傳值 | `Result<Context>`，因為還活著的子 scope 名稱不能重複 | 已定案 |
+| `start` 和 `enable` 的回傳值 | 不回報 `apply` 的失敗；插件落到 Failed 仍然回傳 `Ok`，host 看 `status` | 已定案 |
+| `disable` 的回傳值 | 插件沒有乾淨結束時回傳錯誤 | 已定案 |
 | CI 的依賴規則 | 比原本多四條：`mh-core` 不依賴 workspace 裡的任何其他 crate；`crates/` 底下只有 `mh-cli` 能依賴插件；contract 在 `crates/` 底下只能依賴 `mh-core`；沒登記的 contract 目錄會失敗 | 已定案 |
 
 ## 未決問題

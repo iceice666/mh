@@ -82,6 +82,8 @@ pub struct Limits {
 ```
 
 - `start`、`enable`、`disable` 都等 runtime 靜止才回傳，也就是沒有插件在 Applying 或 Disposing。測試和 `mh-cli` 不用另外輪詢。
+- `start` 和 `enable` 不回報 `apply` 的失敗。有插件落到 Failed，或停在 Pending 等一個沒人提供的 Service，它們仍然回傳 `Ok`，host 要自己看 `status`。`start` 的錯誤只有 manifest 的問題：重複的提供者和循環。
+- `disable` 的插件沒有乾淨結束時回傳錯誤，插件停在 Unclean，不是 Disabled。對已經 Unclean 的插件呼叫 `disable` 也回傳錯誤。
 - 狀態的轉換由 runtime 自己的 task 執行。呼叫 `enable` 或 `disable` 的 future 中途被丟掉時，已經開始的轉換照樣做完。
 - 條件滿足的插件並行 `apply`。Handler 的順序不看啟動順序，見[事件](#事件)。
 - 四個時限用 `Runtime::with_limits` 設定，`Runtime::new` 用[建議值](decisions.md#建議值)。測試用它把時限縮短。
@@ -110,7 +112,7 @@ Runtime 不會因為插件 panic 而結束。
 | spawn | `ctx.spawn(future)` | 啟動屬於這個 scope 的 task；scope 結束時取消，見 [Task 的取消](#task-的取消) |
 | on | `ctx.on::<E>(handler)`、`ctx.on_with::<E>(opts, handler)` | 監聽事件；handler 是 async；`apply` 成功回傳後才開始收事件；scope 結束時自動取消訂閱 |
 | emit | `ctx.emit(event).await` | 發送事件，並等所有 handler 跑完；回傳型別由事件的模式決定 |
-| child | `ctx.child(name) -> Context` | 開一個可以單獨 dispose 的子 scope；父 scope 結束時一併結束，見[子 scope](#子-scope) |
+| child | `ctx.child(name) -> Result<Context>` | 開一個可以單獨 dispose 的子 scope；名稱重複時回傳錯誤；父 scope 結束時一併結束，見[子 scope](#子-scope) |
 | callback | `ctx.callback(f) -> Callback<A, R>` | 把一個 async closure 綁在這個 scope 上，交給別的插件呼叫；scope 結束時取消執行中的呼叫，見 [Callback](#callback) |
 
 `Context` 可以 clone，`apply` 回傳後仍然能用，例如在 task 裡 `emit`。Scope 結束後，回傳 `Result` 的方法都回傳錯誤。`emit` 的回傳型別由事件的模式決定，沒有地方放這個錯誤：通知事件直接不送；攔截事件回傳 `Rejected`，原因是 `Disposed`，`by` 是發送者自己的 scope。
