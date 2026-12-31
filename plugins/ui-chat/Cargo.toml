@@ -13,6 +13,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 contract-agent.workspace = true
 contract-ui.workspace = true
+contract-workspace.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 mh-core.workspace = true

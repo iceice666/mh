@@ -2,7 +2,9 @@ use std::fmt::Display;
 
 use contract_agent::AgentError;
 use contract_auth::AuthError;
+use contract_terminal::TerminalError;
 use contract_ui::UiError;
+use contract_workspace::WorkspaceError;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,6 +78,26 @@ impl RemoteError for AuthError {
 }
 
 impl RemoteError for UiError {
+    fn transport(message: String) -> Self {
+        Self::Transport(message)
+    }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+impl RemoteError for WorkspaceError {
+    fn transport(message: String) -> Self {
+        Self::Transport(message)
+    }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+impl RemoteError for TerminalError {
     fn transport(message: String) -> Self {
         Self::Transport(message)
     }

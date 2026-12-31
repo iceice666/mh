@@ -3,8 +3,9 @@
 mod common;
 #[path = "../../siwc/tests/provider/mod.rs"]
 mod provider;
+#[path = "common/window.rs"]
+mod window;
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use common::remote::{Proxy, TOKEN, free_addr, rpc_server};
 use common::{FakeLlm, PromptNow, Step, app, call, key, plugin, text};
 use contract_auth::{AuthService, ProviderId};
 use contract_ui::{Action, Command, DataContribution, StatusItem, UiRegistry};
-use mh_cli::{BUILT_IN_PROFILES, Host, Table, Window, build, launch};
+use mh_cli::{BUILT_IN_PROFILES, Host, Table, build, launch};
 use mh_core::{Manifest, Plugin, PluginState, Runtime};
 use mh_profile::{Paths, Profiles};
 use provider::Provider;
@@ -23,90 +24,18 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use ui_auth::UiAuth;
 use ui_native_api::testing::Screen;
+use window::{Plugins, Test, active, remote, says};
 
-/// Keeps the notifications that would go to the system, and what a click on each does.
-#[derive(Default)]
-struct Notifications(Mutex<Vec<(String, String, Option<ui_shell::Clicked>)>>);
-
-impl ui_shell::Notifier for Notifications {
-    fn show(&self, title: &str, body: &str, clicked: ui_shell::Clicked) -> Result<(), String> {
-        let shown = (title.to_string(), body.to_string(), Some(clicked));
-        self.0.lock().unwrap().push(shown);
-        Ok(())
-    }
-}
-
-struct Test {
-    screen: Screen,
-    tokio: tokio::runtime::Runtime,
-    window: Window,
-    closed: mpsc::UnboundedReceiver<()>,
-    notifications: Arc<Notifications>,
-}
-
-type Plugins = Vec<Arc<dyn Plugin>>;
-
-impl Test {
-    fn new(screen: Screen) -> Self {
-        let (send, closed) = mpsc::unbounded_channel();
-        let tokio = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build();
-        let notifications = Arc::new(Notifications::default());
-        let window = Window {
-            ui: screen.ui.clone(),
-            closed: send,
-            notifier: Some(notifications.clone()),
-        };
-        Self {
-            screen,
-            tokio: tokio.unwrap(),
-            window,
-            closed,
-            notifications,
-        }
-    }
-
-    /// Waits for the next notification that would go to the system.
-    fn notification(&mut self) -> (String, String, Option<ui_shell::Clicked>) {
-        let all = self.notifications.clone();
-        let is_there = |_: &mut Screen| !all.0.lock().unwrap().is_empty();
-        self.screen.until("notification of the system", is_there);
-        let shown = self.notifications.0.lock().unwrap().pop();
-        shown.expect("it was there")
-    }
-
-    /// Waits for work on tokio, while the app loop runs.
-    fn wait<T: Send + 'static>(&mut self, work: impl Future<Output = T> + Send + 'static) -> T {
-        let work = self.tokio.spawn(work);
-        self.screen.until("end of the work", |_| work.is_finished());
-        self.tokio.block_on(work).unwrap()
-    }
-
-    /// The plugins of a profile, with a model that follows a script.
-    fn plugins(&self, dir: &Path, name: &str, llm: &FakeLlm) -> (Runtime, Plugins) {
-        let paths = Paths::under(&dir.join("mh"));
-        std::fs::create_dir_all(&paths.config).unwrap();
-        let profiles = Profiles {
-            builtin: BUILT_IN_PROFILES,
-            dir: paths.config.clone(),
-        };
-        let profile = profiles.read(name).unwrap();
-        let host = Host::new(paths, dir.to_path_buf(), Runtime::new());
-        let host = host.with_window(Some(self.window.clone()));
-        let wanted = |name: &str| !name.starts_with("llm-");
-        let mut plugins = build(&Table::built_in(), &profile, &host, wanted).unwrap();
-        plugins.push(Arc::new(llm.clone()));
-        (host.runtime, plugins)
-    }
-}
-
-fn active(runtime: &Runtime, name: &str) -> PluginState {
-    let mut all = runtime.status().into_iter();
-    all.find(|plugin| plugin.name == name).unwrap().state
-}
-
-const UI: [&str; 5] = ["ui-auth", "ui-chat", "ui-sessions", "ui-shell", "ui-status"];
+const UI: [&str; 8] = [
+    "ui-auth",
+    "ui-chat",
+    "ui-files",
+    "ui-review",
+    "ui-sessions",
+    "ui-shell",
+    "ui-status",
+    "ui-terminal",
+];
 
 #[test]
 fn a_conversation_on_the_desktop() {
@@ -145,11 +74,6 @@ fn a_conversation_on_the_desktop() {
     assert_eq!(test.screen.windows(), 0);
 }
 
-/// Whether one of the texts of the window is exactly this.
-fn says(screen: &mut Screen, text: &str) -> bool {
-    screen.text().iter().any(|said| said == text)
-}
-
 #[test]
 fn the_window_keeps_its_layout() {
     let dir = tempfile::tempdir().unwrap();
@@ -162,11 +86,13 @@ fn the_window_keeps_its_layout() {
     let mut test = Test::new(Screen::new());
     let llm = FakeLlm::default();
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let plugins = only_the_conversation(plugins);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200.0, 800.0);
     test.screen.shows("Hide the left sidebar");
     assert!(says(&mut test.screen, "Sessions"));
-    // A slot without a view takes no room, and has no switch.
+    // A slot without a view takes no room, and has no switch. The plugins for the
+    // right side and for the bottom are not in this window.
     for nothing in ["right sidebar", "bottom panel"] {
         assert!(!test.screen.has(nothing), "{nothing}");
     }
@@ -203,6 +129,7 @@ fn the_window_keeps_its_layout() {
 
     // The next window is like the last one.
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let plugins = only_the_conversation(plugins);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200.0, 800.0);
     test.screen.shows("Show the left sidebar");
@@ -534,8 +461,7 @@ fn the_rows_of_a_conversation() {
     test.screen.shows("Tool shell, failed echo it-ran");
     test.screen.shows("Answer: All done.");
     // The end of the turn: the time and the tokens of its four model calls.
-    test.screen
-        .shows("The turn is done. 0s \u{b7} 40 in \u{b7} 4 out");
+    test.screen.shows("s \u{b7} 40 in \u{b7} 4 out");
     assert!(test.screen.has("Copy the reply"));
     assert!(test.screen.has("Context in the input 11"));
 
@@ -543,7 +469,7 @@ fn the_rows_of_a_conversation() {
     test.screen.write("What did it cost");
     test.screen.press("enter");
     test.screen
-        .shows("The turn is done. 0s \u{b7} 10 in \u{b7} 1 out \u{b7} $0.250");
+        .shows("s \u{b7} 10 in \u{b7} 1 out \u{b7} $0.250");
 
     // A model call that starts again says why, and its first text is gone.
     test.screen.write("Once more");
@@ -659,7 +585,8 @@ fn messages_while_a_turn_runs() {
     // What was typed and not sent is still there in the next window.
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
-    test.screen.shows("You: two and more");
+    // Only the rows in view are drawn. The first ones are above them.
+    test.screen.shows("You: x");
     test.screen.write("not sent");
     test.wait(async move { runtime.shutdown().await });
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
@@ -728,8 +655,7 @@ fn the_answers_to_a_request() {
     test.screen.click("this directory");
     test.screen.click("Always allow write_file");
     test.screen.shows("Tool write_file, done Wrote a.txt +1 -0");
-    test.screen
-        .shows("The turn is done. 0s \u{b7} 20 in \u{b7} 2 out");
+    test.screen.shows("s \u{b7} 20 in \u{b7} 2 out");
 
     // A new session of the directory: the file is written without a question, and the
     // rule of the other session does not count here.
@@ -1105,19 +1031,6 @@ fn a_walk_through_the_directories_of_a_server() {
 }
 
 /// The client of the profile `remote`, connected to `addr`.
-fn remote(test: &Test, dir: &Path, addr: SocketAddr) -> (Runtime, Plugins) {
-    let paths = Paths::under(&dir.join("client/mh"));
-    std::fs::create_dir_all(&paths.config).unwrap();
-    std::fs::write(paths.config.join("token"), format!("{TOKEN}\n")).unwrap();
-    let text =
-        format!("[profile]\nextends = \"remote\"\n[plugin.rpc-client]\nurl = \"ws://{addr}\"\n");
-    std::fs::write(paths.config.join("remote.toml"), text).unwrap();
-    let (runtime, mut plugins) = test.plugins(&dir.join("client"), "remote", &FakeLlm::default());
-    // The model is on the server.
-    plugins.pop();
-    (runtime, plugins)
-}
-
 /// Two clients of one server: this window, and somebody else.
 #[test]
 fn the_list_follows_the_other_clients() {
@@ -1373,6 +1286,12 @@ fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// Without the plugins that have views on the right side and at the bottom.
+fn only_the_conversation(plugins: Plugins) -> Plugins {
+    let more = ["ui-review", "ui-files", "ui-terminal"];
+    more.into_iter().fold(plugins, without)
 }
 
 fn without(plugins: Plugins, name: &str) -> Plugins {

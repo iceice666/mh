@@ -67,7 +67,7 @@ pub enum Row {
         is_open: bool,
     },
     Session {
-        info: SessionInfo,
+        info: Box<SessionInfo>,
         /// How many sessions are above it.
         depth: usize,
         mark: Mark,
@@ -247,7 +247,8 @@ impl List {
         archived
     }
 
-    /// The rows of the list: the directories with their sessions, the newest first.
+    /// The rows of the list: the projects with their sessions, the newest first. A
+    /// session in a worktree is under the repository that the worktree is of.
     pub fn rows(&self, filter: Filter, query: &str, closed: &HashSet<PathBuf>) -> Vec<Row> {
         let query = query.trim().to_lowercase();
         let fits = |session: &SessionInfo, mark: Mark| {
@@ -257,7 +258,10 @@ impl List {
                 Filter::Running => matches!(mark, Mark::NeedsYou | Mark::Running),
             };
             let dir = session.cwd.to_string_lossy().to_lowercase();
-            let has_query = title(session).to_lowercase().contains(&query) || dir.contains(&query);
+            let project = session.project.to_string_lossy().to_lowercase();
+            let has_query = title(session).to_lowercase().contains(&query)
+                || dir.contains(&query)
+                || project.contains(&query);
             is_wanted && has_query
         };
         let mut tops: Vec<(&SessionInfo, Mark)> = Vec::new();
@@ -273,13 +277,13 @@ impl List {
         // The directory of the newest session comes first.
         let mut dirs: Vec<&PathBuf> = Vec::new();
         for (session, _) in &tops {
-            if !dirs.contains(&&session.cwd) {
-                dirs.push(&session.cwd);
+            if !dirs.contains(&&session.project) {
+                dirs.push(&session.project);
             }
         }
         let mut rows = Vec::new();
         for dir in dirs {
-            let of_dir = tops.iter().filter(|(session, _)| session.cwd == *dir);
+            let of_dir = tops.iter().filter(|(session, _)| session.project == *dir);
             let is_open = !closed.contains(dir);
             rows.push(Row::Group {
                 dir: dir.clone(),
@@ -292,7 +296,7 @@ impl List {
             }
             for (session, mark) in of_dir {
                 rows.push(Row::Session {
-                    info: (*session).clone(),
+                    info: Box::new((*session).clone()),
                     depth: 0,
                     mark: *mark,
                 });
@@ -309,7 +313,7 @@ impl List {
                         SessionState::Idle => Mark::None,
                     };
                     rows.push(Row::Session {
-                        info: child.clone(),
+                        info: Box::new(child.clone()),
                         depth: self.root(child).1,
                         mark,
                     });
@@ -333,6 +337,7 @@ mod tests {
             model: None,
             parent: None,
             cwd: "/work/app".into(),
+            project: "/work/app".into(),
             title: format!("{id}\n"),
             state: SessionState::Idle,
             last_seq: 1,
@@ -399,11 +404,30 @@ mod tests {
     }
 
     #[test]
+    fn a_session_in_a_worktree_is_under_its_repository() {
+        let mut list = List::default();
+        list.start();
+        let in_tree = SessionInfo {
+            cwd: "/trees/app-fix".into(),
+            ..session("in a worktree", 2)
+        };
+        for info in [session("in the repository", 1), in_tree] {
+            list.set(info);
+        }
+        list.end();
+        let expected = ["app (2)", "  in a worktree", "  in the repository"];
+        assert_eq!(lines(&list, Filter::All, ""), expected);
+        // The search finds it by the directory that it works in.
+        assert_eq!(lines(&list, Filter::All, "app-fix").len(), 2);
+    }
+
+    #[test]
     fn the_sessions_are_grouped_by_their_directory() {
         let mut list = List::default();
         list.start();
         let other = SessionInfo {
             cwd: "/work/site".into(),
+            project: "/work/site".into(),
             ..session("old in site", 1)
         };
         let archived = SessionInfo {

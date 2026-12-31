@@ -12,6 +12,13 @@ pub const BUILT_IN_PROFILES: &[(&str, &str)] = &[
     ("remote", include_str!("../../../profiles/remote.toml")),
 ];
 
+/// Where mh puts the worktrees that it makes: next to its data directory and not in
+/// it, so that the file tools can work there.
+pub fn worktrees(paths: &Paths) -> PathBuf {
+    let beside = paths.data.parent().unwrap_or(&paths.data);
+    beside.join("mh-worktrees")
+}
+
 /// What the constructors of the plugins can need.
 pub struct Host {
     pub paths: Paths,
@@ -133,6 +140,7 @@ impl Table {
         table.add("session-sqlite", |host| {
             session_sqlite::SessionSqlite::new(host.paths.data.clone())
         });
+        table.add("terminal-pty", |_| terminal_pty::TerminalPty::default());
         table.add("tool-fs", |host| {
             let own = host.paths.all().map(|dir| dir.to_path_buf());
             tool_fs::ToolFs::new(own.into())
@@ -140,6 +148,14 @@ impl Table {
         table.add("tool-shell", |_| tool_shell::ToolShell);
         table.add("tools-core", |host| {
             tools_core::ToolsCore::new(host.paths.data.clone())
+        });
+        table.add("workspace-git", |host| {
+            let own = host.paths.all().map(|dir| dir.to_path_buf());
+            workspace_git::WorkspaceGit::new(
+                host.paths.data.clone(),
+                worktrees(&host.paths),
+                own.into(),
+            )
         });
         table.add_window();
         table
@@ -155,6 +171,8 @@ impl Table {
             ))
         });
         self.add("ui-chat", |_| ui_chat::UiChat);
+        self.add("ui-files", |_| ui_files::UiFiles);
+        self.add("ui-review", |_| ui_review::UiReview);
         self.add("ui-sessions", |_| ui_sessions::UiSessions);
         self.add_with("ui-shell", |host, config| {
             config.parse::<NoSettings>()?;
@@ -168,12 +186,23 @@ impl Table {
             })
         });
         self.add("ui-status", |_| ui_status::UiStatus);
+        self.add("ui-terminal", |_| ui_terminal::UiTerminal);
     }
 
     /// `mh run` can still use a profile that names these.
     #[cfg(not(feature = "gui"))]
     fn add_window(&mut self) {
-        for name in ["ui-auth", "ui-chat", "ui-sessions", "ui-shell", "ui-status"] {
+        let names = [
+            "ui-auth",
+            "ui-chat",
+            "ui-files",
+            "ui-review",
+            "ui-sessions",
+            "ui-shell",
+            "ui-status",
+            "ui-terminal",
+        ];
+        for name in names {
             let make: Make = Box::new(|_, config| {
                 Err(config.error("this mh was built without the window (feature `gui`)"))
             });

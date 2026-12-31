@@ -25,6 +25,11 @@ pub struct Session {
     pub agent: AgentId,
     pub parent: Option<ParentTurn>,
     pub cwd: PathBuf,
+    /// The directory that the session counts to. It is `cwd` when nothing else was
+    /// said.
+    pub project: PathBuf,
+    /// What `SessionCreated` has.
+    first_project: Option<PathBuf>,
     cwd_is_default: bool,
     /// What `SessionCreated` has. `Data` has the values of now.
     first_model: Option<ModelId>,
@@ -127,6 +132,7 @@ impl Session {
             cwd_is_default,
             effort,
             mode,
+            project,
         } = created
         else {
             return None;
@@ -135,6 +141,8 @@ impl Session {
             id,
             agent,
             parent,
+            project: project.clone().unwrap_or_else(|| cwd.clone()),
+            first_project: project,
             cwd,
             cwd_is_default,
             first_model: model.clone(),
@@ -186,7 +194,16 @@ impl Session {
                 std::fs::canonicalize(&cwd).unwrap_or(cwd) == self.cwd
             }
         };
+        let same_project = match &opts.project {
+            None => self.first_project.is_none(),
+            Some(project) => {
+                let project = from_home(project);
+                let real = std::fs::canonicalize(&project).unwrap_or(project);
+                Some(&real) == self.first_project.as_ref()
+            }
+        };
         same_cwd
+            && same_project
             && self.agent == opts.agent
             && self.first_model == opts.model
             && self.first_effort == opts.effort

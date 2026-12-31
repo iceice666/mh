@@ -1,0 +1,19 @@
+[package]
+name = "contract-workspace"
+description = "Contract: the files and the git repository of a session, for the window."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+contract-session.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

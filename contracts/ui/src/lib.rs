@@ -278,9 +278,17 @@ pub trait UiShell: Send + Sync {
     fn set_prefs(&self, prefs: Prefs);
 
     /// What a plugin keeps about the window between two starts, in `window.json`. Each
-    /// plugin has one key.
+    /// plugin has one key. Each [`place`](Self::place) has its own state.
     fn state(&self, key: &str) -> Option<Value>;
     fn set_state(&self, key: &str, value: Value);
+
+    /// The machine whose sessions the window shows: the name of the server, or an empty
+    /// text for the agent in this process and for the server of the profile.
+    ///
+    /// When it changes, the session on the screen is `None`, and [`state`](Self::state)
+    /// gives what was kept for the new place. A plugin that keeps state reads it again
+    /// then, and writes nothing of the place of before.
+    fn place(&self) -> watch::Receiver<String>;
 
     /// Tells the user about a session. The window decides how: with a notification of
     /// the system when it is not in front, with one in the window when the user looks

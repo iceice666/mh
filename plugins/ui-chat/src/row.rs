@@ -27,6 +27,8 @@ const TAIL: usize = 6;
 pub enum RowEvent {
     Answer(ApprovalId, Answer),
     Show(SessionId),
+    /// The user wants to see what the turn changed.
+    Review,
     /// The row has another height now.
     Resized,
 }
@@ -47,6 +49,8 @@ pub struct Row {
     note: Option<(Entity<InputState>, Subscription)>,
     /// Gets the keys of a request: Enter allows it once, and Escape rejects it.
     focus: FocusHandle,
+    /// How many files the turn changed, for the row at its end.
+    changed: Option<usize>,
     /// The request should get the keys with the next frame.
     wants_keys: bool,
 }
@@ -73,10 +77,23 @@ impl Row {
             scope: RuleScope::Session,
             note: None,
             focus: cx.focus_handle(),
+            changed: None,
             wants_keys: false,
         };
         row.set(entry, cx);
         row
+    }
+
+    /// The row at the end of a turn.
+    pub fn is_footer(&self) -> bool {
+        matches!(self.entry, Entry::Footer(_))
+    }
+
+    /// The turn changed this many files.
+    pub fn set_changed(&mut self, files: usize, cx: &mut Context<Self>) {
+        self.changed = Some(files);
+        cx.emit(RowEvent::Resized);
+        cx.notify();
     }
 
     pub fn set(&mut self, entry: Entry, cx: &mut Context<Self>) {
@@ -449,11 +466,27 @@ impl Row {
             let color = if footer.is_error { danger } else { muted };
             div().text_color(color).child(problem)
         });
+        let review = self.changed.filter(|files| *files > 0).map(|files| {
+            let label = match files {
+                1 => "1 file changed".to_string(),
+                n => format!("{n} files changed"),
+            };
+            let show = cx.listener(|_, _, _, cx| cx.emit(RowEvent::Review));
+            let button = Button::new("review").ghost().xsmall();
+            let button = button.accessibility_label(format!("Review changes, {label}"));
+            button.label(label).on_click(show)
+        });
         v_flex()
             .text_xs()
             .text_color(muted)
             .children(problem)
-            .child(h_flex().gap_2().child(footer_line(footer)).children(copy))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(footer_line(footer))
+                    .children(review)
+                    .children(copy),
+            )
             .into_any_element()
     }
 }

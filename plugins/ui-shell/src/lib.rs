@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use contract_remote::LinkChanged;
 use contract_session::SessionId;
 use contract_ui::{
     Action, Alert, Command, Contribution, ContributionId, DataContribution, Insert, OnAction,
@@ -84,11 +85,38 @@ pub(crate) struct Shared {
     /// What is wrong with `window.toml`, for the user.
     pub problem: Option<String>,
     pub session: watch::Sender<Option<SessionId>>,
+    /// The server whose sessions the window shows. Empty for the first one.
+    place: watch::Sender<String>,
     inserts: broadcast::Sender<(Option<SessionId>, Insert)>,
     pub notifier: Arc<dyn Notifier>,
 }
 
 impl Shared {
+    /// The key of a plugin for the place of now. The first place has the plain keys,
+    /// so that a window without a server and a window for one server keep the same.
+    fn placed(&self, key: &str) -> String {
+        match self.place.borrow().as_str() {
+            "" => key.to_string(),
+            place => format!("{key}@{place}"),
+        }
+    }
+
+    /// The window shows another server from now on.
+    fn move_to(&self, place: &str) {
+        let is_new = self.place.send_if_modified(|now| {
+            let is_new = now != place;
+            if is_new {
+                *now = place.to_string();
+            }
+            is_new
+        });
+        // The session on the screen belongs to the server of before. Not through
+        // `show_session`: that would write it into the state of the new place.
+        if is_new {
+            self.session.send_replace(None);
+        }
+    }
+
     pub fn state(&self, key: &str) -> Option<Value> {
         lock(&self.state).get(key).cloned()
     }
@@ -173,6 +201,7 @@ impl Plugin for UiShellPlugin {
             prefs: watch::Sender::new(prefs),
             problem,
             session: watch::Sender::new(last),
+            place: watch::Sender::new(String::new()),
             inserts: broadcast::Sender::new(INSERTS),
             notifier: self.notifier.clone(),
         });
@@ -184,6 +213,17 @@ impl Plugin for UiShellPlugin {
             }
         })?;
         ctx.spawn(keep_state(shared.clone()))?;
+        // `rpc-client` waits for this handler before it connects to another server. So
+        // nothing of the new server arrives while the state is the one of before.
+        let moved = shared.clone();
+        ctx.on::<LinkChanged>(move |change: Arc<LinkChanged>| {
+            let place = match change.connection.is_default() {
+                true => "",
+                false => change.connection.0.as_str(),
+            };
+            moved.move_to(place);
+            async { Ok(()) }
+        })?;
 
         let (invoke, invoked) = mpsc::unbounded_channel();
         let (released, is_released) = oneshot::channel();
@@ -412,7 +452,7 @@ impl UiShell for Host {
 
     fn show_session(&self, session: Option<SessionId>) {
         let id = serde_json::to_value(&session).unwrap_or_default();
-        self.shared.set_state(SESSION, id);
+        self.shared.set_state(&self.shared.placed(SESSION), id);
         self.shared.session.send_replace(session);
     }
 
@@ -441,11 +481,15 @@ impl UiShell for Host {
     }
 
     fn state(&self, key: &str) -> Option<Value> {
-        self.shared.state(key)
+        self.shared.state(&self.shared.placed(key))
     }
 
     fn set_state(&self, key: &str, value: Value) {
-        self.shared.set_state(key, value);
+        self.shared.set_state(&self.shared.placed(key), value);
+    }
+
+    fn place(&self) -> watch::Receiver<String> {
+        self.shared.place.subscribe()
     }
 
     fn alert(&self, alert: Alert) {

@@ -6,6 +6,9 @@ plugins = [
     "ui-sessions",
     "ui-status",
     "ui-auth",
+    "ui-review",
+    "ui-files",
+    "ui-terminal",
 ]
 
 [plugin.rpc-client]

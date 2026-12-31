@@ -1,0 +1,32 @@
+[package]
+name = "workspace-git"
+description = "Plugin: the files, the git repository and the snapshots of a session, for the window."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+contract-agent.workspace = true
+contract-session.workspace = true
+contract-tools.workspace = true
+contract-workspace.workspace = true
+fs-confine.workspace = true
+futures-util.workspace = true
+mh-core.workspace = true
+notify.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

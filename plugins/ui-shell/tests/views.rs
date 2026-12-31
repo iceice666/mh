@@ -118,6 +118,9 @@ fn views_come_and_go_in_each_slot() {
         all.iter().map(|(name, _)| *name).collect::<Vec<_>>()
     };
     let all: Vec<_> = slots.iter().map(|(name, _)| *name).collect();
+    // The panel at the bottom has a view, so it has a switch. It starts closed.
+    screen.click("Show the bottom panel");
+    screen.shows("Hide the bottom panel");
     assert_eq!(shown(&mut screen), all);
     for (name, _) in slots {
         let of = runtime.clone();

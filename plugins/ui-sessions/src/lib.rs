@@ -5,17 +5,20 @@ mod list;
 mod views;
 
 use contract_agent::AgentService;
+use contract_remote::ConnectionsWatch;
 use contract_ui::{Action, Command, DataContribution, Slot, UiShell};
 use mh_core::{Manifest, Plugin, async_trait};
 use tokio::sync::mpsc;
 use ui_native_api::{ViewFactory, ViewHost, ViewInfo, follow};
 
-use crate::views::{Archived, Sessions, Title};
+use crate::views::{Archived, Calls, Sessions, Title};
 
 /// The name of the list, for `reveal`.
 const LIST: &str = "sessions";
 /// The settings page with the archived sessions.
 const ARCHIVED: &str = "settings.archived";
+/// The settings page with the servers, which `ui-status` has.
+const SERVERS: &str = "settings.connections";
 
 pub struct UiSessions;
 
@@ -41,11 +44,21 @@ impl Plugin for UiSessions {
             })
         };
 
+        // Only a client of a server gets an answer: `rpc-client` starts before this
+        // plugin, which requires its Service. Without one there is nothing to switch.
+        let (answer, mut answers) = mpsc::unbounded_channel();
+        ctx.emit(ConnectionsWatch { answer }).await;
+        let servers = answers.try_recv().ok();
+
         let (search, searches) = mpsc::unbounded_channel();
         let items = watch();
-        let (plugin, for_view, to) = (ctx.clone(), agent.clone(), shell.clone());
+        let calls = Calls {
+            plugin: ctx.clone(),
+            agent: agent.clone(),
+            shell: shell.clone(),
+        };
         let list = ViewFactory::new(move |window, cx| {
-            Sessions::new(plugin, for_view, to, items, searches, window, cx)
+            Sessions::new(calls, servers, items, searches, window, cx)
         });
         views.add_view(
             &ctx,

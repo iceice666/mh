@@ -1,6 +1,5 @@
 //! Tools for the files in the working directory of a session.
 
-mod confine;
 mod tools;
 
 use std::path::PathBuf;
@@ -10,7 +9,7 @@ use anyhow::Context as _;
 use contract_tools::ToolRegistry;
 use mh_core::{Context, Manifest, Plugin, async_trait};
 
-use crate::confine::Confine;
+use fs_confine::Confine;
 
 pub struct ToolFs {
     denied: Vec<PathBuf>,

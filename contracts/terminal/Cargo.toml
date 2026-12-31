@@ -1,0 +1,20 @@
+[package]
+name = "contract-terminal"
+description = "Contract: the terminals of the user on the machine of the agent."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+contract-session.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

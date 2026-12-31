@@ -14,7 +14,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 use contract_agent::AgentService;
 use contract_auth::AuthService;
+use contract_terminal::TerminalService;
 use contract_ui::UiFeed;
+use contract_workspace::WorkspaceService;
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use mh_profile::{ConfigError, PluginConfig};
 use rpc_protocol::TokenFile;
@@ -52,6 +54,11 @@ enum Export {
     Auth,
     #[serde(rename = "ui.feed")]
     Ui,
+    #[serde(rename = "workspace.service")]
+    Workspace,
+    /// This gives a shell to everybody who can connect.
+    #[serde(rename = "terminal.service")]
+    Terminal,
 }
 
 pub struct RpcServer {
@@ -93,6 +100,12 @@ impl Plugin for RpcServer {
         if self.exports(Export::Ui) {
             manifest = manifest.requires::<dyn UiFeed>();
         }
+        if self.exports(Export::Workspace) {
+            manifest = manifest.requires::<dyn WorkspaceService>();
+        }
+        if self.exports(Export::Terminal) {
+            manifest = manifest.requires::<dyn TerminalService>();
+        }
         manifest
     }
 
@@ -113,6 +126,14 @@ impl Plugin for RpcServer {
             },
             ui: match self.exports(Export::Ui) {
                 true => Some(ctx.require::<dyn UiFeed>()?),
+                false => None,
+            },
+            workspace: match self.exports(Export::Workspace) {
+                true => Some(ctx.require::<dyn WorkspaceService>()?),
+                false => None,
+            },
+            terminal: match self.exports(Export::Terminal) {
+                true => Some(ctx.require::<dyn TerminalService>()?),
                 false => None,
             },
             token: Sha256::digest(token.expose()).into(),
@@ -161,7 +182,8 @@ mod tests {
     #[test]
     fn unknown_settings_are_refused() {
         PluginConfig::assert_no_unknown_fields::<Settings>(
-            "bind = \"[::1]:1\"\ntoken_file = \"t\"\nexport = [\"agent.service\"]\n\
+            "bind = \"[::1]:1\"\ntoken_file = \"t\"\n\
+             export = [\"agent.service\", \"workspace.service\", \"terminal.service\"]\n\
              allow_remote_credential_import = true",
         );
     }

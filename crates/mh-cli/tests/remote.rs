@@ -3,7 +3,7 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,11 +17,15 @@ use contract_agent::{
 use contract_auth::{
     AuthError, AuthService, CredentialRecord, Credentials, HostId, ProviderId, Secret, Tokens,
 };
-use contract_remote::{LinkChanged, LinkWatch};
+use contract_remote::{
+    Connection, ConnectionName, Connections, ConnectionsError, ConnectionsWatch, LinkChanged,
+    LinkState, LinkWatch,
+};
 use contract_ui::{Action, Command, DataContribution, StatusItem, UiError, UiFeed, UiRegistry};
 use futures_util::{SinkExt as _, StreamExt as _};
 use mh_cli::launch;
 use mh_core::{Manifest, Runtime};
+use mh_profile::Paths;
 use rpc_protocol::{MAX_MESSAGE, SERVICES_HEADER, VERSION, VERSION_HEADER};
 use serde_json::{Value, json};
 use siwc::{Endpoints, Siwc, now};
@@ -37,7 +41,13 @@ struct Client {
     agent: Arc<dyn AgentService>,
     auth: Arc<dyn AuthService>,
     ui: Arc<dyn UiFeed>,
-    changes: Arc<Mutex<Vec<LinkChanged>>>,
+    changes: Arc<Mutex<Vec<LinkState>>>,
+    connections: Arc<dyn Connections>,
+    /// The config directory.
+    config: PathBuf,
+    /// What happened, in its order: the changes of the link with the name of the
+    /// server, and what a test adds.
+    order: Arc<Mutex<Vec<String>>>,
 }
 
 impl Client {
@@ -47,13 +57,30 @@ impl Client {
         );
         let mut plugins = plugins(&dir.join("client"), &text);
         let changes = Arc::new(Mutex::new(Vec::new()));
-        let seen = changes.clone();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (seen, happened) = (changes.clone(), order.clone());
         plugins.push(plugin(Manifest::new("listener"), move |ctx| {
-            let seen = seen.clone();
+            let (seen, happened) = (seen.clone(), happened.clone());
             async move {
                 ctx.on::<LinkChanged>(move |change: Arc<LinkChanged>| {
-                    seen.lock().unwrap().push((*change).clone());
-                    async { Ok(()) }
+                    let (seen, happened) = (seen.clone(), happened.clone());
+                    async move {
+                        let (kind, is_switch) = match &change.state {
+                            LinkState::Connected => ("up", false),
+                            LinkState::Reconnecting { error, .. } => {
+                                ("down", error.contains("switches"))
+                            }
+                            LinkState::Incompatible { .. } => ("unusable", false),
+                        };
+                        // A slow handler: the client has to wait for it.
+                        if is_switch {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        let line = format!("{} {kind}", change.connection);
+                        happened.lock().unwrap().push(line);
+                        seen.lock().unwrap().push(change.state.clone());
+                        Ok(())
+                    }
                 })?;
                 Ok(())
             }
@@ -67,36 +94,49 @@ impl Client {
         plugins.push(plugin(manifest, move |ctx| {
             let cell = cell.clone();
             async move {
+                let (answer, mut answers) = mpsc::unbounded_channel();
+                ctx.emit(ConnectionsWatch { answer }).await;
                 *cell.lock().unwrap() = Some((
                     ctx.require::<dyn AgentService>()?,
                     ctx.require::<dyn AuthService>()?,
                     ctx.require::<dyn UiFeed>()?,
+                    answers.try_recv().expect("the client has connections"),
                 ));
                 Ok(())
             }
         }));
         let runtime = launch(Runtime::new(), plugins).await.unwrap();
-        let (agent, auth, ui) = services.lock().unwrap().take().unwrap();
+        let (agent, auth, ui, connections) = services.lock().unwrap().take().unwrap();
         Self {
             runtime,
             agent,
             auth,
             ui,
             changes,
+            connections,
+            config: Paths::under(&dir.join("client")).config,
+            order,
         }
     }
 
-    async fn until(&self, what: impl Fn(&[LinkChanged]) -> bool) {
+    async fn until(&self, what: impl Fn(&[LinkState]) -> bool) {
         until(|| what(&self.changes.lock().unwrap())).await;
     }
 
     async fn until_down(&self) {
-        self.until(|all| matches!(all.last(), Some(LinkChanged::Reconnecting { .. })))
+        self.until(|all| matches!(all.last(), Some(LinkState::Reconnecting { .. })))
             .await;
     }
 
+    /// Waits for a connection to this server, after the first `from` things that
+    /// happened.
+    async fn until_at(&self, name: &str, from: usize) {
+        let wanted = format!("{name} up");
+        until(|| self.order.lock().unwrap()[from..].contains(&wanted)).await;
+    }
+
     async fn until_up(&self) {
-        self.until(|all| all.last() == Some(&LinkChanged::Connected))
+        self.until(|all| all.last() == Some(&LinkState::Connected))
             .await;
     }
 
@@ -251,7 +291,7 @@ async fn a_cut_in_a_turn() {
     assert!(
         matches!(
             last[..],
-            [LinkChanged::Reconnecting { .. }, LinkChanged::Connected]
+            [LinkState::Reconnecting { .. }, LinkState::Connected]
         ),
         "{changes:?}"
     );
@@ -559,6 +599,154 @@ async fn a_server_with_another_version() {
     client.runtime.shutdown().await;
 }
 
+/// The sessions of the list, for a subscriber that only adds and removes.
+fn listed(items: &[SessionListItem]) -> Vec<SessionId> {
+    let mut now = Vec::new();
+    for item in items {
+        match item {
+            SessionListItem::Session(info) if !now.contains(&info.id) => now.push(info.id.clone()),
+            SessionListItem::Session(_) | SessionListItem::SnapshotEnd => {}
+            SessionListItem::Removed(id) => now.retain(|other| other != id),
+        }
+    }
+    now
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_to_another_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = FakeLlm::default();
+    let (slow, parts) = mpsc::unbounded_channel();
+    llm.push([Step::Slow(parts)]);
+    let home = free_addr();
+    let here = app(
+        dir.path(),
+        llm,
+        rpc_server(dir.path(), home, "agent.service"),
+    )
+    .await;
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let llm = FakeLlm::default();
+    llm.push([Step::Reply(vec![text("from far")])]);
+    let far = free_addr();
+    let there = app(&other, llm, rpc_server(&other, far, "agent.service")).await;
+    let client = Client::start(dir.path(), home).await;
+    let agent = &client.agent;
+
+    // The list of the sessions, as it arrives.
+    let mut list = agent.watch_sessions().await.unwrap();
+    let items: Arc<Mutex<Vec<SessionListItem>>> = Arc::default();
+    let (seen, happened) = (items.clone(), client.order.clone());
+    tokio::spawn(async move {
+        while let Some(item) = list.next().await {
+            seen.lock().unwrap().push(item);
+            happened.lock().unwrap().push("list".to_string());
+        }
+    });
+    let shown = || listed(&items.lock().unwrap());
+
+    // A turn runs on the first server.
+    let first = agent.create_session(opts(), key("a")).await.unwrap();
+    let watch = client.watch(&first).await;
+    let mut events = agent.subscribe(first.clone(), None).await.unwrap();
+    let turn = agent
+        .prompt_now(first.clone(), input("one"), key("one"))
+        .await
+        .unwrap();
+    slow.send("a ".to_string()).unwrap();
+    watch.until(|all| live_text(all) == "a ").await;
+    until(|| shown() == [first.clone()]).await;
+
+    // The user adds a second server. Its token is another file.
+    let office = ConnectionName::new("office");
+    let connection = Connection {
+        name: office.clone(),
+        url: format!("ws://{far}"),
+        token_file: "office.token".into(),
+    };
+    client.connections.add(connection).unwrap();
+    let no_token = client.connections.switch(office.clone()).await;
+    assert!(
+        matches!(no_token, Err(ConnectionsError::Invalid(_))),
+        "{no_token:?}"
+    );
+    agent
+        .list_agents()
+        .await
+        .expect("the connection of before stays");
+    std::fs::write(client.config.join("office.token"), TOKEN).unwrap();
+    let mut current = client.connections.current();
+    assert!(current.borrow_and_update().is_default());
+
+    let before = client.order.lock().unwrap().len();
+    client.connections.switch(office.clone()).await.unwrap();
+    assert_eq!(*current.borrow_and_update(), office);
+    client.until_at("office", before).await;
+    // The list is the one of the other server, which has no session yet.
+    until(|| shown().is_empty()).await;
+    assert!(
+        agent
+            .list_sessions(None, 10)
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    // The subscription to the session of the server of before ends.
+    soon(async { while events.next().await.is_some() {} }).await;
+    let unknown = agent.subscribe(first.clone(), None).await.err();
+    assert!(
+        matches!(unknown, Some(AgentError::NotFound(_))),
+        "{unknown:?}"
+    );
+    // Everybody heard of the switch before something of the new server arrived.
+    let order = client.order.lock().unwrap()[before..].to_vec();
+    assert_eq!(order[..2], ["office down", "office up"], "{order:?}");
+
+    // The other server works, and the turn on the first one goes on meanwhile.
+    let second = agent.create_session(opts(), key("b")).await.unwrap();
+    let far_turn = agent
+        .prompt_now(second.clone(), input("two"), key("two"))
+        .await
+        .unwrap();
+    there.ended(&second, &far_turn).await;
+    until(|| shown() == [second.clone()]).await;
+    slow.send("b".to_string()).unwrap();
+    drop(slow);
+    here.ended(&first, &turn).await;
+
+    // Back on the first server: the conversation is whole, and nothing is there two
+    // times.
+    let before = client.order.lock().unwrap().len();
+    client
+        .connections
+        .switch(ConnectionName::default())
+        .await
+        .unwrap();
+    client.until_at("default", before).await;
+    until(|| shown() == [first.clone()]).await;
+    let back = client.watch(&first).await;
+    back.until_turns_ended(1).await;
+    assert_eq!(back.durable(), log(&here, &first).await);
+    let reply = back
+        .durable()
+        .into_iter()
+        .find_map(|(_, event)| match event {
+            SessionEvent::AssistantMessage { content, .. } => Some(format!("{content:?}")),
+            _ => None,
+        });
+    assert!(reply.is_some_and(|reply| reply.contains("a b")));
+    assert_eq!(
+        log(&there, &second).await.len(),
+        there.log(&second).await.len()
+    );
+
+    client.runtime.shutdown().await;
+    here.stop().await;
+    there.stop().await;
+}
+
 fn openai() -> ProviderId {
     ProviderId::new("openai")
 }
@@ -819,11 +1007,11 @@ async fn the_state_of_the_link_for_a_late_plugin() {
     }));
     let client = launch(Runtime::new(), plugins).await.unwrap();
     let mut state = soon(answers.recv()).await.unwrap();
-    let is_down = |state: &LinkChanged| matches!(state, LinkChanged::Reconnecting { .. });
+    let is_down = |link: &LinkChanged| matches!(link.state, LinkState::Reconnecting { .. });
     soon(state.wait_for(is_down)).await.unwrap();
     let server = rpc_server(dir.path(), addr, "agent.service");
     let app = app(dir.path(), FakeLlm::default(), server).await;
-    soon(state.wait_for(|state| *state == LinkChanged::Connected))
+    soon(state.wait_for(|link| link.state == LinkState::Connected))
         .await
         .unwrap();
     client.shutdown().await;

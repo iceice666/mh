@@ -5,6 +5,7 @@ use contract_agent::{
     AgentError, AgentId, AgentService, Answer, ApprovalId, Effort, Mode, ModelId, Prompted,
     RequestKey, SessionId, SessionOpts, UserInput, WhenBusy,
 };
+use contract_workspace::{WorkspaceError, WorkspaceService};
 use uuid::Uuid;
 
 /// Before an answer is sent again.
@@ -22,6 +23,8 @@ pub struct Prompt {
     /// What happens when the session runs a turn.
     pub busy: WhenBusy,
     session_key: RequestKey,
+    /// For the worktree of a new session.
+    tree_key: RequestKey,
     pub key: RequestKey,
 }
 
@@ -33,6 +36,9 @@ pub struct Start {
     pub mode: Mode,
     /// The working directory.
     pub cwd: Option<PathBuf>,
+    /// The session works in a new worktree of this repository, with a new branch
+    /// that starts from this one. The repository takes the place of `cwd`.
+    pub worktree: Option<(PathBuf, String)>,
 }
 
 fn new_key() -> RequestKey {
@@ -47,6 +53,7 @@ impl Prompt {
             text,
             busy,
             session_key: new_key(),
+            tree_key: new_key(),
             key: new_key(),
         }
     }
@@ -61,15 +68,28 @@ impl Prompt {
     pub async fn send(
         self,
         agent: &dyn AgentService,
+        files: &dyn WorkspaceService,
     ) -> (Option<SessionId>, Result<Prompted, AgentError>) {
         let session = match self.session {
             Some(session) => session,
             None => {
+                // The session is listed under the repository, and shares its rules.
+                let (cwd, project) = match self.start.worktree {
+                    None => (self.start.cwd, None),
+                    Some((repo, base)) => {
+                        let made = files.create_worktree(repo.clone(), base, self.tree_key);
+                        match made.await {
+                            Ok(tree) => (Some(tree.path), Some(repo)),
+                            Err(error) => return (None, Err(no_worktree(error))),
+                        }
+                    }
+                };
                 let opts = SessionOpts {
                     model: self.start.model,
                     effort: self.start.effort,
                     mode: self.start.mode,
-                    cwd: self.start.cwd,
+                    cwd,
+                    project,
                     ..SessionOpts::new(AgentId::new("default"))
                 };
                 match agent.create_session(opts, self.session_key).await {
@@ -81,6 +101,14 @@ impl Prompt {
         let input = UserInput { text: self.text };
         let sent = agent.prompt(session.clone(), input, self.key, self.busy);
         (Some(session), sent.await)
+    }
+}
+
+/// A lost connection stays one, so that the same prompt can be sent again.
+fn no_worktree(error: WorkspaceError) -> AgentError {
+    match error {
+        WorkspaceError::Transport(why) => AgentError::Transport(why),
+        error => AgentError::Refused(format!("there is no worktree for the session: {error}")),
     }
 }
 

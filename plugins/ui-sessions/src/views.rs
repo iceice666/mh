@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use contract_agent::{
     AgentError, AgentService, SessionId, SessionInfo, SessionListItem, Timestamp,
 };
+use contract_remote::{ConnectionName, Connections};
 use contract_ui::{Alert, AlertKind, UiShell};
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
@@ -19,11 +20,11 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use ui_native_api::{Followed, on_runtime};
 
-use crate::ARCHIVED;
 use crate::list::{self, Filter, List, Mark, Row, Seen};
+use crate::{ARCHIVED, SERVERS};
 
 pub type Items = mpsc::Receiver<Followed<SessionListItem, AgentError>>;
 
@@ -37,6 +38,12 @@ struct Kept {
     seen: HashMap<SessionId, Seen>,
     /// The directories whose sessions are hidden.
     closed: Vec<PathBuf>,
+}
+
+fn kept(shell: &Arc<dyn UiShell>) -> Kept {
+    let kept = shell.state(STATE);
+    kept.and_then(|kept| serde_json::from_value(kept).ok())
+        .unwrap_or_default()
 }
 
 fn now() -> Timestamp {
@@ -67,6 +74,20 @@ fn read<V: 'static>(
     })
 }
 
+/// Makes the rows again when the value changes.
+fn on_change<T: Send + Sync + 'static>(
+    mut value: watch::Receiver<T>,
+    cx: &mut Context<Sessions>,
+) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        while value.changed().await.is_ok() {
+            if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                return;
+            }
+        }
+    })
+}
+
 /// Follows the session that the user looks at.
 fn follow_current<V: 'static>(
     shell: &Arc<dyn UiShell>,
@@ -87,10 +108,10 @@ fn follow_current<V: 'static>(
 
 /// What the three views do with a session.
 #[derive(Clone)]
-struct Calls {
-    plugin: mh_core::Context,
-    agent: Arc<dyn AgentService>,
-    shell: Arc<dyn UiShell>,
+pub struct Calls {
+    pub plugin: mh_core::Context,
+    pub agent: Arc<dyn AgentService>,
+    pub shell: Arc<dyn UiShell>,
 }
 
 impl Calls {
@@ -179,24 +200,28 @@ pub struct Sessions {
     renaming: Option<Renaming>,
     /// The session that the user is asked about once more.
     deleting: Option<SessionId>,
-    _tasks: [Task<()>; 3],
+    /// The servers that the client knows. `None` when the agent is in this process.
+    servers: Option<Arc<dyn Connections>>,
+    /// The place that the list and what it keeps belong to.
+    place: String,
+    placed: watch::Receiver<String>,
+    _tasks: [Task<()>; 5],
     _on_search: Subscription,
 }
 
 impl Sessions {
     pub fn new(
-        plugin: mh_core::Context,
-        agent: Arc<dyn AgentService>,
-        shell: Arc<dyn UiShell>,
+        calls: Calls,
+        servers: Option<Arc<dyn Connections>>,
         items: Items,
         mut searches: mpsc::UnboundedReceiver<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let kept = shell.state(STATE);
-        let kept: Kept = kept
-            .and_then(|kept| serde_json::from_value(kept).ok())
-            .unwrap_or_default();
+        let shell = calls.shell.clone();
+        let placed = shell.place();
+        let place = placed.borrow().clone();
+        let kept = kept(&shell);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let on_search = cx.subscribe(&search, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -220,13 +245,14 @@ impl Sessions {
                 this.refresh(cx);
             }),
             focus,
+            on_change(shell.place(), cx),
+            match &servers {
+                Some(servers) => on_change(servers.current(), cx),
+                None => Task::ready(()),
+            },
         ];
         Self {
-            calls: Calls {
-                plugin,
-                agent,
-                shell,
-            },
+            calls,
             list: {
                 let mut list = List::default();
                 list.seen = kept.seen;
@@ -240,12 +266,78 @@ impl Sessions {
             closed: kept.closed.into_iter().collect(),
             renaming: None,
             deleting: None,
+            servers,
+            place,
+            placed,
             _tasks: tasks,
             _on_search: on_search,
         }
     }
 
+    /// The window shows another server: the list starts again, with what was kept for
+    /// that server. Before anything else is read or written, so that nothing of one
+    /// server gets to the other.
+    fn follow_place(&mut self) {
+        let place = self.placed.borrow().clone();
+        if place == self.place {
+            return;
+        }
+        self.place = place;
+        let kept = kept(&self.calls.shell);
+        self.list = List::default();
+        self.list.seen = kept.seen;
+        self.closed = kept.closed.into_iter().collect();
+        (self.renaming, self.deleting, self.error) = (None, None, None);
+    }
+
+    fn switch(&mut self, name: ConnectionName, cx: &mut Context<Self>) {
+        let Some(servers) = self.servers.clone() else {
+            return;
+        };
+        let switched = on_runtime(
+            &self.calls.plugin,
+            async move { servers.switch(name).await },
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(error)) = switched.await {
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    this.error = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The server of now. A click lists the others.
+    fn server(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let servers = self.servers.clone()?;
+        let current = servers.current().borrow().clone();
+        let button = Button::new("server")
+            .label(format!("Server: {current}"))
+            .ghost()
+            .small()
+            .accessibility_label(format!("Server {current}, switch"));
+        let (list, to) = (cx.weak_entity(), self.calls.shell.clone());
+        let menu = button.dropdown_menu(move |mut menu, _, _| {
+            for server in servers.list() {
+                let (list, name) = (list.clone(), server.name.clone());
+                let item = PopupMenuItem::new(name.to_string()).checked(name == current);
+                menu = menu.item(item.on_click(move |_, _, cx| {
+                    let name = name.clone();
+                    let _ = list.update(cx, |list, cx| list.switch(name, cx));
+                }));
+            }
+            let to = to.clone();
+            let manage = PopupMenuItem::new("Add or remove servers");
+            menu.separator()
+                .item(manage.on_click(move |_, _, _| to.reveal(SERVERS)))
+        });
+        Some(menu.into_any_element())
+    }
+
     fn apply(&mut self, item: Followed<SessionListItem, AgentError>, _: &mut Context<Self>) {
+        self.follow_place();
         match item {
             Followed::Start => {
                 self.error = None;
@@ -292,6 +384,7 @@ impl Sessions {
 
     /// Makes the rows again, and keeps what the next window needs.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.follow_place();
         if let Some(current) = self.current.clone() {
             self.list.look(&current);
         }
@@ -478,9 +571,15 @@ impl Sessions {
             Mark::None => theme.transparent,
         };
         let muted = theme.muted_foreground;
-        let name = match mark.text() {
-            Some(mark) => format!("{title}, {mark}"),
+        // A session in a worktree is under its repository, so the row says where it is.
+        let tree = (info.cwd != info.project).then(|| list::dir_title(&info.cwd));
+        let name = match &tree {
+            Some(tree) => format!("{title}, in the worktree {tree}"),
             None => title.clone(),
+        };
+        let name = match mark.text() {
+            Some(mark) => format!("{name}, {mark}"),
+            None => name,
         };
         let id = info.id.clone();
         let show = cx.listener(move |this: &mut Self, _, _, _| {
@@ -501,6 +600,10 @@ impl Sessions {
                     .gap_2()
                     .child(div().size_2().flex_none().rounded_full().bg(color))
                     .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .children(tree.map(|tree| {
+                        let label = div().flex_none().max_w_24().truncate();
+                        label.text_xs().text_color(muted).child(tree)
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -604,6 +707,7 @@ impl Render for Sessions {
             .children(nothing)
             .child(list.flex_1().min_h_0())
             .children(archived)
+            .children(self.server(cx))
     }
 }
 

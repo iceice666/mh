@@ -110,3 +110,50 @@ pub mod ui {
         "ui.feed.invoke" Invoke { id: ContributionId, action: Action } -> Option<String>;
     }
 }
+
+pub mod workspace {
+    //! `WorkspaceService`.
+
+    use std::path::PathBuf;
+
+    use contract_workspace::{
+        Branch, Change, CommitId, FileDiff, FileText, Listing, RepoStatus, RequestKey, Revert,
+        Scope, SessionId, WORKSPACE_SERVICE, WorkspaceError, WorkspaceService, Worktree,
+    };
+
+    crate::remote_service! { WORKSPACE_SERVICE, WorkspaceService, WorkspaceError;
+        call "workspace.service.list" List => list(session: SessionId, dir: PathBuf) -> Listing;
+        call "workspace.service.read" Read => read(session: SessionId, path: PathBuf) -> FileText;
+        call "workspace.service.find" Find => find(session: SessionId, query: String, limit: u32) -> Vec<PathBuf>;
+        call "workspace.service.status" Status => status(session: SessionId) -> Option<RepoStatus>;
+        call "workspace.service.changes" Changes => changes(session: SessionId, scope: Scope) -> Vec<Change>;
+        call "workspace.service.diff" Diff => diff(session: SessionId, scope: Scope, path: PathBuf) -> FileDiff;
+        call "workspace.service.revert" RevertChanges => revert(session: SessionId, what: Revert) -> ();
+        call "workspace.service.commit" Commit => commit(session: SessionId, message: String, paths: Vec<PathBuf>) -> CommitId;
+        call "workspace.service.branches" Branches => branches(repo: PathBuf) -> Vec<Branch>;
+        call "workspace.service.create_worktree" CreateWorktree => create_worktree(repo: PathBuf, base: String, key: RequestKey) -> Worktree;
+        call "workspace.service.list_worktrees" ListWorktrees => list_worktrees() -> Vec<Worktree>;
+        call "workspace.service.remove_worktree" RemoveWorktree => remove_worktree(path: PathBuf, force: bool) -> ();
+        stream "workspace.service.watch" Watch => watch(session: SessionId) -> ();
+    }
+}
+
+pub mod terminal {
+    //! `TerminalService`.
+
+    use std::path::PathBuf;
+
+    use contract_terminal::{
+        Bytes, RequestKey, TERMINAL_SERVICE, TermItem, TermSize, TerminalError, TerminalId,
+        TerminalInfo, TerminalService,
+    };
+
+    crate::remote_service! { TERMINAL_SERVICE, TerminalService, TerminalError;
+        call "terminal.service.open" Open => open(cwd: PathBuf, size: TermSize, key: RequestKey) -> TerminalId;
+        call "terminal.service.list" List => list() -> Vec<TerminalInfo>;
+        call "terminal.service.write" Write => write(terminal: TerminalId, data: Bytes) -> ();
+        call "terminal.service.resize" Resize => resize(terminal: TerminalId, size: TermSize) -> ();
+        call "terminal.service.close" Close => close(terminal: TerminalId) -> ();
+        stream "terminal.service.subscribe" Subscribe => subscribe(terminal: TerminalId) -> TermItem;
+    }
+}

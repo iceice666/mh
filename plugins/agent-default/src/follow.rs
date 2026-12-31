@@ -238,14 +238,17 @@ struct List {
     service: Arc<Service>,
     changes: broadcast::Receiver<SessionId>,
     ready: VecDeque<SessionListItem>,
+    /// The sessions that the subscriber has.
+    known: HashSet<SessionId>,
 }
 
 /// All sessions, then every change.
 pub fn sessions(service: Arc<Service>) -> SessionListStream {
     let list = List {
         changes: service.changes.subscribe(),
-        ready: snapshot(&service),
+        ready: snapshot(&service, &HashSet::new()),
         service,
+        known: HashSet::new(),
     };
     stream::unfold(list, |mut list| async move {
         let item = list.next().await?;
@@ -254,18 +257,30 @@ pub fn sessions(service: Arc<Service>) -> SessionListStream {
     .boxed()
 }
 
-fn snapshot(service: &Service) -> VecDeque<SessionListItem> {
-    let all = service.sessions();
-    let sessions = all
-        .iter()
-        .map(|session| SessionListItem::Session(service.info(session)));
-    sessions.chain([SessionListItem::SnapshotEnd]).collect()
+/// A snapshot has no mark at its start, so the subscriber cannot know which of its
+/// sessions a later one does not have. `known` are those sessions: the ones that are
+/// gone come first.
+fn snapshot(service: &Service, known: &HashSet<SessionId>) -> VecDeque<SessionListItem> {
+    let all: Vec<_> = service.sessions().iter().map(|s| service.info(s)).collect();
+    let is_gone = |id: &&SessionId| !all.iter().any(|session| session.id == **id);
+    let gone = known.iter().filter(is_gone).cloned();
+    let gone: Vec<_> = gone.map(SessionListItem::Removed).collect();
+    let sessions = all.into_iter().map(SessionListItem::Session);
+    let items = gone.into_iter().chain(sessions);
+    items.chain([SessionListItem::SnapshotEnd]).collect()
 }
 
 impl List {
     async fn next(&mut self) -> Option<SessionListItem> {
         loop {
             if let Some(item) = self.ready.pop_front() {
+                match &item {
+                    SessionListItem::Session(session) => {
+                        self.known.insert(session.id.clone());
+                    }
+                    SessionListItem::Removed(session) => drop(self.known.remove(session)),
+                    SessionListItem::SnapshotEnd => {}
+                }
                 return Some(item);
             }
             let first = tokio::select! {
@@ -284,7 +299,7 @@ impl List {
                     Ok(id) => drop(changed.insert(id)),
                     Err(TryRecvError::Lagged(_)) => {
                         self.changes = self.changes.resubscribe();
-                        self.ready = snapshot(&self.service);
+                        self.ready = snapshot(&self.service, &self.known);
                         break;
                     }
                     Err(TryRecvError::Closed) => return None,

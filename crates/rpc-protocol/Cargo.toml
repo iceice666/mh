@@ -9,9 +9,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 contract-agent.workspace = true
 contract-auth.workspace = true
+contract-terminal.workspace = true
 contract-ui.workspace = true
+contract-workspace.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }

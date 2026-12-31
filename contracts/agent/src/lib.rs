@@ -13,11 +13,11 @@ pub use contract_llm::{
     Effort, KeySource, Message, ModelId, ModelInfo, ProviderInfo, Secret, Usage,
 };
 pub use contract_session::{
-    AgentId, ApprovalId, QueuedId, Seq, SessionId, Timestamp, ToolCallId, TurnId,
+    AgentId, ApprovalId, QueuedId, RequestKey, Seq, SessionId, Timestamp, ToolCallId, TurnId,
 };
 pub use contract_tools::{Mode, Rule, ToolCall, ToolFilter};
 use futures_util::stream::BoxStream;
-use mh_core::{Context, Event, Interception};
+use mh_core::{Context, Event, Interception, Notification};
 use serde::{Deserialize, Serialize};
 
 pub use crate::event::{
@@ -45,12 +45,6 @@ pub const MAX_QUEUE: usize = 32;
 /// The longest title that `rename_session` takes, in characters.
 pub const MAX_TITLE: usize = 200;
 
-/// Chosen by the client. A request that is sent again with the same key has no second
-/// effect.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RequestKey(pub String);
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOpts {
     pub agent: AgentId,
@@ -69,6 +63,10 @@ pub struct SessionOpts {
     pub effort: Option<Effort>,
     #[serde(default)]
     pub mode: Mode,
+    /// The directory that lists and rules count the session to. `None` is `cwd`. A
+    /// session in a worktree names the repository that the worktree came from.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
 }
 
 impl SessionOpts {
@@ -81,6 +79,7 @@ impl SessionOpts {
             cwd: None,
             effort: None,
             mode: Mode::default(),
+            project: None,
         }
     }
 }
@@ -112,6 +111,8 @@ pub struct SessionInfo {
     pub model: Option<ModelId>,
     pub parent: Option<ParentTurn>,
     pub cwd: PathBuf,
+    /// The directory that the session counts to, see [`SessionOpts::project`].
+    pub project: PathBuf,
     /// The name that the user gave it. Without one, the start of the first user message.
     pub title: String,
     pub state: SessionState,
@@ -546,6 +547,20 @@ pub trait Approvals: Send + Sync {
     /// Returns an error when the turn has ended or ends before there is an answer.
     /// That is not a rejection by the user.
     async fn request(&self, request: ApprovalRequest) -> Result<Answer>;
+}
+
+/// `turn.end`: a turn is over, and its end is about to be written to the log. Who reads
+/// `TurnEnded` in the log can count on it that the handlers of this event are done.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnd {
+    pub session: SessionId,
+    pub turn: TurnId,
+    pub outcome: Outcome,
+}
+
+impl Event for TurnEnd {
+    const NAME: &'static str = "turn.end";
+    type Mode = Notification;
 }
 
 /// `context.build`: a model is about to be called.

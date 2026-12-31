@@ -12,6 +12,7 @@ workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 contract-agent.workspace = true
+contract-remote.workspace = true
 contract-ui.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true

@@ -12,6 +12,8 @@ plugins = [
     "ptc-quickjs",
     "agent-default",
     "approval-default",
+    "workspace-git",
+    "terminal-pty",
     "contrib-core",
     "host-admin",
     "js-host",
@@ -20,6 +22,9 @@ plugins = [
     "ui-sessions",
     "ui-status",
     "ui-auth",
+    "ui-review",
+    "ui-files",
+    "ui-terminal",
 ]
 
 [plugin.llm-core]

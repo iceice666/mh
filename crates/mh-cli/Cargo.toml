@@ -12,7 +12,17 @@ path = "src/main.rs"
 [features]
 default = ["gui"]
 # The window. Without it the program does not need gpui, for a server.
-gui = ["dep:ui-auth", "dep:ui-chat", "dep:ui-native-api", "dep:ui-sessions", "dep:ui-shell", "dep:ui-status"]
+gui = [
+    "dep:ui-auth",
+    "dep:ui-chat",
+    "dep:ui-files",
+    "dep:ui-native-api",
+    "dep:ui-review",
+    "dep:ui-sessions",
+    "dep:ui-shell",
+    "dep:ui-status",
+    "dep:ui-terminal",
+]
 
 [lints]
 workspace = true
@@ -48,29 +58,37 @@ rpc-client = { path = "../../plugins/rpc-client" }
 rpc-server = { path = "../../plugins/rpc-server" }
 session-sqlite = { path = "../../plugins/session-sqlite" }
 tool-fs = { path = "../../plugins/tool-fs" }
+terminal-pty = { path = "../../plugins/terminal-pty" }
 tool-shell = { path = "../../plugins/tool-shell" }
 tools-core = { path = "../../plugins/tools-core" }
+workspace-git = { path = "../../plugins/workspace-git" }
 ui-auth = { path = "../../plugins/ui-auth", optional = true }
 ui-chat = { path = "../../plugins/ui-chat", optional = true }
+ui-files = { path = "../../plugins/ui-files", optional = true }
 ui-native-api = { workspace = true, optional = true }
+ui-review = { path = "../../plugins/ui-review", optional = true }
 ui-sessions = { path = "../../plugins/ui-sessions", optional = true }
 ui-shell = { path = "../../plugins/ui-shell", optional = true }
 ui-status = { path = "../../plugins/ui-status", optional = true }
+ui-terminal = { path = "../../plugins/ui-terminal", optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true
 aws-lc-rs = "1"
-base64 = "0.22"
+base64.workspace = true
 contract-agent.workspace = true
 contract-llm.workspace = true
 contract-remote.workspace = true
+contract-terminal.workspace = true
 contract-tools.workspace = true
 contract-ui.workspace = true
+contract-workspace.workspace = true
 futures-util.workspace = true
 js-engine.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs", "pty"] }
+term-screen.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 rpc-protocol.workspace = true
@@ -86,4 +104,20 @@ required-features = ["gui"]
 # Its tests are nothing without the window.
 [[test]]
 name = "gui"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_files"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_review"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_servers"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_terminal"
 required-features = ["gui"]

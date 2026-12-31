@@ -220,6 +220,7 @@ impl Service {
             model,
             parent: session.parent.clone(),
             cwd: session.cwd.clone(),
+            project: session.project.clone(),
             title: data.shown_title(),
             state: data.state(),
             last_seq: data.last_seq,
@@ -240,7 +241,7 @@ impl Service {
                 let data = session.data();
                 (data.mode, data.rules.clone())
             };
-            allowed.extend(rules.of(&session.cwd));
+            allowed.extend(rules.of(&session.project));
             (mode, allowed.into())
         })
     }
@@ -368,6 +369,10 @@ impl Service {
         self.check_effort(model, opts.effort.as_ref()).await?;
         let cwd_is_default = opts.cwd.is_none();
         let cwd = self.directory(opts.cwd.as_deref())?;
+        let project = match &opts.project {
+            Some(project) => Some(self.directory(Some(project))?),
+            None => None,
+        };
 
         // The log of the parent stays locked, so that its turn cannot end in between.
         let parent = match &opts.parent {
@@ -406,6 +411,7 @@ impl Service {
             cwd_is_default,
             effort: opts.effort,
             mode: opts.mode,
+            project,
         };
         let stored = self.store.append(&id, vec![created.to_new()]).await;
         let stored = stored.map_err(internal)?;
@@ -792,7 +798,7 @@ impl Service {
         let resolved = SessionEvent::ApprovalResolved { approval, answer };
         self.append(&session, &[resolved]).await?;
         if let Some(rule) = for_directory {
-            let (rules, dir) = (self.rules.clone(), session.cwd.clone());
+            let (rules, dir) = (self.rules.clone(), session.project.clone());
             let added = tokio::task::spawn_blocking(move || rules.add(&dir, rule)).await;
             if let Err(error) = added.map_err(std::io::Error::other).and_then(|added| added) {
                 // The answer is in the log, so the call runs. Only later sessions ask

@@ -2,8 +2,12 @@ use std::net::IpAddr;
 
 use contract_agent::{AGENT_SERVICE, AgentError, AgentService};
 use contract_auth::{AUTH_SERVICE, AuthError, AuthService};
+use contract_terminal::TERMINAL_SERVICE;
 use contract_ui::{UI_FEED, UiFeed};
-use rpc_protocol::{Method, Request, UNSUBSCRIBE, WireError, agent, auth, code, ui};
+use contract_workspace::WORKSPACE_SERVICE;
+use rpc_protocol::{
+    Method, Request, Served, UNSUBSCRIBE, WireError, agent, auth, code, terminal, ui, workspace,
+};
 use serde_json::{Value, json};
 
 use crate::connection::{Client, Server};
@@ -18,13 +22,7 @@ where
         .map_err(|error| WireError::from_error(&error))
 }
 
-fn read<M: Method>(params: Value) -> Result<M, WireError> {
-    // Without the text of the error: it could quote a token.
-    serde_json::from_value(params).map_err(|_| {
-        let message = format!("the parameters do not fit to `{}`", M::NAME);
-        WireError::new(code::INVALID_PARAMS, message)
-    })
-}
+use rpc_protocol::params as read;
 
 fn unknown(method: &str) -> WireError {
     WireError::new(
@@ -47,6 +45,22 @@ impl Server {
             return client.reply(id, Ok(())).await;
         }
         let service = method.rsplit_once('.').map_or("", |(service, _)| service);
+        // These two are written by a macro from the list of their methods.
+        let served = match (service, &self.workspace, &self.terminal) {
+            (WORKSPACE_SERVICE, Some(to), _) => {
+                Some(workspace::serve(&**to, &method, params.clone()).await)
+            }
+            (TERMINAL_SERVICE, _, Some(to)) => {
+                Some(terminal::serve(&**to, &method, params.clone()).await)
+            }
+            _ => None,
+        };
+        match served {
+            Some(Served::Reply(result)) => return client.reply(id, result).await,
+            Some(Served::Stream(items)) => return client.follow(id, items).await,
+            Some(Served::Unknown) => return client.fail(id, unknown(&method)).await,
+            None => {}
+        }
         match (service, &self.agent, &self.auth, &self.ui) {
             (AGENT_SERVICE, Some(agent), ..) => {
                 // A key is a secret like a credential, so the same rule holds.
@@ -338,6 +352,8 @@ mod tests {
             agent: Some(keys.clone()),
             auth: None,
             ui: None,
+            workspace: None,
+            terminal: None,
             token: [0; 32],
             allow_remote_import,
         };

@@ -12,6 +12,8 @@ plugins = [
     "ptc-quickjs",
     "agent-default",
     "approval-default",
+    "workspace-git",
+    "terminal-pty",
     "contrib-core",
     "host-admin",
     "js-host",
@@ -23,5 +25,13 @@ providers = ["openai", "anthropic", "opencode-zen", "opencode-go"]
 
 [plugin.rpc-server]
 bind = "127.0.0.1:7400"
-export = ["agent.service", "auth.service", "ui.feed"]
+# `terminal.service` gives a shell to everybody who can connect. Take it away in
+# your own profile when you do not want that.
+export = [
+    "agent.service",
+    "auth.service",
+    "ui.feed",
+    "workspace.service",
+    "terminal.service",
+]
 allow_remote_credential_import = false

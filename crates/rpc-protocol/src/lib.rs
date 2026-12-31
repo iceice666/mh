@@ -3,13 +3,15 @@
 mod alive;
 mod message;
 mod method;
+mod remote;
 mod token;
 
 use std::time::Duration;
 
 pub use crate::alive::Alive;
 pub use crate::message::{RemoteError, Request, ServerMessage, WireError, code};
-pub use crate::method::{Method, Subscribed, agent, auth, ui};
+pub use crate::method::{Method, Subscribed, agent, auth, terminal, ui, workspace};
+pub use crate::remote::{Caller, Remote, Served, params};
 pub use crate::token::TokenFile;
 
 /// Both sides must have the same one. A change of a contract that the other side cannot

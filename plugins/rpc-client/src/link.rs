@@ -1,24 +1,29 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use contract_remote::LinkChanged;
+use contract_remote::{LinkChanged, LinkState};
 use rpc_protocol::{
     Alive, CONNECT_TIMEOUT, MAX_READ, SERVICES_HEADER, SILENCE, TokenFile, VERSION, VERSION_HEADER,
 };
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::ClientRequestBuilder;
 use tokio_tungstenite::tungstenite::http::{HeaderMap, StatusCode, Uri};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error, handshake};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
+use crate::book::Target;
 use crate::connection::Connection;
 
 const FIRST_WAIT: Duration = Duration::from_millis(500);
 const LONGEST_WAIT: Duration = Duration::from_secs(15);
 
 pub type Socket = WebSocketStream<Alive<TcpStream>>;
+
+/// The changes for the plugins. The sender of a change can wait until all handlers
+/// have ended.
+pub type Changes = mpsc::UnboundedSender<(LinkChanged, Option<oneshot::Sender<()>>)>;
 
 /// Where the server is, and how to get in.
 #[derive(Clone, Debug)]
@@ -124,7 +129,9 @@ pub enum State {
     Up(Arc<Connection>),
     /// There will be another try.
     Down(String),
-    /// There will be none.
+    /// There will be none with this server: the versions do not fit.
+    Unusable(String),
+    /// There will be none at all.
     Stopped(String),
 }
 
@@ -155,7 +162,7 @@ impl Link {
         match &*self.state.borrow() {
             State::Up(connection) => Ok(connection.clone()),
             State::New => Err("there is no connection to the server yet".to_string()),
-            State::Down(why) | State::Stopped(why) => Err(why.clone()),
+            State::Down(why) | State::Unusable(why) | State::Stopped(why) => Err(why.clone()),
         }
     }
 
@@ -169,14 +176,43 @@ impl Link {
         }
     }
 
+    /// Keeps a connection to the server that `targets` names.
+    pub async fn run(self: Arc<Self>, mut targets: watch::Receiver<Target>, changes: Changes) {
+        let mut target = targets.borrow_and_update().clone();
+        loop {
+            let changed = tokio::select! {
+                // The versions do not fit. Only another server can help.
+                () = self.serve(&target, &changes) => targets.changed().await,
+                changed = targets.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
+            target = targets.borrow_and_update().clone();
+            let error = format!("switches to the server `{}`", target.name);
+            self.state.send_replace(State::Down(error.clone()));
+            // Everybody lets go of what belongs to the server of before, and only then
+            // something of the new one can arrive.
+            let since = SystemTime::now();
+            let change = LinkChanged {
+                connection: target.name.clone(),
+                state: LinkState::Reconnecting { since, error },
+            };
+            let (done, heard) = oneshot::channel();
+            if changes.send((change, Some(done))).is_ok() {
+                let _ = heard.await;
+            }
+        }
+    }
+
     /// Connects again and again, until the versions do not fit.
-    pub async fn run(
-        self: Arc<Self>,
-        address: Address,
-        changes: mpsc::UnboundedSender<LinkChanged>,
-    ) {
+    async fn serve(&self, target: &Target, changes: &Changes) {
+        let address = &target.address;
         // An error means that the plugin is stopping.
-        let tell = |change| drop(changes.send(change));
+        let tell = |state| {
+            let connection = target.name.clone();
+            drop(changes.send((LinkChanged { connection, state }, None)));
+        };
         let mut is_down = false;
         let mut wait = FIRST_WAIT;
         loop {
@@ -184,7 +220,7 @@ impl Link {
                 Ok((socket, services)) => {
                     let (connection, waiting) = Connection::new(services);
                     self.state.send_replace(State::Up(connection.clone()));
-                    tell(LinkChanged::Connected);
+                    tell(LinkState::Connected);
                     tracing::info!("connected to the server");
                     (is_down, wait) = (false, FIRST_WAIT);
                     let why = connection.run(socket, waiting).await;
@@ -197,8 +233,8 @@ impl Link {
                          version {client}: use the same mh on both sides"
                     );
                     tracing::error!("{why}");
-                    self.stop(&why);
-                    return tell(LinkChanged::Incompatible { client, server });
+                    self.state.send_replace(State::Unusable(why));
+                    return tell(LinkState::Incompatible { client, server });
                 }
                 Err(Problem::Other(error)) => error,
             };
@@ -207,7 +243,7 @@ impl Link {
                 is_down = true;
                 tracing::warn!("{error}");
                 let since = SystemTime::now();
-                tell(LinkChanged::Reconnecting { since, error });
+                tell(LinkState::Reconnecting { since, error });
             }
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(LONGEST_WAIT);

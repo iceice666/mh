@@ -1,4 +1,4 @@
-//! Keeps the file tools inside the working directory.
+//! Keeps the file tools and the file panels inside the working directory.
 //!
 //! A path is resolved first and compared with what is allowed. Then the resolved path
 //! is opened in a way that refuses every symlink on it: it has none, so one that shows
@@ -124,6 +124,29 @@ impl Confine {
             return Ok(root);
         }
         open_at(&root, relative, OFlags::RDONLY | OFlags::DIRECTORY)
+    }
+
+    /// The path relative to `cwd` without symlinks, if it may be touched. Its end does
+    /// not have to exist: git also knows files that are gone.
+    pub fn locate(&self, cwd: &Path, path: &str) -> io::Result<PathBuf> {
+        let real = resolve_for_create(&cwd.join(path))?;
+        Ok(self.check(cwd, &real)?.to_path_buf())
+    }
+
+    /// Removes a file, or a symlink without looking where it points.
+    pub fn remove(&self, cwd: &Path, path: &str) -> io::Result<()> {
+        let given = cwd.join(path);
+        let name = given.file_name().ok_or_else(|| deny("not a file"))?;
+        let parent = fs::canonicalize(given.parent().unwrap_or(cwd))?;
+        let real = parent.join(name);
+        let relative = self.check(cwd, &real)?;
+        let root = open_root(cwd)?;
+        let dir = match relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => open_at(&root, parent, OFlags::RDONLY | OFlags::DIRECTORY)?,
+            None => root,
+        };
+        rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty())?;
+        Ok(())
     }
 }
 
@@ -405,5 +428,42 @@ mod tests {
         assert!(open_at(&root, Path::new("../outside"), OFlags::RDONLY).is_err());
         symlink("proj", t.root.join("proj-link")).unwrap();
         assert!(open_root(&t.root.join("proj-link")).is_err());
+    }
+
+    #[test]
+    fn files_are_found_and_removed_only_inside() {
+        let t = tree();
+        let locate = |path: &str| t.confine.locate(&t.cwd, path);
+        assert_eq!(locate("a.txt").unwrap(), Path::new("a.txt"));
+        assert_eq!(
+            locate("sub/../sub/deep/c.txt").unwrap(),
+            Path::new("sub/deep/c.txt")
+        );
+        // A file that is gone, as git knows it.
+        assert_eq!(locate("sub/gone.txt").unwrap(), Path::new("sub/gone.txt"));
+        assert_eq!(locate("link-in").unwrap(), Path::new("a.txt"));
+        for outside in [
+            "../outside/secret.txt",
+            "link-out",
+            "link-dir/secret.txt",
+            "dangling",
+        ] {
+            let error = locate(outside).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{outside}");
+        }
+
+        // A link is removed, and not the file that it points at.
+        t.confine.remove(&t.cwd, "link-out").unwrap();
+        assert!(t.root.join("outside/secret.txt").exists());
+        assert!(fs::symlink_metadata(t.cwd.join("link-out")).is_err());
+        t.confine.remove(&t.cwd, "sub/deep/c.txt").unwrap();
+        assert!(!t.cwd.join("sub/deep/c.txt").exists());
+        for outside in ["../outside/secret.txt", "link-dir/secret.txt"] {
+            let error = t.confine.remove(&t.cwd, outside).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{outside}");
+        }
+        assert!(t.root.join("outside/secret.txt").exists());
+        let missing = t.confine.remove(&t.cwd, "nothing.txt").unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
     }
 }

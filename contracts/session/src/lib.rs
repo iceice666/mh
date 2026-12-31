@@ -49,6 +49,9 @@ ids! {
     ApprovalId,
     /// An input that waits for the turn of its session to end.
     QueuedId,
+    /// Chosen by the client. A request that is sent again with the same key has no
+    /// second effect.
+    RequestKey,
 }
 
 impl SessionId {

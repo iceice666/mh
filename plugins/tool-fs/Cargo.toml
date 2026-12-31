@@ -12,6 +12,7 @@ workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 contract-tools.workspace = true
+fs-confine.workspace = true
 mh-core.workspace = true
 rustix.workspace = true
 serde.workspace = true

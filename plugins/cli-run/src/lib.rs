@@ -14,7 +14,7 @@ use contract_agent::{
     AgentError, AgentId, AgentService, Answer, Prompted, RequestKey, SessionEvent, SessionId,
     SessionItem, SessionOpts, TurnId, TurnOutcome, UserInput, WhenBusy,
 };
-use contract_remote::LinkChanged;
+use contract_remote::{LinkChanged, LinkState};
 use futures_util::StreamExt as _;
 use mh_core::{CancellationToken, Context, Manifest, Plugin, async_trait};
 use rustix::termios::{QueueSelector, tcflush};
@@ -196,18 +196,18 @@ fn report_link(ctx: &Context) -> anyhow::Result<()> {
     ctx.spawn(async move {
         while let Some(change) = changed.recv().await {
             // The line before it can be a part of the reply.
-            match &*change {
-                LinkChanged::Connected if !is_down => {}
-                LinkChanged::Connected => print::note("\nconnected again"),
-                LinkChanged::Reconnecting { error, .. } => {
+            match &change.state {
+                LinkState::Connected if !is_down => {}
+                LinkState::Connected => print::note("\nconnected again"),
+                LinkState::Reconnecting { error, .. } => {
                     print::note(&format!("\n{error}. Trying again"));
                 }
-                LinkChanged::Incompatible { client, server } => print::note(&format!(
+                LinkState::Incompatible { client, server } => print::note(&format!(
                     "\nthe server now speaks version {server} of the protocol, and this mh \
                      version {client}"
                 )),
             }
-            is_down = !matches!(*change, LinkChanged::Connected);
+            is_down = change.state != LinkState::Connected;
         }
     })?;
     Ok(())

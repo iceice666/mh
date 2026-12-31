@@ -33,10 +33,16 @@ pub struct Pane {
 impl Default for Layout {
     fn default() -> Self {
         let pane = |size| Pane { open: true, size };
+        // The panel is closed until the user wants a terminal: it takes its height
+        // from the conversation.
+        let bottom = Pane {
+            open: false,
+            size: 280.0,
+        };
         Self {
             left: pane(264.0),
             right: pane(440.0),
-            bottom: pane(280.0),
+            bottom,
             tabs: BTreeMap::new(),
         }
     }

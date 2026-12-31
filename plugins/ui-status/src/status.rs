@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use contract_agent::{
     AgentError, ApprovalId, ModelId, ModelInfo, SessionEvent, SessionItem, Timestamp, Usage,
 };
-use contract_remote::LinkChanged;
+use contract_remote::{LinkChanged, LinkState};
 use ui_native_api::Followed;
 
 /// What the status bar knows about the session on the screen.
@@ -139,10 +139,15 @@ fn short(tokens: u64) -> String {
 }
 
 pub fn link(link: &LinkChanged) -> String {
-    match link {
-        LinkChanged::Connected => "Connected".to_string(),
-        LinkChanged::Reconnecting { error, .. } => format!("Reconnecting: {error}"),
-        LinkChanged::Incompatible { client, server } => {
+    // The server of the profile needs no name.
+    let to = match link.connection.is_default() {
+        true => String::new(),
+        false => format!(" to {}", link.connection),
+    };
+    match &link.state {
+        LinkState::Connected => format!("Connected{to}"),
+        LinkState::Reconnecting { error, .. } => format!("Reconnecting{to}: {error}"),
+        LinkState::Incompatible { client, server } => {
             format!("The server speaks version {server} of the protocol, and this mh {client}")
         }
     }

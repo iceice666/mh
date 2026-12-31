@@ -14,14 +14,18 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+# The state of a terminal. Tried in `probes/gpui-terminal` with this version.
+alacritty_terminal = "=0.26.0"
 async-trait = "0.1"
+base64 = "0.22"
 clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 eventsource-stream = "0.2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # gpui is before 1.0 and gpui-component names its exact version: change all of them together.
 gpui = "=0.3.0"
 gpui-base = "=1.2.0"
-gpui-component = "=1.2.0"
+# `syntect` gives the colors of code: in a file, in a diff and in a reply.
+gpui-component = { version = "=1.2.0", features = ["syntect"] }
 gpui-kit-assets = "=1.2.0"
 # `runtime_shaders` does without the Metal compiler of Xcode.
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
@@ -29,6 +33,7 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = ["fon
 mac-notification-sys = "=0.6.16"
 notify = "9.0.1"
 notify-rust = "=4.19.1"
+portable-pty = "=0.9.0"
 # oxc is before 1.0 and breaks its interface often.
 oxc = { version = "=0.165.1", default-features = false, features = ["codegen", "semantic", "transformer"] }
 # The default TLS of reqwest: rustls, with the certificate store of the platform.
@@ -57,8 +62,11 @@ contract-llm = { path = "contracts/llm" }
 contract-remote = { path = "contracts/remote" }
 contract-session = { path = "contracts/session" }
 contract-tools = { path = "contracts/tools" }
+contract-terminal = { path = "contracts/terminal" }
 contract-ui = { path = "contracts/ui" }
+contract-workspace = { path = "contracts/workspace" }
 data-lock = { path = "crates/data-lock" }
+fs-confine = { path = "crates/fs-confine" }
 js-engine = { path = "crates/js-engine" }
 llm-http = { path = "crates/llm-http" }
 llm-testkit = { path = "crates/llm-testkit" }
@@ -66,6 +74,7 @@ mh-core = { path = "crates/mh-core" }
 mh-profile = { path = "crates/mh-profile" }
 rpc-protocol = { path = "crates/rpc-protocol" }
 siwc = { path = "crates/siwc" }
+term-screen = { path = "crates/term-screen" }
 ui-native-api = { path = "crates/ui-native-api" }
 
 [workspace.lints.rust]

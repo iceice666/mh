@@ -16,6 +16,8 @@ def allowed_contracts: {
   session: [],
   remote: [],
   ui: ["session"],
+  workspace: ["session"],
+  terminal: ["session"],
   tools: ["auth", "session"],
   llm: ["auth", "session"],
   agent: ["auth", "session", "tools", "llm"]

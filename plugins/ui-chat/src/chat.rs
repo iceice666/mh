@@ -1,12 +1,14 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use contract_agent::{
     AgentError, AgentService, Answer, Effort, Mode, ModelId, ModelInfo, QueueKind, RequestKey,
-    SessionId, SessionItem, UnqueueReason, WhenBusy,
+    SessionEvent, SessionId, SessionItem, TurnId, UnqueueReason, WhenBusy,
 };
 use contract_ui::{Insert, Prefs, UiShell, WhileBusy};
+use contract_workspace::{Scope, WorkspaceService};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
@@ -21,7 +23,7 @@ use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use mh_core::Context as Plugin;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use ui_native_api::{Followed, follow, on_runtime};
 
 use crate::choice::{Choice, Choices};
@@ -29,12 +31,17 @@ use crate::directory::{Directory, Done};
 use crate::row::{Row, RowEvent};
 use crate::send::{Prompt, Start, respond};
 use crate::transcript::{Change, Returned, Transcript, Waiting, readable, tokens};
+use crate::tree::Tree;
 
 /// How many events are applied before the next frame.
 const BATCH: usize = 512;
 
 /// The key of the drafts in the state of the window.
 const DRAFTS: &str = "chat.drafts";
+/// The view of `ui-review`, by its name: this plugin does not know whether it is there.
+const REVIEW: &str = "review";
+/// How many files the list after an `@` has.
+const MAX_FOUND: u32 = 8;
 /// The name of a new session in the drafts.
 const NEW: &str = "";
 
@@ -56,6 +63,7 @@ enum After {
 pub struct Chat {
     plugin: Plugin,
     agent: Arc<dyn AgentService>,
+    files: Arc<dyn WorkspaceService>,
     shell: Arc<dyn UiShell>,
     /// `None` is a new session.
     session: Option<SessionId>,
@@ -83,9 +91,21 @@ pub struct Chat {
     recalled: Option<(usize, String)>,
     /// The working directory for a new session.
     directory: Entity<Directory>,
+    /// The worktree for a new session.
+    tree: Entity<Tree>,
+    /// The files that fit to what the user types after an `@`.
+    found: Vec<PathBuf>,
+    /// The number of the newest search. Answers to older ones are dropped.
+    search: u64,
+    /// The last turn that ended in the part of the conversation that was there
+    /// before. Its row gets the number of the files that it changed.
+    ended: Option<TurnId>,
     /// Reads the events of the session. It ends when it is replaced.
     _follow: Option<Task<()>>,
-    _tasks: [Task<()>; 4],
+    /// The place that the drafts belong to.
+    place: String,
+    placed: watch::Receiver<String>,
+    _tasks: [Task<()>; 5],
     _models: Task<()>,
     _inputs: [Subscription; 2],
 }
@@ -108,11 +128,16 @@ impl Chat {
     pub fn new(
         plugin: Plugin,
         agent: Arc<dyn AgentService>,
+        files: Arc<dyn WorkspaceService>,
         shell: Arc<dyn UiShell>,
         choices: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let tree = {
+            let (plugin, agent, files) = (plugin.clone(), agent.clone(), files.clone());
+            cx.new(|_| Tree::new(plugin, agent, files))
+        };
         let input = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
                 .placeholder("Ask for something")
@@ -128,7 +153,10 @@ impl Chat {
             } => {
                 chat.submit(*secondary, window, cx);
             }
-            InputEvent::Change => chat.keep_draft(cx),
+            InputEvent::Change => {
+                chat.keep_draft(cx);
+                chat.find(cx);
+            }
             _ => {}
         });
         let directory = {
@@ -137,6 +165,7 @@ impl Chat {
         };
         let on_directory = cx.subscribe_in(&directory, window, |chat, _, _: &Done, window, cx| {
             chat.input.update(cx, |input, cx| input.focus(window, cx));
+            chat.look_for_branches(cx);
         });
         let mut session = shell.session();
         let switch = cx.spawn_in(window, async move |chat, cx| {
@@ -195,17 +224,25 @@ impl Chat {
                 }
             }
         });
-        let kept = shell.state(DRAFTS);
-        let kept: Drafts = kept
-            .and_then(|kept| serde_json::from_value(kept).ok())
-            .unwrap_or_default();
-        let drafts = kept.0.into_iter().map(|(name, text)| {
-            let session = Some(name).filter(|name| name != NEW).map(SessionId::new);
-            (session, text)
+        // The server that the window shows changed: the drafts are others.
+        let mut placed = shell.place();
+        let follow_place = cx.spawn_in(window, async move |chat, cx| {
+            while placed.changed().await.is_ok() {
+                let moved = chat.update_in(cx, |chat, window, cx| chat.follow_place(window, cx));
+                if moved.is_err() {
+                    return;
+                }
+            }
         });
+        let placed = shell.place();
+        let place = placed.borrow().clone();
+        let kept = drafts(&shell);
         Self {
+            place,
+            placed,
             plugin,
             agent,
+            files,
             prefs: shell.prefs().borrow().clone(),
             shell,
             session: None,
@@ -213,7 +250,7 @@ impl Chat {
             rows: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             input,
-            drafts: drafts.collect(),
+            drafts: kept,
             prompt: None,
             is_sending: false,
             error: None,
@@ -224,15 +261,53 @@ impl Chat {
             after: HashMap::new(),
             recalled: None,
             directory,
+            tree,
+            found: Vec::new(),
+            search: 0,
+            ended: None,
             _follow: None,
-            _tasks: [switch, follow_prefs, follow_choice, take_inserts],
+            _tasks: [
+                switch,
+                follow_prefs,
+                follow_choice,
+                take_inserts,
+                follow_place,
+            ],
             _models: Task::ready(()),
             _inputs: [on_input, on_directory],
         }
     }
 
+    /// The window shows another server: the drafts that were kept for it take the
+    /// place of the ones here, and there is no session yet. Before anything is
+    /// written, so that the drafts of one server do not get to the other.
+    fn follow_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.placed.borrow().clone();
+        if place == self.place {
+            return;
+        }
+        self.place = place;
+        self.choices.load_again();
+        self.drafts = drafts(&self.shell);
+        let new = self.drafts.remove(&None).unwrap_or_default();
+        self.input.update(cx, |input, cx| {
+            let end = end_of(&new);
+            input.set_value(new, window, cx);
+            input.set_cursor_position(end, window, cx);
+        });
+        self.session = None;
+        self._follow = None;
+        (self.error, self.recalled) = (None, None);
+        self.clear(cx);
+        cx.notify();
+    }
+
     /// Writes the drafts to the state of the window, with the one in the input.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        // They belong to the server of before, which has them already.
+        if *self.placed.borrow() != self.place {
+            return;
+        }
         let now = self.input.read(cx).value().to_string();
         // The user changed a message of before: it is a new text now.
         if self.recalled.as_ref().is_some_and(|(_, text)| *text != now) {
@@ -251,11 +326,14 @@ impl Chat {
 
     /// Shows another session. The text of the input stays with its session.
     fn show(&mut self, session: Option<SessionId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_place(window, cx);
         self.load_models(cx);
         if session.is_none() {
             self.directory
                 .update(cx, |directory, cx| directory.start(window, cx));
+            self.look_for_branches(cx);
         }
+        self.found.clear();
         if session == self.session && self._follow.is_some() == session.is_some() {
             // The user chose the session that is there: the next keys are for it.
             self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -287,7 +365,110 @@ impl Chat {
         cx.notify();
     }
 
+    /// Asks whether the directory of the new session is a repository, where the
+    /// session can get a worktree of its own.
+    fn look_for_branches(&mut self, cx: &mut Context<Self>) {
+        let dir = self.directory.read(cx).value(cx);
+        self.tree.update(cx, |tree, cx| tree.look(dir, cx));
+    }
+
+    /// Looks for the files that fit to what the user types after an `@`.
+    fn find(&mut self, cx: &mut Context<Self>) {
+        self.search += 1;
+        let text = self.input.read(cx).value().to_string();
+        // A file is in the directory of a session. A new one has none yet.
+        let (Some(query), Some(session)) = (file_query(&text), self.session.clone()) else {
+            if !self.found.is_empty() {
+                self.found.clear();
+                cx.notify();
+            }
+            return;
+        };
+        let (round, files, query) = (self.search, self.files.clone(), query.to_string());
+        let found = on_runtime(&self.plugin, async move {
+            files.find(session, query, MAX_FOUND).await
+        });
+        cx.spawn(async move |chat, cx| {
+            // An error is the same as nothing: the user goes on typing.
+            let found = found.await.ok().and_then(Result::ok).unwrap_or_default();
+            let _ = chat.update(cx, |chat: &mut Self, cx| {
+                if chat.search == round {
+                    chat.found = found;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Puts the path of a file in the place of what the user typed after the `@`.
+    fn pick(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let Some(query) = file_query(&text) else {
+            return;
+        };
+        let start = text.len() - query.len() - 1;
+        let new = format!("{}{} ", &text[..start], path.display());
+        self.found.clear();
+        self.input.update(cx, |input, cx| {
+            let end = end_of(&new);
+            input.set_value(new, window, cx);
+            input.set_cursor_position(end, window, cx);
+            input.focus(window, cx);
+        });
+        self.keep_draft(cx);
+        cx.notify();
+    }
+
+    /// The files to choose from, above the input.
+    fn files_found(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.found.is_empty() {
+            return None;
+        }
+        let mut buttons = Vec::new();
+        for (at, path) in self.found.iter().enumerate() {
+            let name = path.display().to_string();
+            let of = path.clone();
+            let pick = cx.listener(move |chat: &mut Self, _, window, cx| {
+                chat.pick(&of, window, cx);
+            });
+            let button = Button::new(("found", at)).label(name.clone());
+            let button = button.ghost().xsmall().justify_start();
+            buttons.push(
+                button
+                    .accessibility_label(format!("File {name}"))
+                    .on_click(pick),
+            );
+        }
+        let list = v_flex().id("files-found").role(Role::Group);
+        let list = list.aria_label("Files that fit").w_full();
+        Some(list.children(buttons).into_any_element())
+    }
+
+    /// Asks how many files a turn changed, for the row at its end.
+    fn count_changes(&mut self, turn: TurnId, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let is_end = |row: &&Entity<Row>| row.read(cx).is_footer();
+        let Some(row) = self.rows.iter().rev().find(is_end).cloned() else {
+            return;
+        };
+        let files = self.files.clone();
+        let changes = on_runtime(&self.plugin, async move {
+            files.changes(session, Scope::Turn(turn)).await
+        });
+        cx.spawn(async move |_, cx| {
+            // Without an answer the row says nothing about files.
+            if let Ok(Ok(changes)) = changes.await {
+                row.update(cx, |row, cx| row.set_changed(changes.len(), cx));
+            }
+        })
+        .detach();
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
+        self.ended = None;
         self.transcript = Transcript::default();
         self.rows.clear();
         self.scroller.update(cx, |state, cx| state.reset(0, cx));
@@ -313,8 +494,30 @@ impl Chat {
             }
             Followed::Failed(error) => self.error = Some(error.to_string()),
             Followed::Item(item) => {
+                let was_complete = self.transcript.is_complete;
+                if let SessionItem::Durable { event, .. } = &item
+                    && let SessionEvent::TurnEnded { turn, .. } = event
+                {
+                    self.ended = Some(turn.clone());
+                }
                 for change in self.transcript.apply(item) {
                     self.change(change, window, cx);
+                }
+                // A question that was there before the user came still waits: it gets
+                // the keys now, like one that arrives later.
+                let is_typing = !self.input.read(cx).value().is_empty();
+                if !was_complete && self.transcript.is_complete && !is_typing {
+                    let asks = |row: &&Entity<Row>| row.read(cx).asks();
+                    if let Some(row) = self.rows.iter().rev().find(asks).cloned() {
+                        row.update(cx, |row, cx| row.take_keys(cx));
+                    }
+                }
+                // Only the last turn of what was there before, and each one that
+                // ends while the user looks.
+                if self.transcript.is_complete
+                    && let Some(turn) = self.ended.take()
+                {
+                    self.count_changes(turn, cx);
                 }
                 let returned = std::mem::take(&mut self.transcript.returned);
                 for back in returned {
@@ -368,6 +571,7 @@ impl Chat {
     ) {
         match event {
             RowEvent::Show(session) => self.shell.show_session(Some(session.clone())),
+            RowEvent::Review => self.shell.reveal(REVIEW),
             RowEvent::Resized => {
                 if let Some(at) = self.rows.iter().position(|other| other == row) {
                     self.scroller
@@ -478,6 +682,7 @@ impl Chat {
             effort: self.choice.effort.clone(),
             mode: self.choice.mode,
             cwd: self.directory.read(cx).value(cx),
+            worktree: self.tree.read(cx).value(),
         };
         let start = if self.session.is_some() {
             Start::default()
@@ -495,7 +700,11 @@ impl Chat {
         self.is_sending = true;
         self.error = None;
         let (agent, from) = (self.agent.clone(), prompt.session.clone());
-        let sent = on_runtime(&self.plugin, async move { prompt.send(&*agent).await });
+        let files = self.files.clone();
+        let sent = on_runtime(
+            &self.plugin,
+            async move { prompt.send(&*agent, &*files).await },
+        );
         cx.spawn_in(window, async move |chat, cx| {
             let Ok((session, result)) = sent.await else {
                 return;
@@ -912,6 +1121,28 @@ fn mode_label(mode: Mode) -> &'static str {
     }
 }
 
+/// What the user has typed after an `@` at the end of the text. The `@` begins a
+/// word, so that an address of e-mail is none.
+fn file_query(text: &str) -> Option<&str> {
+    let at = text.rfind('@')?;
+    let (before, query) = (&text[..at], &text[at + 1..]);
+    let begins_word = before.chars().next_back().is_none_or(char::is_whitespace);
+    (begins_word && !query.contains(char::is_whitespace)).then_some(query)
+}
+
+/// The drafts that the window kept for the server that it shows.
+fn drafts(shell: &Arc<dyn UiShell>) -> HashMap<Option<SessionId>, String> {
+    let kept = shell.state(DRAFTS);
+    let kept: Drafts = kept
+        .and_then(|kept| serde_json::from_value(kept).ok())
+        .unwrap_or_default();
+    let drafts = kept.0.into_iter().map(|(name, text)| {
+        let session = Some(name).filter(|name| name != NEW).map(SessionId::new);
+        (session, text)
+    });
+    drafts.collect()
+}
+
 /// Applies the events until the view shows another session.
 async fn read(mut items: Items, chat: gpui::WeakEntity<Chat>, cx: &mut gpui::AsyncWindowContext) {
     let mut batch = Vec::new();
@@ -984,6 +1215,8 @@ impl Render for Chat {
             })
             .children(self.queue(cx))
             .children(self.directory(cx))
+            .children(self.session.is_none().then(|| self.tree.clone()))
+            .children(self.files_found(cx))
             .child(
                 // The input passes Enter on after it told about it, and then it
                 // would also become a new line.
@@ -1031,5 +1264,21 @@ impl Render for Chat {
             .child(div().flex_1().min_h_0().child(list.size_full()))
             .child(notes)
             .child(composer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_typed_after_an_at_sign() {
+        assert_eq!(file_query("look at @src/li"), Some("src/li"));
+        assert_eq!(file_query("@"), Some(""));
+        assert_eq!(file_query("first\n@a"), Some("a"));
+        // The word is over, or it is an address.
+        assert_eq!(file_query("look at @src/lib.rs now"), None);
+        assert_eq!(file_query("write to me@example.org"), None);
+        assert_eq!(file_query("no sign"), None);
     }
 }

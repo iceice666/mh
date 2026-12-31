@@ -1,0 +1,12 @@
+[package]
+name = "term-screen"
+description = "The state of a terminal, and snapshots of it as bytes."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true

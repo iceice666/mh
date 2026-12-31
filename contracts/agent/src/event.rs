@@ -28,6 +28,9 @@ pub enum SessionEvent {
         effort: Option<Effort>,
         #[serde(default)]
         mode: Mode,
+        /// `None` is `cwd`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
     },
     UserMessage {
         input: UserInput,
@@ -287,6 +290,7 @@ mod tests {
                 cwd_is_default: true,
                 effort: Some(Effort("high".into())),
                 mode: Mode::AcceptEdits,
+                project: Some("/repo".into()),
             },
             SessionEvent::UserMessage {
                 input: UserInput { text: "hi".into() },
@@ -395,6 +399,7 @@ mod tests {
                 cwd_is_default: false,
                 effort: None,
                 mode: Mode::Ask,
+                project: None,
             })
         );
         assert_eq!(

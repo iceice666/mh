@@ -1,5 +1,7 @@
 //! Subscriptions that go on after a lost connection.
 
+use std::collections::{HashSet, VecDeque};
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,12 +27,25 @@ pub trait Source: Send + 'static {
     /// The request for everything that is still missing.
     fn request(&self) -> Self::Method;
 
-    fn took(&mut self, _: &Self::Item) {}
+    /// Sees each item before the subscriber gets it. Returns what the subscriber has
+    /// to get first.
+    fn took(&mut self, _: &Self::Item) -> Vec<Self::Item> {
+        Vec::new()
+    }
+
+    /// The subscription was made again, on this server or on another one.
+    fn again(&mut self) {}
 
     /// When the error says that the server does not have this position: goes back to
     /// the start, and returns what the subscriber has to know about that.
     fn reset(&mut self, _: &<Self::Method as Method>::Error) -> Option<Self::Item> {
         None
+    }
+
+    /// Whether the stream is over when the Service of the server ends it. If not, the
+    /// subscription is made again.
+    fn ends_with_the_server(&self) -> bool {
+        false
     }
 }
 
@@ -50,10 +65,11 @@ impl Source for Session {
         }
     }
 
-    fn took(&mut self, item: &SessionItem) {
+    fn took(&mut self, item: &SessionItem) -> Vec<SessionItem> {
         if let SessionItem::Durable { seq, .. } = item {
             self.after = Some(*seq);
         }
+        Vec::new()
     }
 
     fn reset(&mut self, error: &AgentError) -> Option<SessionItem> {
@@ -64,7 +80,17 @@ impl Source for Session {
 }
 
 /// It has no position: each subscription begins with everything.
-pub struct Sessions;
+///
+/// A snapshot has no mark at its start. So a subscriber cannot know which of its
+/// sessions the snapshot of a later subscription does not have: they could be deleted,
+/// or belong to the server of before. This tells it.
+#[derive(Default)]
+pub struct Sessions {
+    /// The sessions that the subscriber has.
+    known: HashSet<SessionId>,
+    /// The sessions of the first snapshot of a subscription that is not the first one.
+    arriving: Option<HashSet<SessionId>>,
+}
 
 impl Source for Sessions {
     type Item = SessionListItem;
@@ -72,6 +98,30 @@ impl Source for Sessions {
 
     fn request(&self) -> WatchSessions {
         WatchSessions {}
+    }
+
+    fn took(&mut self, item: &SessionListItem) -> Vec<SessionListItem> {
+        match item {
+            SessionListItem::Session(session) => {
+                self.known.insert(session.id.clone());
+                if let Some(arriving) = &mut self.arriving {
+                    arriving.insert(session.id.clone());
+                }
+            }
+            SessionListItem::Removed(session) => drop(self.known.remove(session)),
+            SessionListItem::SnapshotEnd => {
+                if let Some(arrived) = self.arriving.take() {
+                    let before = std::mem::replace(&mut self.known, arrived);
+                    let gone = before.into_iter().filter(|id| !self.known.contains(id));
+                    return gone.map(SessionListItem::Removed).collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn again(&mut self) {
+        self.arriving = Some(HashSet::new());
     }
 }
 
@@ -84,6 +134,28 @@ impl Source for Feed {
 
     fn request(&self) -> ui::Subscribe {
         ui::Subscribe {}
+    }
+}
+
+/// A subscription of a Service that `rpc_protocol::remote_service!` wrote. It has no
+/// position: each subscription begins with everything that the subscriber has to know.
+pub struct Plain<M, T>(pub M, pub PhantomData<fn() -> T>);
+
+impl<M, T> Source for Plain<M, T>
+where
+    M: Method<Output = Subscribed> + Clone + Send + 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    type Item = T;
+    type Method = M;
+
+    fn request(&self) -> M {
+        self.0.clone()
+    }
+
+    /// The shell of a terminal ended, for example. Nothing comes after that.
+    fn ends_with_the_server(&self) -> bool {
+        true
     }
 }
 
@@ -100,6 +172,7 @@ pub async fn follow<S: Source>(
         link,
         source,
         events: Some(events),
+        ready: VecDeque::new(),
     };
     let next = |mut follow: Follow<S>| async move {
         let item = follow.next().await?;
@@ -108,16 +181,21 @@ pub async fn follow<S: Source>(
     Ok(stream::unfold(follow, next).boxed())
 }
 
-struct Follow<S> {
+struct Follow<S: Source> {
     link: Arc<Link>,
     source: S,
     /// `None` between two subscriptions.
     events: Option<Events>,
+    /// What the subscriber gets next.
+    ready: VecDeque<S::Item>,
 }
 
 impl<S: Source> Follow<S> {
     async fn next(&mut self) -> Option<S::Item> {
         loop {
+            if let Some(item) = self.ready.pop_front() {
+                return Some(item);
+            }
             let Some(events) = &mut self.events else {
                 match self.again().await? {
                     Some(item) => return Some(item),
@@ -127,8 +205,8 @@ impl<S: Source> Follow<S> {
             match events.next().await {
                 Some(Item::Event(value, _)) => match serde_json::from_value(value) {
                     Ok(item) => {
-                        self.source.took(&item);
-                        return Some(item);
+                        self.ready.extend(self.source.took(&item));
+                        self.ready.push_back(item);
                     }
                     Err(error) => {
                         tracing::error!(%error, "an event of the server has another form");
@@ -139,6 +217,7 @@ impl<S: Source> Follow<S> {
                     tracing::error!("the server has an event that is too large to send");
                     return None;
                 }
+                Some(Item::End(_)) if self.source.ends_with_the_server() => return None,
                 Some(Item::End(_)) => {
                     self.events = None;
                     tokio::time::sleep(WAIT).await;
@@ -154,6 +233,7 @@ impl<S: Source> Follow<S> {
         match connection.subscribe(self.source.request()).await {
             Ok(events) => {
                 self.events = Some(events);
+                self.source.again();
                 Some(None)
             }
             Err(error) if error.is_transport() => {

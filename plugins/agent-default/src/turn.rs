@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contract_agent::{
-    Answer, ContextBuild, Effort, LiveEvent, Message, ModelId, QueueKind, ReplySnapshot, Result,
-    Seq, SessionEvent, SessionId, SubsessionOutcome, TurnId, TurnOutcome, UnqueueReason, Usage,
+    Answer, ContextBuild, Effort, LiveEvent, Message, ModelId, Outcome, QueueKind, ReplySnapshot,
+    Result, Seq, SessionEvent, SessionId, SubsessionOutcome, TurnEnd, TurnId, TurnOutcome,
+    UnqueueReason, Usage,
 };
 use contract_llm::{Block, LlmEvent, LlmRequest, LlmSink, Reply, StopReason, ToolSpec};
 use contract_session::SessionStore;
@@ -108,6 +109,14 @@ impl Service {
                 let _ = child.busy.subscribe().wait_for(|busy| !busy).await;
             }
         }
+        // Before the end is in the log: who sees it there asks for what the turn
+        // changed, and the plugin that knows must have looked by then.
+        let ended = TurnEnd {
+            session: turn.session.id.clone(),
+            turn: turn.id.clone(),
+            outcome: Outcome::from(&outcome),
+        };
+        self.ctx.emit(ended).await;
         loop {
             let error = match self.finish(&turn.session, outcome.clone()).await {
                 Ok(next) => return next,

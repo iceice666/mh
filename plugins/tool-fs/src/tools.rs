@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::confine::{Access, Confine, deny};
+use fs_confine::{Access, Confine, deny};
 
 /// The most text that one `read_file` returns, in bytes.
 const MAX_READ: usize = 1024 * 1024;

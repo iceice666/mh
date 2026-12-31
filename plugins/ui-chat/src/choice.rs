@@ -53,6 +53,14 @@ impl Choices {
         }
     }
 
+    /// The window shows another server: what was kept for it takes the place of what
+    /// is here.
+    pub fn load_again(&self) {
+        let kept = self.shell.state(STATE);
+        let kept = kept.and_then(|kept| serde_json::from_value(kept).ok());
+        self.now.send_replace(kept.unwrap_or_default());
+    }
+
     pub fn get(&self) -> Choice {
         self.now.borrow().clone()
     }

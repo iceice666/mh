@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+contract-remote.workspace = true
 contract-session.workspace = true
 contract-ui.workspace = true
 futures-util.workspace = true

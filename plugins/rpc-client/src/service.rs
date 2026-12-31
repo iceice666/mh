@@ -9,13 +9,34 @@ use contract_agent::{
 };
 use contract_auth::{AccountInfo, AuthError, AuthService, CredentialRecord, HostId, ProviderId};
 use contract_ui::{Action, ContributionId, UiError, UiFeed, UiFeedStream};
+use futures_util::stream::BoxStream;
 use mh_core::async_trait;
-use rpc_protocol::{Method, RemoteError as _, agent, auth, ui};
+use rpc_protocol::{Caller, Method, RemoteError as _, Subscribed, agent, auth, ui};
+use serde::de::DeserializeOwned;
 
-use crate::follow::{Feed, Session, Sessions, follow};
+use crate::follow::{Feed, Plain, Session, Sessions, follow};
 use crate::link::Link;
 
 pub struct Remote(pub Arc<Link>);
+
+/// The connection for the Services that `rpc_protocol::remote_service!` wrote.
+pub struct Wire(pub Arc<Link>);
+
+#[async_trait]
+impl Caller for Wire {
+    async fn call<M: Method + 'static>(&self, params: M) -> Result<M::Output, M::Error> {
+        let connection = self.0.connection().map_err(M::Error::transport)?;
+        connection.call(params).await
+    }
+
+    async fn follow<M, T>(&self, params: M) -> Result<BoxStream<'static, T>, M::Error>
+    where
+        M: Method<Output = Subscribed> + Clone + Sync + 'static,
+        T: DeserializeOwned + Send + 'static,
+    {
+        follow(self.0.clone(), Plain(params, std::marker::PhantomData)).await
+    }
+}
 
 impl Remote {
     async fn call<M: Method>(&self, params: M) -> Result<M::Output, M::Error> {
@@ -51,7 +72,7 @@ impl AgentService for Remote {
     }
 
     async fn watch_sessions(&self) -> AgentResult<SessionListStream> {
-        follow(self.0.clone(), Sessions).await
+        follow(self.0.clone(), Sessions::default()).await
     }
 
     async fn set_model(

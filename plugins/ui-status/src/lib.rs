@@ -1,12 +1,13 @@
 //! The model, the context, the cost and the connection in the status bar.
 
+mod servers;
 mod status;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract_agent::{AgentError, AgentService, ModelInfo, SessionId, SessionItem, Timestamp};
-use contract_remote::{LinkChanged, LinkWatch};
+use contract_remote::{ConnectionsWatch, LinkChanged, LinkState, LinkWatch};
 use contract_ui::{Slot, UiShell};
 use gpui::{
     AsyncApp, Context, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -18,6 +19,7 @@ use mh_core::{Manifest, Plugin, async_trait};
 use tokio::sync::{mpsc, watch};
 use ui_native_api::{Followed, ViewFactory, ViewHost, ViewInfo, follow, on_runtime};
 
+use crate::servers::Servers;
 use crate::status::Status;
 
 pub struct UiStatus;
@@ -45,6 +47,17 @@ impl Plugin for UiStatus {
         });
         let info = ViewInfo::new("status", "Status");
         views.add_view(&ctx, Slot::Statusbar, info, view)?;
+
+        // The servers that the client knows. Without a remote agent there are none.
+        let (answer, mut answers) = mpsc::unbounded_channel();
+        ctx.emit(ConnectionsWatch { answer }).await;
+        if let Ok(servers) = answers.try_recv() {
+            let plugin = ctx.clone();
+            let page =
+                ViewFactory::new(move |window, cx| Servers::new(plugin, servers, window, cx));
+            let info = ViewInfo::new(servers::PAGE, "Connections").in_group("Agent");
+            views.add_view(&ctx, Slot::Settings, info, page)?;
+        }
         Ok(())
     }
 }
@@ -178,8 +191,8 @@ fn part(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
 impl Render for StatusBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let link = self.link.as_ref().map(status::link);
-        let color = match self.link {
-            None | Some(LinkChanged::Connected) => cx.theme().muted_foreground,
+        let color = match self.link.as_ref().map(|link| &link.state) {
+            None | Some(LinkState::Connected) => cx.theme().muted_foreground,
             Some(_) => cx.theme().danger,
         };
         h_flex()

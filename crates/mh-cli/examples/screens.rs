@@ -18,6 +18,7 @@ use contract_agent::{
     WhenBusy,
 };
 use contract_llm::Block;
+use contract_terminal::{Bytes, TermSize, TerminalService};
 use contract_ui::UiShell;
 use futures_util::StreamExt as _;
 use mh_cli::{BUILT_IN_PROFILES, Host, Table, Window, build, launch};
@@ -126,14 +127,32 @@ fn main() -> anyhow::Result<()> {
     let built = build(&Table::built_in(), &profile, &host, wanted);
     let mut plugins = built.map_err(|errors| anyhow::anyhow!("{errors:?}"))?;
     plugins.push(Arc::new(llm.clone()));
+    // A shell without the settings of the person who draws the pictures.
+    plugins.retain(|plugin| plugin.manifest().name != "terminal-pty");
+    let home = dir.path().display().to_string();
+    let shell_env = [("HOME", home.as_str()), ("PS1", "$ "), ("ENV", "")];
+    let shell_env = shell_env.map(|(name, value)| (name.to_string(), value.to_string()));
+    let terminals = terminal_pty::TerminalPty::default().with_shell("/bin/sh".into());
+    plugins.push(Arc::new(terminals.with_env(shell_env.into())));
     let found: Arc<Mutex<Option<Services>>> = Arc::default();
     let cell = found.clone();
     let manifest = Manifest::new("pictures")
         .requires::<dyn AgentService>()
+        .requires::<dyn TerminalService>()
         .requires::<dyn UiShell>();
+    let cwd = work.clone();
     plugins.push(plugin(manifest, move |ctx| {
-        let cell = cell.clone();
+        let (cell, cwd) = (cell.clone(), cwd.clone());
         async move {
+            // The panel lists the terminals that run when it is made.
+            let terminals = ctx.require::<dyn TerminalService>()?;
+            let size = TermSize {
+                columns: 100,
+                lines: 12,
+            };
+            let id = terminals.open(cwd, size, key("terminal")).await?;
+            let typed = Bytes::from("ls -l src; echo 'the tests pass'\n");
+            terminals.write(id, typed).await?;
             let services = (
                 ctx.require::<dyn AgentService>()?,
                 ctx.require::<dyn UiShell>()?,
@@ -190,6 +209,10 @@ fn main() -> anyhow::Result<()> {
     });
     shell.show_session(Some(session.clone()));
     picture(&mut drawing, "conversation.png")?;
+    for (view, name) in [("review", "review.png"), ("files", "files.png")] {
+        shell.reveal(view);
+        picture(&mut drawing, name)?;
+    }
 
     // The next turn waits for an answer.
     let (of, id) = (agent.clone(), session.clone());
@@ -246,6 +269,7 @@ fn main() -> anyhow::Result<()> {
         ("settings.shortcuts", "settings-shortcuts.png"),
         ("settings.accounts", "settings-accounts.png"),
         ("settings.permissions", "settings-permissions.png"),
+        ("settings.worktrees", "settings-worktrees.png"),
     ] {
         shell.reveal(page);
         picture(&mut drawing, name)?;
