@@ -1024,7 +1024,7 @@ impl Sessions {
             pill(("filter", at), label, text, is_chosen, cx).on_click(choose)
         });
         let buttons: Vec<_> = buttons.collect();
-        h_flex().gap(u(4.)).children(buttons)
+        h_flex().flex_wrap().gap(u(4.)).children(buttons)
     }
 
     /// The button for a new session, the search and the filters.
