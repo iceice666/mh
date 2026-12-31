@@ -3,6 +3,7 @@ use std::fmt::Display;
 use contract_agent::AgentError;
 use contract_auth::AuthError;
 use contract_terminal::TerminalError;
+use contract_tools::JobError;
 use contract_ui::UiError;
 use contract_workspace::WorkspaceError;
 use serde::de::DeserializeOwned;
@@ -68,6 +69,16 @@ impl RemoteError for AgentError {
 }
 
 impl RemoteError for AuthError {
+    fn transport(message: String) -> Self {
+        Self::Transport(message)
+    }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+impl RemoteError for JobError {
     fn transport(message: String) -> Self {
         Self::Transport(message)
     }
@@ -202,6 +213,13 @@ mod tests {
             assert_eq!(back(&error), error);
         }
         for error in [UiError::NotFound, UiError::Failed("why".into())] {
+            assert_eq!(back(&error), error);
+        }
+        for error in [
+            JobError::NotFound,
+            JobError::NotExported("tools.jobs".into()),
+            JobError::Transport("why".into()),
+        ] {
             assert_eq!(back(&error), error);
         }
         let error = WireError::from_error(&AgentError::SessionBusy);

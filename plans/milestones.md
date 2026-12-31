@@ -980,7 +980,48 @@ Fork：
 
 ## 下一階段提案：增強 agent 執行能力
 
-見[執行計畫](execution.md)。先驗證背景命令的啟動、取消和回收，再做本機工具、使用者控制與遠端支援。接著是 MCP、跨 turn 的子 agent 和長任務的上下文。尚未實作。
+見[執行計畫](execution.md)。A1 到 A3 已完成，見[背景命令（A1 到 A3）](#背景命令-a1-到-a3)。MCP、跨 turn 的子 agent 和長任務的上下文（B、C、D）還沒實作。
+
+## 背景命令 A1 到 A3
+
+2026-12-31 做完[執行計畫](execution.md)的 A1、A2、A3。預設行為沒有變：內建的 `desktop` 和 `server` 都沒有開 `[plugin.tool-shell] background`，`mh run` 也不提供背景工具，舊的 `shell` 照舊。
+
+- A1：`tool-shell` 啟動 process 的方式抽成 `command::spawn`，前景和背景共用同一個 cwd、launcher 和核准過的命令。`command.rs` 的測試涵蓋啟動與退出狀態、同一個 process group 裡的子程序、塞滿 pipe、取消和等待退出；`jobs.rs` 的單元測試用 `Started` guard 驗證「已啟動、還沒回傳 id 就取消」；`tests/jobs.rs` 在 40 次自然退出和停止的競爭裡確認只有一個終態；`crates/mh-cli/tests/jobs.rs` 用真的 `workspace-direnv` 和 `ShellLaunch` 確認前景與背景都經過 direnv。限制寫在[背景命令](agent.md#背景命令)。
+- A2：`contracts/tools` 多了 `ShellJobs`、job 的型別和 `session.deleted`；`tool-shell` 提供它並註冊 `shell_start`、`shell_jobs`、`shell_read`、`shell_stop`；`agent-default` 刪除 session 時發出 `session.deleted`；`tools-core` 也聽這個事件清掉截斷的輸出；`mh-cli` 把 profile 的設定和 `mh run` 的例外接上。
+- A3：`rpc-protocol`、`rpc-server`、`rpc-client` 多了可選的 `tools.jobs`；`contracts/remote` 多了 `remote.services`（`ServicesWatch`）；`ui-tasks` 多了 Commands 區塊和 Stop；`ui-chat` 的 `shell_start`、`shell_stop`、`shell_read` 有 Show job；`UiShell` 多了 `show_job` 和 `shown_jobs`。
+
+測試：
+
+- `plugins/tool-shell/src/command.rs`、`plugins/tool-shell/src/jobs.rs`、`plugins/tool-shell/tests/jobs.rs`：生命週期、同組子程序、管線、取消、啟動失敗不佔名額、3/12 的上限、1 MiB 保留和 32 KiB 分頁、30 分鐘預設和 2 小時上限、停止與自然退出競爭、刪除 session、卸載 plugin、重啟標成 unknown、沒有設定時只有 `shell`、前景與背景的 launcher 和 cwd 相同。
+- `crates/mh-cli/tests/jobs.rs`：用本機 Python 服務跨四個 turn 啟動、列出、讀取、停止並確認連接埠釋放；拒絕核准不留下命令；跨 session 和 fork 讀不到也停不了；turn 取消不停止工作、刪除 session 才停；工作自己結束不開新 turn；`explore` 沒有這四個工具；`workspace-direnv` 與 `ShellLaunch`；`mh run` 不提供啟動工具。
+- `crates/mh-cli/tests/remote_jobs.rs`：斷線時命令繼續、重連先用 list 再從舊 cursor 讀回缺的輸出、斷線期間結束的工作重連看到退出原因、兩個 client 同時停止得到同一個終態、server 沒匯出 `tools.jobs` 時回 `not_exported`、`remote.services` 隨連線更新。
+- `crates/mh-cli/tests/gui_jobs.rs`：desktop 和 remote 各一個視窗測試。模型核准後工作出現在 Commands，Show job 打開 Tasks 面板並標出它，agent 閒置時按 Stop 讓連接埠釋放，模型呼叫次數不變。
+- 其他：`contracts/tools` 的規則測試確認前景 `shell` 的開頭規則不放行 `shell_start`；`rpc-protocol` 的 `JobError` 往返；`ui-tasks` 的 snapshot 保留 cursor 和輸出截尾。
+- 最後一次 `ci/check.sh` 通過：529 個測試通過、0 個失敗、4 個平常不跑（含上述新測試和既有測試）。
+
+實測平台：macOS 26（Darwin 25.6，arm64）的 dev shell，debug build。Linux 沒有跑。
+
+還沒有測或還沒做的：
+
+- 沒有在 Linux 上跑；process group、`ps` 和信號的行為只在 macOS 驗過。
+- 沒有真的 `kill -9` 一個正在跑工作的 runtime 再啟動；未知狀態是用預先寫好的 `shell-jobs.json` 測的。
+- 子程序用 `setsid` 離開 process group 時的限制只寫在文件，沒有自動測試。
+- direnv 的整合測試沒有放被 `direnv allow` 的 `.envrc`，只確認命令有經過 direnv 的 launcher、cwd 相同（`DIRENV_IN_ENVRC`）。
+- 沒有用真的模型試過模型會不會好好使用這四個工具；GUI 測試也沒有真的顯示伺服器，跟其他 GUI 測試一樣讀無障礙樹。
+- 大輸出時的 GUI 更新頻率（每 250 毫秒讀一次，每次最多 32 KiB）沒有量過 frame time。
+
+跟提案不一樣的地方：
+
+- 本機的 `ShellJobs` 和它的型別放在 `contracts/tools`；遠端方法用 `rpc-protocol` 的 `remote_service!`，service 名稱是 `tools.jobs`。`contracts/remote` 多的是 `remote.services`（`ServicesWatch`）能力清單事件，不是 job 的 contract；協定版本仍是 `3`，能力靠 handshake 的 `mh-services` 廣告。
+- `session.deleted` 是 `contracts/tools` 的通知事件，不是新的 Service。
+- 啟動失敗也有一個已結束（`StartFailed`）的 job id，不佔執行名額，留在最近 10 個已結束的記錄裡；提案沒有明說失敗時回不回流。
+- 重啟記錄 `shell-jobs.json` 存在資料目錄，只存 `JobInfo`，不存 pid；上次執行中或沒有結束原因的工作在啟動時標成 `ended` / `unknown`。
+- `UiShell` 多了 `show_job` 和 `shown_jobs`，`ui-chat` 的 Show job 按鈕用它們跳轉。
+- 設定是 `[plugin.tool-shell] background`（預設 `false`）；內建 profile 沒有開啟，要自己寫。`mh run` 就算 profile 開了也不提供。
+- `tool-shell` 從 unit struct 變成有欄位的 struct，`ToolShell::default()` 等於舊行為。停止後等 shell 回收最多 10 秒，等不到只記 warning。
+- `shell_start` 和 `shell_stop` 是 `Effect::Any`，`shell_jobs` 和 `shell_read` 是 `Effect::None`；`approval-default` 對 `shell_start` 仍然提供一條整個 tool 的記住規則，但不會沿用 `shell` 的命令開頭規則。
+- `ui-tasks` 的背景命令區塊只在有工作時出現；`tools.jobs` 沒有匯出時整個不出現。`ui-chat` 的核准卡片對 `shell_start` 顯示「Run this command in the background?」和期限。
+
 
 ## 之後
 

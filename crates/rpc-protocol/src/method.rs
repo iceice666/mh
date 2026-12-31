@@ -115,6 +115,20 @@ pub mod ui {
     }
 }
 
+pub mod jobs {
+    //! `tools.jobs`: the background commands of a session.
+
+    use contract_session::SessionId;
+    use contract_tools::{JobError, JobId, JobInfo, JobRead, JobsItem, ShellJobs, TOOLS_JOBS};
+
+    crate::remote_service! { TOOLS_JOBS, ShellJobs, JobError;
+        call "tools.jobs.list" ListJobs => list(session: SessionId) -> Vec<JobInfo>;
+        call "tools.jobs.read" ReadJob => read(session: SessionId, job: JobId, cursor: u64) -> JobRead;
+        call "tools.jobs.stop" StopJob => stop(session: SessionId, job: JobId) -> JobInfo;
+        stream "tools.jobs.watch" WatchJobs => watch(session: SessionId) -> JobsItem;
+    }
+}
+
 pub mod workspace {
     //! `WorkspaceService`.
 

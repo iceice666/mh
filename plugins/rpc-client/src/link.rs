@@ -138,13 +138,22 @@ pub enum State {
 /// The connection to the server, over all interruptions.
 pub struct Link {
     state: watch::Sender<State>,
+    /// The Services that the server of now offers. Empty while there is no connection.
+    services: watch::Sender<Vec<String>>,
 }
 
 impl Link {
     pub fn new() -> Self {
         Self {
             state: watch::Sender::new(State::New),
+            services: watch::Sender::new(Vec::new()),
         }
+    }
+
+    /// The Services of the server of now: the list from the handshake, now and when the
+    /// connection or the server changes.
+    pub fn services(&self) -> watch::Receiver<Vec<String>> {
+        self.services.subscribe()
     }
 
     /// Waits for the result of the first try.
@@ -188,6 +197,7 @@ impl Link {
             if changed.is_err() {
                 return;
             }
+            self.services.send_replace(Vec::new());
             target = targets.borrow_and_update().clone();
             let error = format!("switches to the server `{}`", target.name);
             self.state.send_replace(State::Down(error.clone()));
@@ -218,6 +228,7 @@ impl Link {
         loop {
             let error = match address.connect().await {
                 Ok((socket, services)) => {
+                    self.services.send_replace(services.clone());
                     let (connection, waiting) = Connection::new(services);
                     self.state.send_replace(State::Up(connection.clone()));
                     tell(LinkState::Connected);
@@ -233,11 +244,13 @@ impl Link {
                          version {client}: use the same mh on both sides"
                     );
                     tracing::error!("{why}");
+                    self.services.send_replace(Vec::new());
                     self.state.send_replace(State::Unusable(why));
                     return tell(LinkState::Incompatible { client, server });
                 }
                 Err(Problem::Other(error)) => error,
             };
+            self.services.send_replace(Vec::new());
             self.state.send_replace(State::Down(error.clone()));
             if !is_down {
                 is_down = true;

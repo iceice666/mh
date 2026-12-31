@@ -3,10 +3,12 @@ use std::net::IpAddr;
 use contract_agent::{AGENT_SERVICE, AgentError, AgentService};
 use contract_auth::{AUTH_SERVICE, AuthError, AuthService};
 use contract_terminal::TERMINAL_SERVICE;
+use contract_tools::TOOLS_JOBS;
 use contract_ui::{UI_FEED, UiFeed};
 use contract_workspace::WORKSPACE_SERVICE;
 use rpc_protocol::{
-    Method, Request, Served, UNSUBSCRIBE, WireError, agent, auth, code, terminal, ui, workspace,
+    Method, Request, Served, UNSUBSCRIBE, WireError, agent, auth, code, jobs, terminal, ui,
+    workspace,
 };
 use serde_json::{Value, json};
 
@@ -46,13 +48,14 @@ impl Server {
         }
         let service = method.rsplit_once('.').map_or("", |(service, _)| service);
         // These two are written by a macro from the list of their methods.
-        let served = match (service, &self.workspace, &self.terminal) {
-            (WORKSPACE_SERVICE, Some(to), _) => {
+        let served = match (service, &self.workspace, &self.terminal, &self.jobs) {
+            (WORKSPACE_SERVICE, Some(to), _, _) => {
                 Some(workspace::serve(&**to, &method, params.clone()).await)
             }
-            (TERMINAL_SERVICE, _, Some(to)) => {
+            (TERMINAL_SERVICE, _, Some(to), _) => {
                 Some(terminal::serve(&**to, &method, params.clone()).await)
             }
+            (TOOLS_JOBS, _, _, Some(to)) => Some(jobs::serve(&**to, &method, params.clone()).await),
             _ => None,
         };
         match served {
@@ -383,6 +386,7 @@ mod tests {
             ui: None,
             workspace: None,
             terminal: None,
+            jobs: None,
             token: [0; 32],
             allow_remote_import,
         };

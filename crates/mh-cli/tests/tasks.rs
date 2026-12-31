@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 fn plugins() -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(approval_default::ApprovalDefault),
-        Arc::new(tool_shell::ToolShell),
+        Arc::new(tool_shell::ToolShell::default()),
         Arc::new(tool_task::ToolTask),
     ]
 }

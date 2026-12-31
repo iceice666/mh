@@ -20,8 +20,8 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::text::{TextView, TextViewState};
 use gpui_component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use ui_native_api::look::{
-    Busy, IconName, button, card, colors, counts, field, headline, icon, icon_button, radio, tick,
-    u,
+    Busy, IconName, button, card, colors, counts, field, headline, icon, icon_button, radio,
+    small_button, tick, u,
 };
 
 use crate::transcript::{
@@ -51,6 +51,8 @@ pub enum RowEvent {
     UndoRestore(SnapshotId),
     /// The user wants to see what the turn changed.
     Review,
+    /// The user wants to see a background command in the Tasks panel.
+    Job(String),
     /// The user opened or closed the work of a finished turn.
     WorkToggled,
     /// The row has another height now.
@@ -698,9 +700,27 @@ impl Row {
             }
             Kind::Shell => {
                 let command = tool.text("command").unwrap_or_default();
-                inner
-                    .child(block("command", &command, cx))
-                    .into_any_element()
+                let inner = inner.child(block("command", &command, cx));
+                let inner = if tool.name == "shell_start" {
+                    let timeout = tool
+                        .input
+                        .get("timeout")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(30 * 60);
+                    inner.child(
+                        div()
+                            .px(u(12.))
+                            .pb(u(6.))
+                            .text_size(u(12.))
+                            .text_color(c.second)
+                            .child(format!(
+                                "Runs in the background. It stops after at most {timeout} seconds if it has not ended."
+                            )),
+                    )
+                } else {
+                    inner
+                };
+                inner.into_any_element()
             }
             Kind::Script => {
                 let script = tool.text("code").unwrap_or_default();
@@ -797,6 +817,9 @@ impl Row {
     ) -> AnyElement {
         let c = colors(cx);
         let (question, about) = match (tool.kind(), tool.name.as_str()) {
+            (Kind::Shell, "shell_start") => {
+                ("Run this command in the background?", IconName::Terminal)
+            }
             (Kind::Shell, _) => ("Run this command?", IconName::Terminal),
             (Kind::Edit, "write_file") => ("Write this file?", IconName::Pencil),
             (Kind::Edit, _) => ("Edit this file?", IconName::Pencil),
@@ -933,6 +956,12 @@ impl Row {
         {
             return plan(&steps, tool.is_over, cx);
         }
+        if matches!(
+            tool.name.as_str(),
+            "shell_start" | "shell_stop" | "shell_read"
+        ) {
+            return self.job(tool, cx);
+        }
         match tool.kind() {
             Kind::Shell => self.shell(tool, cx),
             Kind::Edit => self.edit(tool, cx),
@@ -1027,6 +1056,71 @@ impl Row {
             .children(printed)
             .children(rest)
             .into_any_element()
+    }
+
+    /// A background command: what it is, how it went, and a way to the command in the
+    /// Tasks panel.
+    fn job(&self, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let is_failed = tool.state == ToolState::Failed;
+        let is_open = self.shows_all(false) || tool.state == ToolState::Running;
+        let about = match tool.name.as_str() {
+            "shell_start" => tool
+                .text("command")
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            "shell_stop" | "shell_read" => format!("job {}", tool.text("id").unwrap_or_default()),
+            _ => tool.arguments_line(),
+        };
+        let time = match (&tool.state, tool.took) {
+            (ToolState::Failed, Some(millis)) => format!("failed \u{b7} {}", took(millis)),
+            (_, Some(millis)) => took(millis),
+            _ => tool.state_text().to_string(),
+        };
+        let time = end(time, cx).text_color(match is_failed {
+            true => c.red,
+            false => c.second,
+        });
+        let link = tool.job_id().map(|id| {
+            let open_id = id.clone();
+            let open = cx.listener(move |_, _, _, cx| cx.emit(RowEvent::Job(open_id.clone())));
+            small_button("show-job", "Show job")
+                .accessibility_label(format!("Show job {id}"))
+                .on_click(open)
+        });
+        let head = tool_head()
+            .id("head")
+            .cursor_pointer()
+            .on_click(self.toggle(is_open, cx))
+            .child(marker(sign(&tool.state, cx), cx))
+            .child(name(tool.name.clone()))
+            .child(
+                code(cx)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(c.second)
+                    .child(about),
+            )
+            .children(link)
+            .child(time);
+        if !is_open {
+            let why = (is_failed && !tool.output.is_empty()).then(|| {
+                let first = tool.output.lines().next().unwrap_or_default().to_string();
+                let line = div().w_full().px(u(12.)).pb(u(8.)).truncate();
+                line.text_size(u(12.)).text_color(c.red).child(first)
+            });
+            return activity().child(head).children(why).into_any_element();
+        }
+        let result = (!tool.output.is_empty()).then(|| {
+            block("job-output", &tool.output, cx)
+                .pl(u(22.))
+                .text_color(c.soft)
+        });
+        activity().child(head).children(result).into_any_element()
     }
 
     /// A change of a file. Only an approval shows it before the user opens it.

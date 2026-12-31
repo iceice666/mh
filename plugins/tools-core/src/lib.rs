@@ -6,7 +6,7 @@ mod registry;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use contract_tools::ToolRegistry;
+use contract_tools::{SessionDeleted, ToolRegistry};
 use mh_core::{Context, Manifest, Plugin, async_trait};
 
 use crate::outputs::Outputs;
@@ -38,6 +38,14 @@ impl Plugin for ToolsCore {
         let outputs = Outputs::new(self.outputs.clone());
         let registry = Arc::new(Registry::new(ctx.clone(), outputs.clone()));
         registry.register(&ctx, outputs.read_tool(&ctx))?;
+        let for_delete = outputs.clone();
+        ctx.on::<SessionDeleted>(move |event: Arc<SessionDeleted>| {
+            let outputs = for_delete.clone();
+            async move {
+                outputs.forget(&event.session).await;
+                Ok(())
+            }
+        })?;
         ctx.provide::<dyn ToolRegistry>(registry)?;
         Ok(())
     }

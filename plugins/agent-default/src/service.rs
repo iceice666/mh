@@ -901,6 +901,11 @@ impl Service {
                 state.turns.retain(|_, session| *session != member.id);
             }
             self.tools.forget(&member.id).await;
+            self.ctx
+                .emit(contract_tools::SessionDeleted {
+                    session: member.id.clone(),
+                })
+                .await;
             self.changed(&member.id);
         }
         Ok(())

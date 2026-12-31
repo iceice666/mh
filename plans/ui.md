@@ -43,6 +43,11 @@ pub trait UiShell: Send + Sync {
     fn show_message(&self, session: SessionId, seq: Seq);
     /// 給顯示對話的插件：之後每一次 `show_message` 的參數。
     fn shown_messages(&self) -> broadcast::Receiver<(SessionId, Seq)>;
+
+    /// A3：打開 Tasks 面板並把這個[背景命令](agent.md#背景命令)標出來。
+    fn show_job(&self, job: String);
+    /// 給顯示背景命令的插件：之後每一次 `show_job` 的 id。
+    fn shown_jobs(&self) -> broadcast::Receiver<String>;
 }
 
 /// 成功時可以有一段給使用者看的文字，失敗時是原因。
@@ -189,7 +194,7 @@ Mockup 在 [`mockups/`](mockups/)，每張有一個可以直接用瀏覽器打�
 | `workspace.tabs` | 對話和輸入框 | `ui-chat` | 6 |
 | `sidebar.right` | Review：修改過的檔案和 diff | `ui-review` | 7 |
 | `sidebar.right` | Files：檔案樹和檔案的內容 | `ui-files` | 7 |
-| `sidebar.right` | Tasks：計畫和子 agent | `ui-tasks` | 8 |
+| `sidebar.right` | Tasks：計畫、子 agent 和背景命令 | `ui-tasks` | 8 |
 | `panel.bottom` | 終端機 | `ui-terminal` | 7 |
 | `statusbar` | 連線、session 的狀態、模型、context、花費，以及插件的 StatusItem | `ui-status` | 6 |
 | `settings` | 設定頁，見[視窗的設定和狀態](#視窗的設定和狀態) | 好幾個 | 6 |
@@ -366,7 +371,7 @@ pub struct Alert {
 | `ui-review` | `sidebar.right`、`titlebar` | 修改過的檔案、diff、留言、還原、commit | 7 |
 | `ui-files` | `sidebar.right` | 檔案樹和唯讀的檔案內容 | 7 |
 | `ui-terminal` | `panel.bottom` | Agent 那台機器上的終端機 | 7 |
-| `ui-tasks` | `sidebar.right` | 目前的計畫、子 session | 8 |
+| `ui-tasks` | `sidebar.right` | 目前的計畫、子 session、背景命令（A3） | 8 |
 
 `ui-sessions`：
 
@@ -391,6 +396,7 @@ pub struct Alert {
   - 連續的、沒有副作用的呼叫收成一行摘要，例如「讀了 5 個檔案」，點開才列出每一個，右邊是讀到幾行或找到幾筆。
   - `write_file` 和 `edit_file` 顯示檔名和增減的行數，展開是 diff。Diff 從呼叫的參數算，所以沒有行號。
   - `shell` 顯示命令、執行中輸出的最後幾行、結束的狀態和花的時間。成功的收成一行，失敗的留著最後幾行。
+  - `shell_start`、`shell_stop`、`shell_read` 是一般的工具列：顯示命令或 job id、狀態和結果，有一個「Show job」按鈕發出 `UiShell::show_job`，打開 Tasks 面板並標出那個工作。`shell_start` 的核准卡片問「Run this command in the background?」，多一行說明它最多跑多久。
   - `update_plan` 在時間軸上列出每一步和它的狀態。同一個 turn 裡之後的更新改同一列。
   - `run_script` 顯示腳本和結果，裡面的核准請求照樣顯示成卡片。
 - 核准卡片照 tool 問不同的問題，例如「Run this command?」和「Edit this file?」，內容是命令或 diff，其他的 tool 顯示整份參數。按鈕是 Allow once、請求裡[每一條可以記住的規則](agent.md#模式和記住的規則)各一顆、Deny。按下記住的那一顆，範圍是這個 session；它旁邊的箭頭可以改選這個目錄。另有一個欄位寫「改成怎麼做」，送出就是附說明的拒絕。Enter 是 Allow once，Esc 是 Deny。巢狀的呼叫標出是哪個 tool 發起的。
@@ -430,7 +436,9 @@ pub struct Alert {
 `ui-tasks`：
 
 - 上半是目前的[計畫](agent.md#計畫)：每一項和它的狀態，跟著模型的更新變。
-- 下半是這個 session 開過的子 session：標題、狀態、花的時間，點了打開。分頁上寫著還有幾個在跑。
+- 中間是這個 session 開過的子 session：標題、狀態、花的時間，點了打開。分頁上寫著還有幾個在跑。
+- A3 起還有[背景命令](agent.md#背景命令)：命令、花的時間、狀態、最後幾行輸出和 Stop 按鈕。Stop 直接呼叫 `ShellJobs::stop`，不需要模型同意；按下後按鈕消失，狀態和輸出跟著訂閱更新。工作結束只改這一列，不自動開下一輪模型呼叫。這個區塊只在有工作時出現；server 沒有匯出 `tools.jobs` 或舊的 server 不認識它時整個不出現。`UiShell::show_job` 打開這個面板並標出指定的工作。
+- 分頁上的數字是還在跑的子 session。
 
 ## GUI 框架：gpui
 

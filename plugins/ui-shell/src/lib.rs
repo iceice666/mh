@@ -93,6 +93,7 @@ pub(crate) struct Shared {
     model: watch::Sender<ModelChoice>,
     inserts: broadcast::Sender<(Option<SessionId>, Insert)>,
     messages: broadcast::Sender<(SessionId, Seq)>,
+    jobs: broadcast::Sender<String>,
     /// The commands that the window lists. `window::Shell` has them, and sends them
     /// here for the plugins of the window.
     commands: watch::Sender<Vec<Contribution>>,
@@ -228,6 +229,7 @@ impl Plugin for UiShellPlugin {
             model: watch::Sender::default(),
             inserts: broadcast::Sender::new(INSERTS),
             messages: broadcast::Sender::new(INSERTS),
+            jobs: broadcast::Sender::new(INSERTS),
             commands: watch::Sender::default(),
             notifier: self.notifier.clone(),
         });
@@ -490,6 +492,15 @@ impl UiShell for Host {
 
     fn shown_messages(&self) -> broadcast::Receiver<(SessionId, Seq)> {
         self.shared.messages.subscribe()
+    }
+
+    fn show_job(&self, job: String) {
+        let _ = self.shared.jobs.send(job);
+        self.reveal("tasks");
+    }
+
+    fn shown_jobs(&self) -> broadcast::Receiver<String> {
+        self.shared.jobs.subscribe()
     }
 
     fn reveal(&self, name: &str) {

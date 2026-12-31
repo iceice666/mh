@@ -1395,11 +1395,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "contract-session",
+ "futures-util",
  "mh-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.27",
+ "tokio",
 ]
 
 [[package]]
@@ -7100,6 +7102,7 @@ dependencies = [
  "contract-auth",
  "contract-remote",
  "contract-terminal",
+ "contract-tools",
  "contract-ui",
  "contract-workspace",
  "futures-util",
@@ -7122,7 +7125,9 @@ dependencies = [
  "async-trait",
  "contract-agent",
  "contract-auth",
+ "contract-session",
  "contract-terminal",
+ "contract-tools",
  "contract-ui",
  "contract-workspace",
  "futures-util",
@@ -7142,6 +7147,7 @@ dependencies = [
  "contract-agent",
  "contract-auth",
  "contract-terminal",
+ "contract-tools",
  "contract-ui",
  "contract-workspace",
  "futures-util",
@@ -8681,12 +8687,16 @@ dependencies = [
  "async-trait",
  "contract-session",
  "contract-tools",
+ "futures-util",
  "mh-core",
+ "mh-profile",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -9068,6 +9078,7 @@ dependencies = [
  "async-trait",
  "contract-agent",
  "contract-llm",
+ "contract-tools",
  "contract-ui",
  "gpui",
  "gpui-component",

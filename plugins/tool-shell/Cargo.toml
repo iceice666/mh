@@ -11,14 +11,18 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+contract-session.workspace = true
 contract-tools.workspace = true
+futures-util.workspace = true
 mh-core.workspace = true
+mh-profile.workspace = true
 rustix = { workspace = true, features = ["process"] }
 serde = { workspace = true }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-contract-session.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

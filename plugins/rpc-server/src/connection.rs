@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use contract_agent::{AGENT_SERVICE, AgentService};
 use contract_auth::{AUTH_SERVICE, AuthService};
 use contract_terminal::{TERMINAL_SERVICE, TerminalService};
+use contract_tools::{ShellJobs, TOOLS_JOBS};
 use contract_ui::{UI_FEED, UiFeed};
 use contract_workspace::{WORKSPACE_SERVICE, WorkspaceService};
 use futures_util::stream::{BoxStream, FuturesUnordered};
@@ -37,6 +38,7 @@ pub struct Server {
     pub ui: Option<Arc<dyn UiFeed>>,
     pub workspace: Option<Arc<dyn WorkspaceService>>,
     pub terminal: Option<Arc<dyn TerminalService>>,
+    pub jobs: Option<Arc<dyn ShellJobs>>,
     /// The hash of the token. Its comparison says nothing about the token.
     pub token: [u8; 32],
     pub allow_remote_import: bool,
@@ -72,6 +74,7 @@ impl Server {
             || (service == UI_FEED && self.ui.is_some())
             || (service == WORKSPACE_SERVICE && self.workspace.is_some())
             || (service == TERMINAL_SERVICE && self.terminal.is_some())
+            || (service == TOOLS_JOBS && self.jobs.is_some())
     }
 
     pub async fn connection(&self, socket: TcpStream, peer: SocketAddr) {
@@ -128,6 +131,7 @@ impl Server {
             UI_FEED,
             WORKSPACE_SERVICE,
             TERMINAL_SERVICE,
+            TOOLS_JOBS,
         ];
         let services = services.into_iter().filter(|name| self.exports(name));
         let services = services.collect::<Vec<_>>().join(",");

@@ -79,6 +79,29 @@ impl Event for LinkWatch {
     type Mode = Notification;
 }
 
+/// `remote.services`: which Services the server of now offers. It is the list of the
+/// `mh-services` header of the handshake, and it is empty while there is no connection.
+///
+/// This is how an optional capability is offered: a server that does not know it does
+/// not list it, and a server that does not export it does not list it either. The
+/// window does not show the controls of a capability that is not there.
+///
+/// `rpc-client` answers. In a profile without it there is no answer.
+pub struct ServicesWatch {
+    pub answer: mpsc::UnboundedSender<watch::Receiver<Vec<String>>>,
+}
+
+impl fmt::Debug for ServicesWatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServicesWatch")
+    }
+}
+
+impl Event for ServicesWatch {
+    const NAME: &'static str = "remote.services";
+    type Mode = Notification;
+}
+
 /// A server that the client knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connection {

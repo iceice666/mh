@@ -503,10 +503,25 @@ impl Tool {
         }
     }
 
+    pub fn job_id(&self) -> Option<String> {
+        match self.name.as_str() {
+            "shell_start" | "shell_stop" => self
+                .output
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("job "))
+                .and_then(|rest| rest.split_once(':'))
+                .map(|(id, _)| id.trim().to_string())
+                .filter(|id| !id.is_empty()),
+            "shell_read" => self.text("id"),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self.name.as_str() {
             "write_file" | "edit_file" => Kind::Edit,
-            "shell" => Kind::Shell,
+            "shell" | "shell_start" => Kind::Shell,
             "run_script" => Kind::Script,
             name if READ_ONLY.contains(&name) => Kind::Read,
             _ => Kind::Other,

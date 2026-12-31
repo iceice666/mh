@@ -127,6 +127,7 @@ allow_remote_credential_import = false
 | `ui-tasks` | 有 | — | 有 | 8 |
 
 - `server` 的 `export` 在步驟 7 多兩個可以寫的名稱：`workspace.service` 和 `terminal.service`。內建的 `server` 兩個都列。不想讓連上來的人拿到 shell，就在自己的 profile 把 `terminal.service` 拿掉。
+- `export` 另一個可選的名稱是 `tools.jobs`：讓遠端 client 讀取和停止 server 上的[背景命令](agent.md#背景命令)。內建的 `server` 沒有列它，所以預設不提供。要開放時自己加進 `export`，並在 server 的 profile 設 `[plugin.tool-shell] background = true`。
 - `agent-default` 在步驟 8 多一個設定 `small_model`，給[壓縮](agent.md#壓縮)和[標題](agent.md#標題)用。沒寫就不產生標題，壓縮用 session 的模型。
 - 視窗能改的設定不在 profile 裡，見[視窗的設定和狀態](ui.md#視窗的設定和狀態)。Profile 還是只在啟動時讀一次。
 
@@ -141,6 +142,7 @@ allow_remote_credential_import = false
 | `snapshots/`：[每個 turn 的快照](workspace.md#快照) | Agent | 資料目錄 | 7 |
 | mh 開的 [worktree](workspace.md#worktree) | Agent | `$XDG_DATA_HOME/mh-worktrees/`，不在 mh 自己的目錄裡 | 7 |
 | `AGENTS.md`：每個 session 都讀的[指示檔](agent.md#指示檔) | Agent | 設定目錄 | 8 |
+| `shell-jobs.json`：[背景命令](agent.md#背景命令)的重啟記錄，不含 pid | Agent | 資料目錄 | A |
 
 ## Agent 的 direnv 環境
 
@@ -149,6 +151,19 @@ allow_remote_credential_import = false
 每次 agent 的 `shell` 工具通過原有的核准流程後，都會從該 session 的工作目錄用 `direnv exec` 啟動命令，不需要 shell hook，也不用重開 session。direnv 會自行尋找並檢查 `.envrc`；未核准或修改後尚未重新核准的 `.envrc` 會讓命令停止，mh 不會自動核准。找不到 direnv 時，`shell` 維持原有行為。這只影響 agent 的 shell 子程序，不會修改 mh 本身或使用者的互動終端機。
 
 若不想啟用，可在自己的 profile 用 `remove = ["workspace-direnv"]` 移除。
+
+## 背景命令
+
+`tool-shell` 的背景命令預設關閉，內建的 `desktop` 和 `server` 都沒有開啟，所以現有的 profile 沒有多出執行權限。要開啟，在自己的 profile 寫（例如 `~/.config/mh/desktop.toml`）：
+
+```toml
+[plugin.tool-shell]
+background = true
+```
+
+這會註冊 `shell_start`、`shell_jobs`、`shell_read` 和 `shell_stop`，行為、限制和無法保證回收的情形見[背景命令](agent.md#背景命令)。`mh run` 不管 profile 怎麼寫都不提供啟動工具，因為它只跑一個 prompt 就結束。[`explore`](agent.md#子-agent) 也沒有這四個工具。
+
+遠端 client 要用這個功能，server 的 `export` 要加 `tools.jobs`；沒有加時 client 得到 `not_exported`，視窗不顯示背景命令的區塊。`tools.jobs` 只在 server 有 `tool-shell` 而且 `background = true` 時有用，但 export 與否和 background 設定分開：export 是授權讓 client 看和停，background 是讓 agent 能啟動。
 
 ## 網頁搜尋
 

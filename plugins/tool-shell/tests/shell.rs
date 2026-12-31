@@ -79,7 +79,7 @@ async fn shell_with(wrapper: Option<Launcher>) -> Shell {
     let registry = Registry::default();
     let runtime = Runtime::new();
     runtime.add(Arc::new(registry.clone())).unwrap();
-    runtime.add(Arc::new(ToolShell)).unwrap();
+    runtime.add(Arc::new(ToolShell::default())).unwrap();
     if let Some(wrapper) = wrapper {
         runtime.add(Arc::new(wrapper)).unwrap();
     }

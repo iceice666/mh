@@ -31,6 +31,8 @@ pub struct Launch {
     pub profile: String,
     /// The directory in which mh was started is not the one for new sessions.
     pub no_directory: bool,
+    /// `mh run` does one prompt and ends, so it offers no background commands.
+    pub short_lived: bool,
     #[cfg(feature = "gui")]
     pub window: Option<Window>,
 }
@@ -49,6 +51,7 @@ impl Launch {
             paths,
             profile,
             no_directory: false,
+            short_lived: false,
             #[cfg(feature = "gui")]
             window: None,
         }
@@ -90,6 +93,7 @@ impl Launch {
         let cwd = std::env::current_dir().context("cannot find the working directory")?;
         let runtime = Runtime::new();
         let host = Host::new(self.paths.clone(), cwd, runtime.clone());
+        let host = host.short_lived(self.short_lived);
         let host = match self.no_directory {
             true => host.without_directory(),
             false => host,
@@ -190,7 +194,8 @@ pub async fn serve(
 }
 
 /// `mh run`: one prompt.
-pub async fn run(launch_: Launch, mut request: Request) -> anyhow::Result<ExitCode> {
+pub async fn run(mut launch_: Launch, mut request: Request) -> anyhow::Result<ExitCode> {
+    launch_.short_lived = true;
     let ready = CancellationToken::new();
     let (done, result) = mpsc::unbounded_channel();
     let wanted = |name: &str| !name.starts_with("ui-") && name != "cli-run";

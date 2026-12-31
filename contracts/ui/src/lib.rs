@@ -281,6 +281,11 @@ pub trait UiShell: Send + Sync {
     /// plugin that shows the conversation.
     fn shown_messages(&self) -> broadcast::Receiver<(SessionId, Seq)>;
 
+    /// Brings the tasks view to the front with this background command in view.
+    fn show_job(&self, job: String);
+    /// What [`show_job`](Self::show_job) sends, for the plugin that shows the jobs.
+    fn shown_jobs(&self) -> broadcast::Receiver<String>;
+
     /// Opens the side or the panel that has the view with this name, and brings the
     /// view to the front. Does nothing when there is no such view.
     fn reveal(&self, name: &str);

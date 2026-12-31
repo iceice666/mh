@@ -450,6 +450,28 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 - Process 在 turn 中途死掉時，下次啟動照[不變式](#log-的不變式)補齊。這個補救假設資料目錄只有一個 process 在寫，由[資料目錄的鎖](profiles.md#檔案位置)保證。
 - 核准政策是一個監聽 `tool.before` 的插件，不寫在 agent loop 裡。
 
+## 背景命令
+
+`tool-shell` 另有一組本機的背景命令工具，預設關閉。Profile 要在 `[plugin.tool-shell]` 寫 `background = true` 才註冊；`mh run` 永遠不提供，因為它只跑一個 prompt 就結束。唯讀的 `explore` 沒有這四個工具。
+
+| Tool | 效果 | 做什麼 |
+| --- | --- | --- |
+| `shell_start(command, timeout)` | 有副作用 | 在 session 的 `cwd` 用 `/bin/sh -c` 啟動命令，放進自己的 process group。立刻回傳 `job <id>: running`，不代表服務已就緒。 |
+| `shell_jobs()` | 無 | 列出這個 session 還留著的工作：id、狀態、期限、輸出位元組數、目錄和命令。模型在對話被壓縮後靠它找回工作。 |
+| `shell_read(id, cursor)` | 無 | 從 cursor 讀最多 32 KiB 的輸出，回傳下一個 cursor、被丟掉多少 bytes、是否還有更多，以及已知的退出原因。 |
+| `shell_stop(id)` | 有副作用 | 停止一個工作並等到 process 結束。已經結束的工作維持原本的狀態，重複呼叫得到同一個狀態。 |
+
+- 啟動和停止都走一般的 `tool.before` 核准。`shell_start` 的核准卡片寫明這是背景命令、在哪個目錄、最多跑多久。規則比對用 tool 名稱，所以以前對前景 `shell` 記下的命令開頭規則不會放行 `shell_start`；模型要求停止也要核准，使用者從視窗或 service 停止不需要模型同意。
+- 工作的 id 是新的 UUID，不重用；操作只吃 session 和 job id，不接受 pid。所有操作都在執行端核對 session，fork 和子 session 不繼承控制權。`ShellJobs` 是 `contracts/tools` 的本地 service，由 `tool-shell` 提供；`tools.jobs` 是它在 RPC 的名字。
+- 狀態是啟動中、執行中、已結束，終態只寫一次。結束的原因分得出正常退出、非零退出、被信號結束、啟動失敗、停止、逾時、中斷（刪除 session、卸載插件、正常關閉）和重啟後無法確認的未知。啟動失敗的工作不佔同時執行的名額；重複停止回傳原本的終態。
+- 成功回傳 id 之前取消（例如 turn 被取消，future 被丟掉），process group 被殺掉、工作被忘掉。id 交給模型之後，工作屬於 session：turn 結束或取消都不停止它。刪除 session、卸載 `tool-shell` 或正常關閉 runtime 時停止該 session 的工作並等到 process 回收。`agent-default` 刪除 session 時發出 `session.deleted`，`tool-shell` 和 `tools-core` 各自清理工作與截斷的輸出。
+- 初值：每個 session 同時 3 個、每個 runtime 12 個、預設 30 分鐘、上限 2 小時、每份輸出只留最後 1 MiB、一次讀最多 32 KiB、每個 session 留最近 10 個已結束的工作、整個 runtime 的輸出緩衝上限 64 MiB。輸出持續排空，不會塞住 pipe；執行中也能讀。
+- 正常關閉時還在執行的工作會停止並記成中斷。重啟後不接管舊的 process：資料目錄的 `shell-jobs.json` 只記工作、不記 pid；上次執行中或沒寫完結束原因的工作在下次啟動標成 `unknown`，不會被殺，也不會被當成自己的 process。
+- 不能保證回收的情形：
+  - Runtime 被強制殺掉（`SIGKILL`、crash 或斷電）時，它啟動的命令還會繼續跑。mh 下次啟動不知道哪些 pid 屬於它，所以不嘗試殺掉，只把記錄標成未知。使用者要自己找出並結束那些 process。
+  - 子程序自己離開 process group（例如用 `setsid`）時，group kill 碰不到它。Shell 結束後工作標成已結束，但那個子程序可能還在跑，也可能還占著連接埠或 pipe；mh 無法確認它消失，也不會再報告它的輸出。
+  - 停止後等 shell 被回收最多 10 秒；等不到時工作仍標成停止，log 會寫警告，mh 不保證 process 消失。
+
 ## Agent 這一層的其他 contract
 
 | Contract | 職責 | 第一版的實作 |
@@ -460,6 +482,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 | `AgentRegistry` | 註冊和列出 agent 定義 | 由 `agent-default` 提供 |
 | `Approvals` | 寫入核准請求，等使用者回答 | 由 `agent-default` 提供 |
 | `Questions` | 步驟 8：寫入問題，等使用者回答，見[問使用者](#問使用者) | 由 `agent-default` 提供 |
+| `ShellJobs` | 背景命令的列表、讀取、停止與訂閱，見[背景命令](#背景命令) | `tool-shell`；`rpc-client` 轉給 server |
 
 ## Tool
 

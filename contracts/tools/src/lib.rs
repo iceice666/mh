@@ -1,5 +1,9 @@
 //! The tool registry, one tool call, and the events around it.
 
+mod jobs;
+
+pub use jobs::*;
+
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
@@ -490,6 +494,10 @@ mod tests {
 
     #[test]
     fn a_rule_for_another_tool_looks_only_at_the_name() {
+        // A rule of the foreground shell does not allow a background start.
+        let bg = call("shell_start", json!({"command": "cargo test"}));
+        assert!(!rule(SHELL, Some("cargo test")).allows(&bg));
+        assert!(!rule(SHELL, None).allows(&bg));
         let write = rule("write_file", None);
         assert!(write.allows(&call("write_file", json!({"path": "a"}))));
         assert!(!write.allows(&call("edit_file", json!({"path": "a"}))));

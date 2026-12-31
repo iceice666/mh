@@ -36,7 +36,7 @@ fn results(log: &[SessionEvent]) -> Vec<ToolOutput> {
 fn approval() -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(approval_default::ApprovalDefault),
-        Arc::new(tool_shell::ToolShell),
+        Arc::new(tool_shell::ToolShell::default()),
     ]
 }
 

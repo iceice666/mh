@@ -1095,6 +1095,7 @@ impl Chat {
         match event {
             RowEvent::Show(session) => self.shell.show_session(Some(session.clone())),
             RowEvent::Review => self.shell.reveal(REVIEW),
+            RowEvent::Job(id) => self.shell.show_job(id.clone()),
             RowEvent::Fork(seq) => self.fork(*seq, cx),
             RowEvent::AskRestore(turn) => {
                 let scope = Scope::SinceTurn(turn.clone());

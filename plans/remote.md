@@ -11,7 +11,7 @@
 | `rpc-server` | `export` 列出的 Service，最多是 `AgentService`、`AuthService`、`UiFeed`；步驟 7 加 `WorkspaceService` 和 `TerminalService` | — | 開一個 listener，把請求轉給本機的 Service |
 | `rpc-client` | — | `AgentService`、`AuthService`、`UiFeed`；步驟 7 加 `WorkspaceService` 和 `TerminalService` | 連到 server，把方法呼叫轉成請求；發出連線狀態的事件；步驟 7 起管[連線的清單](#切換機器) |
 
-Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。步驟 7 加上[檔案和終端機](#檔案和終端機)的兩個，最多五個。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以沒有 `contrib-core` 的 profile 不匯出 `ui.feed` 就能啟動。
+Server 只匯出 profile 裡明確列出的 Service。第一版這張清單最多三個：`AgentService`、登入用的 `AuthService`、UI 貢獻用的 `UiFeed`。步驟 7 加上[檔案和終端機](#檔案和終端機)的兩個，最多五個；A3 再加一個可選的 [`tools.jobs`](#背景命令)。`rpc-server` 的 `requires` 只包含有匯出的 Service，所以沒有 `contrib-core` 的 profile 不匯出 `ui.feed` 就能啟動。
 
 WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自己的協定版本，server 在回應的 `mh-protocol` 帶自己的版本，在 `mh-services` 列出匯出的 Service，用逗號分開。Client 呼叫沒有匯出的 Service 時，`rpc-client` 的代理直接回傳 `not_exported`，不送出請求。`ui-shell` 遇到 `UiFeed` 沒有匯出，就當成沒有任何遠端貢獻；`ui-auth` 的登入 Command 則顯示錯誤。
 
@@ -113,6 +113,17 @@ WebSocket 的升級請求就是握手。Client 在 `mh-protocol` header 帶自�
 - `WorkspaceService::watch` 和終端機的 `subscribe` 都是沒有 `seq` 的訂閱。前者只送訊號，後者每次訂閱先送一份快照。
 - 終端機的位元組在 JSON 裡是 base64。
 - 讀檔最多 1 MB，終端機的快照受回捲的行數限制，所以都放得進一則訊息。
+
+## 背景命令
+
+步驟 A3。執行端的 `tool-shell` 管理[背景命令](agent.md#背景命令)的狀態，遠端 client 只能讀和停。`ShellJobs` 是 `contracts/tools` 的本地 contract，`tools.jobs` 是它經過 RPC 的名字；和 `workspace.service`、`terminal.service` 一樣是 `rpc-server` 的 `export` 可以列出的可選能力。內建的 `server` 沒有列它。
+
+- 方法：`tools.jobs.list(session)`、`tools.jobs.read(session, job, cursor)`、`tools.jobs.stop(session, job)`，以及沒有序號的訂閱 `tools.jobs.watch(session)`。
+- `watch` 每次訂閱（包括斷線後 `rpc-client` 自動重新訂閱）都先送一份 `Snapshot(Vec<JobInfo>)`，再送 `Changed(JobInfo)` 和 `Removed(JobId)`。Client 用 id 對齊自己記得的 cursor，先換掉清單，再從每個工作的 cursor 呼叫 `read` 補回斷線期間的輸出。結束狀態也在 snapshot 裡。`read` 以 cursor 定址，重讀不會重複；逾時或斷線後用同一個 cursor 重送是安全的。
+- 重試不會重複啟動：啟動只透過模型呼叫 `shell_start`，而 turn 的 `prompt` 重送用原本的 `RequestKey`，不會再呼叫模型一次；job id 不重用，所以 snapshot 裡出現的 id 一定是原本那個工作。`stop` 重送得到同一個終態，停兩次或兩個 client 同時停都只有一個終態。
+- 工作的狀態只存在執行端。工作結束只改工作的狀態，不寫 session 事件、不自動開下一個 turn；client 要靠 `watch`、`list` 和 `read` 才知道。
+- Server 沒有匯出 `tools.jobs`，或舊的 server 不認識這個 Service 時，`rpc-client` 的代理直接回傳 `not_exported`，視窗不顯示背景命令的區塊。`rpc-client` 另外回答 `remote.services` 事件：它回一個 `watch::Receiver<Vec<String>>`，內容是 handshake 的 `mh-services` 清單，連線中斷時是空的，重連或換 server 後再更新。能力靠這份清單廣告，所以協定版本不變：舊 client 會忽略多出來的名字，新 client 對沒有這個名字的 server 得到 `not_exported`。
+- `rpc-client` 的 `ShellJobs` 代理總是提供（`provides`），就像 `WorkspaceService` 和 `TerminalService`；沒有匯出時呼叫才會失敗。`JobsWatch`（`tools.jobs` 的本地事件）由 `rpc-client` 回答，讓視窗拿到這個代理；`desktop` 由 `tool-shell` 回答。
 
 ## 切換機器
 

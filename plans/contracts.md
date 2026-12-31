@@ -24,6 +24,7 @@ Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料�
 | `llm.service` | `Llm` |
 | `llm.protocols` | `LlmProtocols` |
 | `tools.registry` | `ToolRegistry` |
+| `tools.jobs` | `ShellJobs`，A3；本地由 `tool-shell` 提供，遠端是可選的 `export`，見[背景命令](remote.md#背景命令) |
 | `session.store` | `SessionStore` |
 | `ui.shell` | `UiShell` |
 | `ui.registry` | `UiRegistry` |
@@ -32,7 +33,7 @@ Contract 是放在 `contracts/` 底下的獨立 crate，只有 trait 和資料�
 | `terminal.service` | `TerminalService`，步驟 7 |
 | `agent.questions` | `Questions`，步驟 8 |
 
-Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [`ServiceKey`](runtime-core.md#plugin-介面)。`ui-native-api` 的 [`ViewHost`](ui.md#slot) 只有 Rust 的畫面插件會用，所以沒有字串名稱。步驟 7 的 [`Connections`](remote.md#切換機器) 是用事件交出來的，不是 Service，也沒有名稱。
+Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [`ServiceKey`](runtime-core.md#plugin-介面)。`session.deleted` 也不是 Service，是 `contracts/tools` 的通知事件：`agent-default` 刪除 session 時發出，`tool-shell` 和 `tools-core` 用它清理。`ui-native-api` 的 [`ViewHost`](ui.md#slot) 只有 Rust 的畫面插件會用，所以沒有字串名稱。步驟 7 的 [`Connections`](remote.md#切換機器) 是用事件交出來的，不是 Service，也沒有名稱。
 
 ## Registry
 

@@ -62,7 +62,7 @@ async fn setup(llm: FakeLlm, more: Vec<Arc<dyn Plugin>>) -> Setup {
     let mut plugins: Vec<Arc<dyn Plugin>> = vec![
         Arc::new(workspace.with_git_env(env.clone())),
         Arc::new(approval_default::ApprovalDefault),
-        Arc::new(tool_shell::ToolShell),
+        Arc::new(tool_shell::ToolShell::default()),
         probe,
     ];
     plugins.extend(more);

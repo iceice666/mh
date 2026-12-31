@@ -15,6 +15,7 @@ use anyhow::Context as _;
 use contract_agent::AgentService;
 use contract_auth::AuthService;
 use contract_terminal::TerminalService;
+use contract_tools::ShellJobs;
 use contract_ui::UiFeed;
 use contract_workspace::WorkspaceService;
 use mh_core::{Context, Manifest, Plugin, async_trait};
@@ -59,6 +60,9 @@ enum Export {
     /// This gives a shell to everybody who can connect.
     #[serde(rename = "terminal.service")]
     Terminal,
+    /// The background commands of the sessions. Optional like the other exports.
+    #[serde(rename = "tools.jobs")]
+    Jobs,
 }
 
 pub struct RpcServer {
@@ -106,6 +110,9 @@ impl Plugin for RpcServer {
         if self.exports(Export::Terminal) {
             manifest = manifest.requires::<dyn TerminalService>();
         }
+        if self.exports(Export::Jobs) {
+            manifest = manifest.requires::<dyn ShellJobs>();
+        }
         manifest
     }
 
@@ -134,6 +141,10 @@ impl Plugin for RpcServer {
             },
             terminal: match self.exports(Export::Terminal) {
                 true => Some(ctx.require::<dyn TerminalService>()?),
+                false => None,
+            },
+            jobs: match self.exports(Export::Jobs) {
+                true => Some(ctx.require::<dyn ShellJobs>()?),
                 false => None,
             },
             token: Sha256::digest(token.expose()).into(),
@@ -183,7 +194,7 @@ mod tests {
     fn unknown_settings_are_refused() {
         PluginConfig::assert_no_unknown_fields::<Settings>(
             "bind = \"[::1]:1\"\ntoken_file = \"t\"\n\
-             export = [\"agent.service\", \"workspace.service\", \"terminal.service\"]\n\
+             export = [\"agent.service\", \"workspace.service\", \"terminal.service\", \"tools.jobs\"]\n\
              allow_remote_credential_import = true",
         );
     }

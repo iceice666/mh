@@ -34,7 +34,7 @@ fn limits() -> Limits {
 fn plugins() -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(PtcQuickjs::with_limits(limits())),
-        Arc::new(ToolShell),
+        Arc::new(ToolShell::default()),
         Arc::new(ApprovalDefault),
     ]
 }

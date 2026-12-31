@@ -25,6 +25,9 @@ pub struct Host {
     /// The working directory of sessions that do not name one.
     /// The working directory of sessions that name none.
     pub cwd: Option<PathBuf>,
+    /// This process runs one prompt and ends, like `mh run`. Background commands are
+    /// not offered.
+    pub short_lived: bool,
     /// The runtime that will get the plugins.
     pub runtime: Runtime,
     keep: Arc<OnceLock<BTreeSet<String>>>,
@@ -48,6 +51,7 @@ impl Host {
         Self {
             paths,
             cwd: Some(cwd),
+            short_lived: false,
             runtime,
             keep: Arc::default(),
             #[cfg(feature = "gui")]
@@ -58,6 +62,12 @@ impl Host {
     /// Each session has to name its working directory.
     pub fn without_directory(mut self) -> Self {
         self.cwd = None;
+        self
+    }
+
+    /// This process runs one prompt and ends: no background commands.
+    pub fn short_lived(mut self, short_lived: bool) -> Self {
+        self.short_lived = short_lived;
         self
     }
 
@@ -151,7 +161,14 @@ impl Table {
             tool_fs::ToolFs::new(own.into())
         });
         table.add("tool-plan", |_| tool_plan::ToolPlan);
-        table.add("tool-shell", |_| tool_shell::ToolShell);
+        table.add_with("tool-shell", |host, config| {
+            let shell =
+                tool_shell::ToolShell::new(host.paths.data.clone()).with_settings(config)?;
+            Ok(match host.short_lived {
+                true => shell.with_background(false),
+                false => shell,
+            })
+        });
         table.add("tool-task", |_| tool_task::ToolTask);
         table.add("tool-web", |host| {
             tool_web::ToolWeb::new(host.paths.config.clone())

@@ -14,6 +14,7 @@ async-trait.workspace = true
 contract-agent.workspace = true
 contract-auth.workspace = true
 contract-terminal.workspace = true
+contract-tools.workspace = true
 contract-ui.workspace = true
 contract-workspace.workspace = true
 futures-util.workspace = true

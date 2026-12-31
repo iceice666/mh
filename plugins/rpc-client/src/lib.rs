@@ -16,8 +16,10 @@ use contract_agent::AgentService;
 use contract_auth::AuthService;
 use contract_remote::{
     Connection, ConnectionName, Connections, ConnectionsWatch, LinkChanged, LinkState, LinkWatch,
+    ServicesWatch,
 };
 use contract_terminal::TerminalService;
+use contract_tools::{JobsWatch, ShellJobs};
 use contract_ui::UiFeed;
 use contract_workspace::WorkspaceService;
 use mh_core::{Context, Manifest, Plugin, async_trait};
@@ -79,6 +81,8 @@ impl Plugin for RpcClient {
             // one of them, its calls say so.
             .provides::<dyn WorkspaceService>()
             .provides::<dyn TerminalService>()
+            // Optional like the two above: without an export the calls say so.
+            .provides::<dyn ShellJobs>()
     }
 
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
@@ -100,6 +104,12 @@ impl Plugin for RpcClient {
         let current = last.subscribe();
         ctx.on::<LinkWatch>(move |question: Arc<LinkWatch>| {
             let _ = question.answer.send(current.clone());
+            async { Ok(()) }
+        })?;
+        let services = link.services();
+        ctx.on::<ServicesWatch>(move |question: Arc<ServicesWatch>| {
+            let services = services.clone();
+            let _ = question.answer.send(services);
             async { Ok(()) }
         })?;
         let emitter = ctx.clone();
@@ -127,7 +137,13 @@ impl Plugin for RpcClient {
         link.tried().await;
         let wire = Arc::new(rpc_protocol::Remote(Wire(link.clone())));
         ctx.provide::<dyn WorkspaceService>(wire.clone())?;
-        ctx.provide::<dyn TerminalService>(wire)?;
+        ctx.provide::<dyn TerminalService>(wire.clone())?;
+        ctx.provide::<dyn ShellJobs>(wire.clone())?;
+        let for_jobs: Arc<dyn ShellJobs> = wire;
+        ctx.on::<JobsWatch>(move |question: Arc<JobsWatch>| {
+            let _ = question.answer.send(for_jobs.clone());
+            async { Ok(()) }
+        })?;
         let remote = Arc::new(Remote(link));
         ctx.provide::<dyn AgentService>(remote.clone())?;
         ctx.provide::<dyn AuthService>(remote.clone())?;
