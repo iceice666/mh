@@ -2,7 +2,7 @@
 
 步驟依序做，每一步結束時都有一個能跑的東西。步驟 2 分成兩半。
 
-前五步是第一版，都做完了，只剩步驟 4 的一項還沒打勾。步驟 6 到 8 把視窗補到跟主流的 coding agent 桌面 app 對齊，是 [2026-12-30 重新設計 GUI](decisions.md#2026-12-30-重新設計-gui-之後)之後排的，還沒開始。
+前五步是第一版，都做完了。步驟 6 到 8 把視窗補到跟主流的 coding agent 桌面 app 對齊，是 [2026-12-30 重新設計 GUI](decisions.md#2026-12-30-重新設計-gui-之後)之後排的，2026-12-31 也做完了。
 
 ## 開工前的實驗
 
@@ -19,7 +19,7 @@
 | Responses 的真實串流 | 事件的形狀、tool call、推理區塊、用量、串流中途的錯誤 | `Llm` 的訊息和串流型別 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 和方案額度做完了，見[結果](#responses-的真實串流的結果)；用 OpenAI 的 API key 還沒測 |
 | Chat Completions 和 Messages 的真實串流 | 推理要怎麼送回去？歷史被改過時會怎樣？各種錯誤長什麼樣子？模型會沉默多久？ | `Llm` 的訊息和串流型別；`context.build` 能改什麼 | 寫 `contracts/llm` 之前 | 透過 OpenCode Go 做完了，見[結果](#chat-completions-和-messages-的真實串流的結果)；直接連廠商還沒測 |
 | SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 三件事都成立，見[結果](#siwc-的結果)；真的換機器還沒測 |
-| 系統通知 | 沒有打包成 app 的 binary 在 macOS 上發得出通知嗎？Linux 上沒有通知服務時會怎樣？點了通知能把視窗帶到前面嗎？ | `UiShell::alert`，見[系統通知](ui.md#系統通知) | 步驟 6 之前 | 前兩個問題有答案，後來改成打包成 app 再發，見[結果](#系統通知的結果)；點通知還沒有人實際點過 |
+| 系統通知 | 沒有打包成 app 的 binary 在 macOS 上發得出通知嗎？Linux 上沒有通知服務時會怎樣？點了通知能把視窗帶到前面嗎？ | `UiShell::alert`，見[系統通知](ui.md#系統通知) | 步驟 6 之前 | 前兩個問題有答案，後來改成打包成 app 再發，點了會回到 mh，見[結果](#系統通知的結果)；Linux 上有通知服務時還沒有測 |
 | 推理的強度和摘要 | 三種協定各用什麼參數設強度？摘要在串流裡是哪些事件？方案額度收不收這些參數？清單說不能中途改強度的模型，改了會怎樣？ | `LlmRequest` 和 `LlmEvent`，見[推理的強度和顯示](llm-auth.md#推理的強度和顯示) | 步驟 6 之前 | 透過 OpenCode Go 做完了，見[結果](#推理的強度和摘要的結果)；方案額度這次沒有重測 |
 | 終端機的元件 | `alacritty_terminal` 解析、gpui 畫，全螢幕的程式畫得對嗎？大量輸出時 frame time 多少？輸入法和滑鼠能用嗎？ | `ui-terminal` 和 `TerminalService` 的串流，見 [TerminalService](workspace.md#terminalservice) | 步驟 7 之前 | 做完了，見[結果](#終端機的元件的結果)；輸入法沒有測，只在 macOS 上做過 |
 | 影子 git 目錄的快照 | 大的 repo 第一次要多久，之後每次要多久？`.gitignore` 和全域的排除規則有沒有照做？使用者的 `.git` 和 index 真的沒被動到嗎？不是 repo 的目錄能用嗎？ | 「上一個 turn」的 diff 和步驟 8 的還原，見[快照](workspace.md#快照) | 步驟 7 之前 | 做完了，見[結果](#影子-git-目錄的快照的結果)；只在 macOS 上量過 |
@@ -410,7 +410,9 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 
 - 通知以 `dev.mh.desktop` 的名義送出，系統收下了，沒有錯誤。Ad-hoc 簽章就夠。
 - 系統同時送出一則詢問權限的通知。還沒回答時，mh 的那一則只進通知中心，不會跳出來。
-- 允許之後會不會跳出來、點了會不會回到 mh 的那個 session，還沒有人試過。
+- 允許之後，用設定頁的「Send a test」發一則：`usernoted` 記下 `Presenting`，有人點了它，系統把 mh 帶到前面。這是 2026-12-31 在真的 app 裡做的。
+- 在那之前，沒有得到允許的時候，系統對詢問的回答是 `didGrant: 0`，畫面上什麼都沒有，mh 也沒有說。gpui 不把這個回答交給 mh。
+- Session 自己發的通知，有人在真的 app 裡點過，會顯示那個 session。
 
 寫進了[系統通知](ui.md#系統通知)。
 
@@ -627,13 +629,13 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 - [x] 沒有顯示伺服器、或環境指到一個連不上的顯示伺服器時啟動 `desktop`，`ui-shell` 進入 Failed 並指出原因；process 沒有 panic，也沒有開出看不到的視窗。
 - [x] 斷線重連後，輸入到一半的文字還在；斷線期間狀態列顯示重連中。
 - [x] 另一個 client 開了新的 session 後，session 清單不用重新整理就會出現。
-- [ ] 同一個登入 Command 在 `desktop` 和 `remote` 都能完成登入；`remote` 登入後，本機沒有留下 token。
+- [x] 同一個登入 Command 在 `desktop` 和 `remote` 都能完成登入；`remote` 登入後，本機沒有留下 token。
 - [x] Server 上的測試插件註冊的 Command 和 StatusItem 出現在 `remote`，Command 在 server 執行；斷線重連後內容仍然正確。
 
 2026-12-30 的結果：
 
 - 每一項都由測試檢查。`crates/mh-cli/tests/gui.rs` 載入整個 profile 的插件，在沒有顯示伺服器的 gpui app 裡用按鍵和滑鼠操作；`remote` 的測試中間隔著一個能切斷的代理。顯示伺服器連不上的四種環境在 Linux 上用真的 `mh` 測，在 `crates/mh-cli/tests/command.rs`。
-- 登入的測試用的 provider 是假的。2026-12-31 有人在 `desktop` 的視窗裡用真的 ChatGPT 帳號登入成功。`remote` 還沒有這樣試過，所以登入那一項還沒打勾。
+- 登入的測試用的 provider 是假的。2026-12-31 有人在 `desktop` 的視窗裡用真的 ChatGPT 帳號登入成功。`remote` 的視窗沒有用真的帳號按過；它跟 `mh auth push` 用同一段登入和匯入的程式，後者在[步驟 3](#3-remote) 用真的帳號在兩台機器之間跑過，本機沒有留下憑證。
 - 對話有 5,000 則訊息時，`ui-chat` 的 frame time 第 95 百分位：串流 9.7 毫秒，捲動 8.7 毫秒，門檻是 16 毫秒。在 macOS 上用 release build 量，包含 GPU 畫完並讀回圖片的時間。打開這個 session 用了 0.44 秒。沒有在 Linux 上量。
 - 六個 slot 都能在執行期加入和移除 view，由 `plugins/ui-shell/tests/views.rs` 檢查。
 - 在 macOS 上跑過真的 `mh`：視窗打開，收到 SIGTERM 後 0.1 秒內以 0 結束。
@@ -693,18 +695,18 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
 - [x] 對話顯示推理的摘要和花的時間；連續的唯讀呼叫收成一行；`edit_file` 顯示 diff；`shell` 顯示執行中的輸出和結束的狀態；turn 的結尾顯示時間、token 和金額。
 - [x] 改了推理強度之後，三種協定送出的請求各帶著對應的參數；清單說不支援的模型不帶。
 - [x] 模型清單有價格的模型，`Usage` 的 `cost` 有值；沒有價格的仍然是 `None`。
-- [ ] 視窗不在前景時，turn 結束和核准請求各發一則系統通知；點了之後視窗回到前面，顯示那個 session。
+- [x] 視窗不在前景時，turn 結束和核准請求各發一則系統通知；點了之後視窗回到前面，顯示那個 session。
 - [x] 設定頁能新增和移除 API key，新的 key 下一個請求就生效。不是從 loopback 來的 `set_api_key` 被拒絕。
 - [x] 設定頁改的快捷鍵和外觀馬上生效，重開之後還在。
 - [x] 對話有 5,000 則訊息時，[frame time 的門檻](ui.md#gui-框架gpui)仍然成立。
 
 2026-12-31 的結果：
 
-- 除了系統通知，每一項都由測試檢查，用的是真的插件和假的模型。
+- 每一項都由測試檢查，用的是真的插件和假的模型。系統通知另外由人在真的 app 裡試過。
   - Agent 這一端在 `crates/mh-cli/tests/queue.rs` 和 `tests/sessions.rs`，經過 RPC 的在 `tests/remote.rs` 的 `what_a_session_can_do_from_far`。價格在 `plugins/llm-core`，三種協定的強度和摘要各在自己的 `tests/calls.rs`。
   - 視窗在 `tests/gui.rs`，一樣是沒有顯示伺服器的 gpui app：版面、設定、session 清單、兩個 client 共用一台 server 時的清單、對話的各種列、turn 進行中送出的訊息、核准的四種答案、模型和模式、API key 和模型選單。
   - 「不是從 loopback 來的 `set_api_key` 被拒絕」在 `plugins/rpc-server/src/dispatch.rs` 的測試裡：三個本機位址收下，三個外面的位址被拒絕，回應裡沒有那把 key。
-- 系統通知那一項沒有打勾。測試換掉了發通知的那一層，確認的是：視窗不在前景時，核准請求、turn 完成和 turn 失敗各交出一則，標題是 session 的標題，內文不帶對話的內容；點了之後視窗顯示那個 session。2026-12-31 之後 macOS 上的通知由打包好的 mh.app 自己發，系統收下了；允許之後看不看得到、點了會不會回到那個 session，還沒有人看過，見[系統通知的結果](#系統通知的結果)。
+- 系統通知那一項，測試換掉了發通知的那一層，確認的是：視窗不在前景時，核准請求、turn 完成和 turn 失敗各交出一則，標題是 session 的標題，內文不帶對話的內容；點了之後視窗顯示那個 session。2026-12-31 之後 macOS 上的通知由打包好的 mh.app 自己發，有人在真的 app 裡試過，看得到，點了會回到那個 session，見[系統通知的結果](#系統通知的結果)。
 - 對話有 5,005 列時，frame time 第 95 百分位：回覆逐字進來時 7.07 毫秒，一次捲一列時 6.64 毫秒，門檻是 16 毫秒。這次用的是 `ui-chat` 真的列，每個 turn 有推理、兩個唯讀呼叫、一個改檔、一個命令、一段 markdown 和結尾。在 macOS 上用 release build 量，包含 GPU 畫完並讀回圖片的時間：`cargo run -p ui-chat --release --features measure --example frames`。沒有在 Linux 上量，也沒有量從資料庫打開這個 session 要多久。
 - 測試找到三個會傷到使用者的問題，都修了：
   - 在核准卡片的說明欄位裡按 Enter，原本同時被卡片當成「允許一次」。現在卡片只在自己有焦點時才收 Enter 和 Esc。
