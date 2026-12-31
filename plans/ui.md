@@ -306,10 +306,11 @@ pub struct Alert {
 - 發出 `Alert` 的是 `ui-sessions`。它用 `watch_sessions` 看得到每個 session 的狀態：開始等核准、turn 完成、turn 失敗。子 session 完成時不通知。
 - 標題是 session 的標題，內文只說發生了什麼事，不帶對話的內容，因為通知會出現在鎖定畫面上。
 - 每一種都可以在設定頁關掉。
-- 系統通知用 `notify-rust`。Linux 上走 session bus 的 `org.freedesktop.Notifications`；沒有 bus 或沒有通知服務時馬上得到錯誤，退回視窗裡的通知，不是錯誤。
-- macOS 上沒有打包成 app 的 binary 只能用舊的 API，借另一個 app 的名義發，見[實驗](milestones.md#系統通知的結果)。mh 借的是 Terminal：通知上的名稱和圖示是 Terminal 的。預設借的 Finder 會被系統拒絕，而且函式庫照樣回傳成功。
-- 所以在 macOS 上，回傳成功不代表使用者看得到。把 mh 打包成 app 之後才能改用 `UNUserNotificationCenter`，那時通知才是 mh 自己的。
-- 點了通知之後回到的是 mh 還是 Terminal，還沒有人實際點過。
+- Linux 上用 `notify-rust`，走 session bus 的 `org.freedesktop.Notifications`；沒有 bus 或沒有通知服務時馬上得到錯誤，退回視窗裡的通知，不是錯誤。
+- macOS 上用 gpui 自己的系統通知，它走 `UNUserNotificationCenter`，名稱和圖示是 mh 的。這只在 [mh.app](profiles.md#macos-的-app) 裡才有；直接執行的 binary（例如 `cargo run`）退回視窗裡的通知。原本借 Terminal 的名義發，2026-12-31 拿掉了，`mac-notification-sys` 也一起拿掉。
+- Linux 不用 gpui 的，雖然它底下也是 `notify-rust`：它送不出去時只寫 log，不會告訴 mh，就沒辦法退回視窗裡的通知。
+- 第一次要發通知時，系統才問使用者要不要允許，那一則本身可能只進通知中心。使用者不允許時 gpui 不會說，mh 也就不知道，兩邊都不會出現通知。
+- 每一則的 tag 都是新的 UUID，所以上一次執行留下來的通知被點到時，只會把 mh 帶到前面，不會跳到別的 session。
 
 ## 步驟 6 到 8 的 UI 插件
 

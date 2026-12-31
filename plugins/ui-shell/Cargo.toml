@@ -26,9 +26,6 @@ tracing.workspace = true
 ui-native-api.workspace = true
 uuid.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-mac-notification-sys.workspace = true
-
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust.workspace = true
 

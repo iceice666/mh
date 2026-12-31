@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The shape that macOS gives its icons: 824 of 1024, with round corners. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#171717"/>
+  <g fill="none" stroke="#fafafa" stroke-width="64" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M262 648V440M262 508a68 68 0 0 1 136 0V648M398 508a68 68 0 0 1 136 0V648"/>
+    <path d="M626 648V336M626 508a68 68 0 0 1 136 0V648"/>
+  </g>
+  <rect x="262" y="736" width="500" height="28" rx="14" fill="#2563eb"/>
+</svg>

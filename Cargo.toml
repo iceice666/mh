@@ -32,9 +32,8 @@ gpui-kit-assets = "=1.2.0"
 # `runtime_shaders` does without the Metal compiler of Xcode.
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 ignore = "0.4"
-# Only `ui-shell` shows notifications. The pair was tried in `probes/notify`.
-mac-notification-sys = "=0.6.16"
 notify = "9.0.1"
+# Only `ui-shell` shows notifications. Tried in `probes/notify`. On macOS gpui does it.
 notify-rust = "=4.19.1"
 portable-pty = "=0.9.0"
 # oxc is before 1.0 and breaks its interface often.

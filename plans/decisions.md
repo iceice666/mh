@@ -343,6 +343,8 @@ LLM：
 | 推理的顯示 | 協定插件另外交出一份看得懂的摘要；UI 不解讀原本的推理區塊 | 建議 |
 | API key 的管理 | `AgentService` 的 `list_providers` 和 `set_api_key`；預設只收 loopback 來的 | 建議 |
 | 系統通知 | `UiShell::alert`；視窗不在前景，或那個 session 不在畫面上才發 | 建議 |
+| macOS 的系統通知 | gpui 的，走 `UNUserNotificationCenter`；沒有打包時退回視窗裡的通知。原本借 Terminal 的名義發 | 建議 |
+| macOS 的 app | 自己的腳本建 `mh.app`，不用 `cargo-bundle`；從 Finder 打開時用 login shell 的環境變數 | 建議 |
 | 遠端協定的版本 | 改成 `2`，因為 `prompt` 和 `respond` 的參數變了 | 建議 |
 
 步驟 7，工作區和終端機：

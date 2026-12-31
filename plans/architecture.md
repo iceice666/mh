@@ -112,6 +112,9 @@ mh/
 ├── js/
 │   ├── types/                   # 給 JS 和 TS 插件用的 .d.ts 和 tsconfig.json
 │   └── examples/                # 範例插件
+├── packaging/
+│   └── macos/                   # 建 mh.app 的腳本、Info.plist、圖示
+├── justfile                     # 常用的命令：app、bundle、check
 ├── plans/                       # 這份 spec；mockups/ 是視窗的 mockup
 ├── flake.nix                    # dev shell，包括 Rust toolchain
 └── flake.lock                   # 釘住 Rust 版本

@@ -143,7 +143,11 @@ impl Screen {
         // The threads of tokio wake the tasks of this one.
         cx.executor().allow_parking();
         let (ui, app) = ui_thread();
-        cx.update(|cx| app.attach_to_test(cx));
+        cx.update(|cx| {
+            app.attach_to_test(cx);
+            // Without a name, the system of the test shows no notifications.
+            cx.set_app_identity("mh", "mh");
+        });
         Self { cx, ui }
     }
 
@@ -160,6 +164,26 @@ impl Screen {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// The title and the body of each notification that gpui gave to the system.
+    pub fn system_notifications(&self) -> Vec<(String, String)> {
+        let shown = self.cx.shown_system_notifications().into_iter();
+        shown
+            .map(|n| (n.title.to_string(), n.body.to_string()))
+            .collect()
+    }
+
+    /// Clicks on the notification of the system with this title.
+    pub fn click_system_notification(&mut self, title: &str) {
+        let mut shown = self.cx.shown_system_notifications().into_iter();
+        let shown = shown.find(|n| n.title == title);
+        let response = gpui::SystemNotificationResponse {
+            tag: shown.expect("a notification with this title").tag,
+            action_id: None,
+        };
+        self.cx.simulate_system_notification_response(response);
+        self.cx.run_until_parked();
     }
 
     pub fn windows(&self) -> usize {

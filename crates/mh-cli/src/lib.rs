@@ -1,5 +1,7 @@
 //! Puts the plugins of a profile together and runs them.
 
+#[cfg(all(feature = "gui", target_os = "macos"))]
+pub mod app;
 mod daemon;
 pub mod log;
 pub mod plugins;

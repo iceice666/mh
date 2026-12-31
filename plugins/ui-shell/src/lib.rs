@@ -60,10 +60,10 @@ impl UiShellPlugin {
         state: &Path,
     ) -> Self {
         Self {
+            notifier: alert::system(&ui),
             ui,
             closed,
             files: Files::new(config, state),
-            notifier: Arc::new(alert::System::default()),
         }
     }
 

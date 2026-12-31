@@ -200,6 +200,20 @@ default_model = "<provider>/<model>"
 - 沒有 systemd 的 Linux 不支援，用 `mh --profile server`。
 - 啟動時的錯誤寫在 state 目錄的 `daemon.log`，其餘的 log 跟平常一樣在 `mh.log`。
 
+## macOS 的 app
+
+`just app` 建好 `target/mh.app` 並打開它，`just bundle` 只建不開。兩個都是在 dev shell 裡執行 `packaging/macos/bundle.sh`：release build、`Info.plist`、圖示、簽章。
+
+- Bundle id 是 `dev.mh.desktop`。沒有設 `MH_SIGN_IDENTITY` 時是 ad-hoc 簽章，只能在自己的機器上用，而且每次重建之後 macOS 可能會重新詢問資料夾的權限。設成一張憑證的名稱就用那一張。公證和給別人安裝的版本還沒做。
+- Dev shell 會讓 binary 連到 `/nix/store` 裡的 `libiconv`，腳本把它改成系統的那一份。出現別的 `/nix/store` 函式庫時，腳本失敗。
+- App 用的是 `desktop` 這個 profile。要改就寫 `~/.config/mh/desktop.toml`，見[覆寫內建的 profile](#覆寫內建的-profile)；只有一次要用別的：`open target/mh.app --args --profile <name>`。
+
+從 Finder 或 Dock 打開時（在 app bundle 裡、工作目錄是 `/`、stderr 不是終端機），有三件事不一樣：
+
+- 環境變數只有系統的，`PATH` 裡沒有使用者裝的程式。所以 mh 先執行一次 `$SHELL -l -i` 讀出環境變數，再用它們重新執行自己，pid 不變。`$SHELL` 出錯或 10 秒內沒有回答時，寫一行 log，用系統的環境變數繼續。
+- 工作目錄 `/` 不是專案，所以等於加了 `--no-directory`：新的 session 要自己選目錄。
+- 沒有人看得到 stderr，所以啟動失敗的原因用對話框顯示。
+
 ## 檔案位置
 
 mh 照 XDG Base Directory 放檔案。有設環境變數就用環境變數，沒設就用預設值。macOS 上也用同一組路徑，不用 ~/Library。

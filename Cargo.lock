@@ -9013,7 +9013,6 @@ dependencies = [
  "futures-util",
  "gpui",
  "gpui-component",
- "mac-notification-sys",
  "mh-core",
  "notify-rust",
  "serde",

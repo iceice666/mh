@@ -119,15 +119,27 @@ fn main() -> ExitCode {
 }
 
 fn report(error: &anyhow::Error) {
+    tracing::error!("{error:#}");
+    #[cfg(all(feature = "gui", target_os = "macos"))]
+    if mh_cli::app::is_opened() {
+        return mh_cli::app::say(error);
+    }
     let _ = writeln!(std::io::stderr(), "error: {error:#}");
 }
 
-fn run(args: Args) -> anyhow::Result<ExitCode> {
+#[cfg_attr(not(all(feature = "gui", target_os = "macos")), expect(unused_mut))]
+fn run(mut args: Args) -> anyhow::Result<ExitCode> {
     let paths = Paths::from_env()?;
     paths
         .create()
         .context("cannot make the directories of mh")?;
     mh_cli::log::start(&paths.state, std::env::var("MH_LOG").ok().as_deref())?;
+    #[cfg(all(feature = "gui", target_os = "macos"))]
+    if args.command.is_none() && !args.no_directory && mh_cli::app::is_opened() {
+        let error = mh_cli::app::start_again();
+        tracing::warn!("mh goes on with the environment of the system: {error:#}");
+        args.no_directory = true;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
