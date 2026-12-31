@@ -306,6 +306,7 @@ pub struct Alert {
 - 發出 `Alert` 的是 `ui-sessions`。它用 `watch_sessions` 看得到每個 session 的狀態：開始等核准、turn 完成、turn 失敗。子 session 完成時不通知。
 - 標題是 session 的標題，內文只說發生了什麼事，不帶對話的內容，因為通知會出現在鎖定畫面上。
 - 每一種都可以在設定頁關掉。
+- 設定頁的「Send a test」馬上發一則，視窗在前景時也發，不管上面的開關。點了它，視窗回到前面並說點擊有回來；系統發不出去時，視窗說出原因。
 - Linux 上用 `notify-rust`，走 session bus 的 `org.freedesktop.Notifications`；沒有 bus 或沒有通知服務時馬上得到錯誤，退回視窗裡的通知，不是錯誤。
 - macOS 上用 gpui 自己的系統通知，它走 `UNUserNotificationCenter`，名稱和圖示是 mh 的。這只在 [mh.app](profiles.md#macos-的-app) 裡才有；直接執行的 binary（例如 `cargo run`）退回視窗裡的通知。原本借 Terminal 的名義發，2026-12-31 拿掉了，`mac-notification-sys` 也一起拿掉。
 - Linux 不用 gpui 的，雖然它底下也是 `notify-rust`：它送不出去時只寫 log，不會告訴 mh，就沒辦法退回視窗裡的通知。

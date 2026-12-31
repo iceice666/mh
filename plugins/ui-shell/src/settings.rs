@@ -287,7 +287,32 @@ impl Page {
         add("failed", "A turn failed", wanted.failed, |prefs, on| {
             prefs.notifications.failed = on;
         });
+        let send = cx.listener(|page: &mut Self, _, window, cx| page.try_out(window, cx));
+        let button = Button::new("try-out").label("Send a test").outline();
+        let about = "Sends one now. When nothing shows, allow mh in the notification settings \
+                     of the system, and turn off its focus mode.";
+        rows.push(self.row("Try it out", about, button.small().on_click(send), cx));
         rows
+    }
+
+    /// Sends a notification the way a session does, also while the window is in front.
+    fn try_out(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = self.shared.ui.clone();
+        let clicked = Box::new(move || {
+            ui.send(|cx| {
+                window::to_front(cx);
+                window::update(cx, |_, window, cx| {
+                    let text = "The click on the test came back to mh.".to_string();
+                    window::notify(text, false, window, cx);
+                });
+            });
+        });
+        let body = "Click it to come back to mh.";
+        let shown = self.shared.notifier.show("A test of mh", body, clicked);
+        if let Err(error) = shown {
+            let text = format!("The system shows no notifications of mh: {error}");
+            window::notify(text, true, window, cx);
+        }
     }
 
     /// Every command with a name, and the keys for it.

@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mh_cli::{BUILT_IN_PROFILES, Host, Table, Window, build};
@@ -17,11 +18,18 @@ use crate::common::FakeLlm;
 use crate::common::remote::TOKEN;
 
 /// Keeps the notifications that would go to the system, and what a click on each does.
+/// With the second one set, the system shows none.
 #[derive(Default)]
-pub struct Notifications(pub Mutex<Vec<(String, String, Option<ui_shell::Clicked>)>>);
+pub struct Notifications(
+    pub Mutex<Vec<(String, String, Option<ui_shell::Clicked>)>>,
+    pub AtomicBool,
+);
 
 impl ui_shell::Notifier for Notifications {
     fn show(&self, title: &str, body: &str, clicked: ui_shell::Clicked) -> Result<(), String> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err("nobody shows them".to_string());
+        }
         let shown = (title.to_string(), body.to_string(), Some(clicked));
         self.0.lock().unwrap().push(shown);
         Ok(())

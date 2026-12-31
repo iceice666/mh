@@ -200,6 +200,18 @@ fn the_settings_of_the_window() {
     });
     assert!(test.screen.has("Show or hide the bottom panel:"));
 
+    // A notification to try it out, while the window is in front. The click comes back.
+    test.screen.click("Notifications");
+    test.screen.click("Send a test");
+    let (title, _, clicked) = test.notification();
+    assert_eq!(title, "A test of mh");
+    clicked.expect("something to click")();
+    test.screen.shows("The click on the test came back to mh.");
+    test.notifications.1.store(true, Ordering::SeqCst);
+    test.screen.click("Send a test");
+    test.screen
+        .shows("The system shows no notifications of mh: nobody shows them");
+
     test.screen.click("Close the settings");
     test.screen.shows("Hide the left sidebar");
     test.screen.press("secondary-b");

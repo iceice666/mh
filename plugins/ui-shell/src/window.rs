@@ -130,6 +130,12 @@ pub fn remove_view(cx: &mut App, id: &ContributionId) {
     });
 }
 
+/// Brings the window to the user, who is in another program.
+pub fn to_front(cx: &mut App) {
+    cx.activate(true);
+    update(cx, |_, window, _| window.activate_window());
+}
+
 pub fn notify(text: String, is_error: bool, window: &mut Window, cx: &mut App) {
     // The notification itself says nothing to a screen reader, so its text is a part of
     // its content, with a label.
@@ -382,8 +388,7 @@ impl Shell {
             let clicked = Box::new(move || {
                 let to = shared.clone();
                 shared.ui.send(move |cx| {
-                    cx.activate(true);
-                    update(cx, |_, window, _| window.activate_window());
+                    to_front(cx);
                     to.session.send_replace(Some(session));
                 });
             });
