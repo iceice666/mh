@@ -22,9 +22,10 @@ use window::{Plugins, Test, says};
 /// What the view of the files says about itself.
 const PANEL: &str = "Files of the working directory";
 const NO_SESSION: &str = "This session does not exist yet";
-/// How the text of a call begins that had no connection to the server. The status bar
-/// has it too, after other words.
-const CUT: &str = "lost the connection to the server";
+/// How the text of a call begins that had no connection to the server: the second one
+/// after the client has tried to connect again. The status bar has them too, after other
+/// words.
+const CUT: [&str; 2] = ["lost the connection to the server", "cannot connect to "];
 
 /// Brings the view of the files to the screen. A narrow window hides the side, the
 /// user can have closed it, and other views can be in front.
@@ -79,9 +80,10 @@ fn remote(test: &Test, dir: &Path, addr: SocketAddr) -> (Runtime, Plugins) {
     (runtime, plugins)
 }
 
-/// Whether a text of the window begins with `start`.
-fn begins(screen: &mut Screen, start: &str) -> bool {
-    screen.text().iter().any(|text| text.starts_with(start))
+/// Whether the window says that a call had no connection.
+fn is_cut(screen: &mut Screen) -> bool {
+    let is_it = |text: &String| CUT.iter().any(|start| text.starts_with(start));
+    screen.text().iter().any(is_it)
 }
 
 /// How many texts of the window have `part` in them.
@@ -378,15 +380,14 @@ fn the_files_of_a_server() {
     assert!(says(&mut test.screen, "File there.txt"));
     test.screen.click("Directory docs, closed");
     test.screen.shows("Directory docs, open");
-    test.screen
-        .until("the failed call", |screen| begins(screen, CUT));
+    test.screen.until("the failed call", is_cut);
     assert!(!test.screen.has("guide.md"));
     // A session that comes to the screen now has no tree, and a way to ask again.
     test.screen.click("New session");
     test.screen.shows(NO_SESSION);
     test.screen.click("Hi");
     test.screen.shows("Try again");
-    assert!(begins(&mut test.screen, CUT));
+    assert!(is_cut(&mut test.screen));
     assert!(!test.screen.has("File there.txt"));
     test.screen.click("Try again");
 
@@ -396,7 +397,7 @@ fn the_files_of_a_server() {
     test.screen.shows("File there.txt");
     test.screen
         .until("no error", |screen| !screen.has("Try again"));
-    assert!(!begins(&mut test.screen, CUT));
+    assert!(!is_cut(&mut test.screen));
     test.screen.click("Directory docs, closed");
     test.screen.shows("File docs/guide.md");
     test.wait(async move { runtime.shutdown().await });
