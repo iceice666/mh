@@ -46,8 +46,10 @@
                 rustfmt
                 rust-analyzer
 
-                # For ci/check-deps.sh.
+                # For ci/check.sh and ci/package-macos.sh.
+                actionlint
                 jq
+                shellcheck
 
                 # Sets LIBCLANG_PATH and the header search paths for the `bindgen` feature of
                 # rquickjs, which is needed on targets that have no pre-generated bindings.

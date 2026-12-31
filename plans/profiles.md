@@ -366,7 +366,7 @@ default_model = "<provider>/<model>"
 
 `just app` 建好 `target/mh.app` 並打開它，`just bundle` 只建不開。兩個都是在 dev shell 裡執行 `packaging/macos/bundle.sh`：release build、`Info.plist`、圖示、簽章。
 
-- Bundle id 是 `dev.mh.desktop`。沒有設 `MH_SIGN_IDENTITY` 時是 ad-hoc 簽章，只能在自己的機器上用，而且每次重建之後 macOS 可能會重新詢問資料夾的權限。設成一張憑證的名稱就用那一張。公證和給別人安裝的版本還沒做。
+- Bundle id 是 `dev.mh.desktop`。沒有設 `MH_SIGN_IDENTITY` 時是 ad-hoc 簽章，每次重建之後 macOS 可能會重新詢問資料夾的權限。設成一張憑證的名稱就用那一張。[GitHub 打包](#github-打包與發版)也用 ad-hoc 簽章，沒有公證；下載後 Gatekeeper 可能會擋下首次啟動。
 - Dev shell 會讓 binary 連到 `/nix/store` 裡的 `libiconv`，腳本把它改成系統的那一份。出現別的 `/nix/store` 函式庫時，腳本失敗。
 - App 用的是 `desktop` 這個 profile。要改就寫 `~/.config/mh/desktop.toml`，見[覆寫內建的 profile](#覆寫內建的-profile)；只有一次要用別的：`open target/mh.app --args --profile <name>`。
 
@@ -375,6 +375,13 @@ default_model = "<provider>/<model>"
 - 環境變數只有系統的，`PATH` 裡沒有使用者裝的程式。所以 mh 先執行一次 `$SHELL -l -i` 讀出環境變數，再用它們重新執行自己，pid 不變。`$SHELL` 出錯或 10 秒內沒有回答時，寫一行 log，用系統的環境變數繼續。
 - 工作目錄 `/` 不是專案，所以等於加了 `--no-directory`：新的 session 要自己選目錄。
 - 沒有人看得到 stderr，所以啟動失敗的原因用對話框顯示。
+
+### GitHub 打包與發版
+
+- 在 Actions 手動執行 `Release`（或 `gh workflow run release.yml --ref rewrite`）只會上傳 `mh-macos-arm64` artifact，不會建立 Release。GitHub 要求手動觸發的 workflow 先存在於預設分支。
+- 在要發行且已包含 workflow 的 commit 打 `vX.Y.Z` tag，版本要和根目錄 `Cargo.toml` 的 `[workspace.package]` 一致，例如 `v0.0.1`。推送該 tag 後，同一份 Ubuntu CI 和 macOS 打包都要通過，才會在 GitHub 建立 draft prerelease；確認內容和下載後的首次啟動，再手動發佈。
+- 產物是 `mh-<version>-macos-arm64.zip` 和對應的 `.zip.sha256`，只支援 Apple Silicon、macOS 14 以上。把兩檔下載到同一目錄後，用 `shasum -a 256 -c mh-<version>-macos-arm64.zip.sha256` 驗證下載。這份 app 沒有公證；簽章驗證通過不等於 Gatekeeper 會放行。
+- 本機可用 `nix develop --command ci/package-macos.sh target/release-artifacts` 重跑相同的打包和驗證。
 
 ## 檔案位置
 

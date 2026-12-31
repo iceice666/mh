@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  macos:
+    name: Package macOS (arm64)
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      commit: ${{ steps.package.outputs.commit }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@v32
+
+      - name: Build and verify ad-hoc signed ZIP
+        id: package
+        run: |
+          release_tag=''
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            release_tag="$GITHUB_REF_NAME"
+          fi
+          nix develop --command ci/package-macos.sh "$RUNNER_TEMP/mh-release" "$release_tag"
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: mh-macos-arm64
+          path: ${{ runner.temp }}/mh-release/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  draft:
+    name: Create draft prerelease
+    if: github.event_name == 'push'
+    needs: [check, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.macos.outputs.artifact-id }}
+          path: release-assets
+
+      - name: Attach verified assets to draft
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          BUILT_COMMIT: ${{ needs.macos.outputs.commit }}
+        run: |
+          archive="mh-${RELEASE_TAG#v}-macos-arm64.zip"
+          sha256sum --check "$archive.sha256"
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq .sha)
+          if [[ "$tag_commit" != "$BUILT_COMMIT" ]]; then
+            echo "Tag $RELEASE_TAG no longer points at the commit that was packaged." >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --prerelease --generate-notes \
+            --notes 'Apple Silicon, macOS 14 or later. This build is ad-hoc signed and not notarized. macOS may block the first launch.' \
+            "$archive" "$archive.sha256"

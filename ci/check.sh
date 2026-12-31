@@ -6,6 +6,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 set -x
+actionlint
+shellcheck ci/check.sh ci/check-deps.sh ci/package-macos.sh packaging/macos/bundle.sh
 cargo fmt --all --check
 ci/check-deps.sh
 # Without the features that the tests add, so a missing feature of a library shows.
