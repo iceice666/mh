@@ -2,6 +2,23 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Look up an API key without exporting the contents of .env to child processes.
+/// Read only the config directory, never a project's .env.
+pub fn env_key(config_dir: &Path, name: &str) -> Option<String> {
+    let nonempty = |value: String| {
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    std::env::var(name).ok().and_then(nonempty).or_else(|| {
+        let text = std::fs::read_to_string(config_dir.join(".env")).ok()?;
+        // Parse errors can include the secret itself. Skip malformed entries.
+        dotenvy::from_read_iter(text.as_bytes())
+            .flatten()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, value)| nonempty(value))
+    })
+}
+
 /// The four directories of mh, by the XDG Base Directory rules. macOS uses the same
 /// ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +86,13 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_environment_wins_over_dotenv() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "HOME=from-file\n").unwrap();
+        assert_eq!(env_key(dir.path(), "HOME"), std::env::var("HOME").ok());
+    }
 
     fn paths(vars: &[(&str, &str)]) -> Result<Paths, PathsError> {
         let find = |name: &str| vars.iter().find(|(n, _)| *n == name);

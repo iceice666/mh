@@ -12,14 +12,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub struct ToolWeb {
-    key_file: PathBuf,
+    config_dir: PathBuf,
 }
 
 impl ToolWeb {
     pub fn new(config_dir: PathBuf) -> Self {
-        Self {
-            key_file: config_dir.join("brave-search.key"),
-        }
+        Self { config_dir }
     }
 }
 
@@ -67,8 +65,8 @@ impl Plugin for ToolWeb {
 
         // Hosted search is configured independently in llm-core. Do not offer
         // a broken local function to models when the host has no search key.
-        if search::key(&self.key_file).is_some() {
-            let key_file = self.key_file.clone();
+        if search::key(&self.config_dir).is_some() {
+            let config_dir = self.config_dir.clone();
             let client = search::client()?;
             registry.register(&ctx, ToolDef {
                 name: "web_search".into(),
@@ -86,7 +84,7 @@ impl Plugin for ToolWeb {
                 concurrent: true,
                 run: ctx.callback(move |(call, _): (ToolCall, ToolCx)| {
                     let client = client.clone();
-                    let key = search::key(&key_file);
+                    let key = search::key(&config_dir);
                     async move {
                         let Some(key) = key else {
                             return ToolOutput::error("the Brave Search API key is missing");

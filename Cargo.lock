@@ -1842,6 +1842,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dotenvy"
+version = "0.15.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4736,6 +4742,7 @@ dependencies = [
 name = "mh-profile"
 version = "0.1.0"
 dependencies = [
+ "dotenvy",
  "serde",
  "tempfile",
  "thiserror 2.0.27",
@@ -8725,6 +8732,7 @@ dependencies = [
  "contract-tools",
  "html5ever",
  "mh-core",
+ "mh-profile",
  "reqwest 0.13.6",
  "serde",
  "serde_json",

@@ -66,8 +66,7 @@ pub struct Provider {
     pub settings: ProviderSettings,
     /// The protocols whose base URL the user set. A model list cannot change these.
     pub pinned: Vec<Protocol>,
-    /// Where the key can be instead of the environment.
-    key_file: PathBuf,
+    config_dir: PathBuf,
 }
 
 const BUILT_IN: [&str; 4] = ["openai", "anthropic", "opencode-zen", "opencode-go"];
@@ -185,7 +184,7 @@ pub fn providers(settings: &Settings, config_dir: &Path) -> Result<Vec<Provider>
             auth,
             settings: settings_of,
             pinned: user.map_or_else(Vec::new, |u| u.base_url.keys().copied().collect()),
-            key_file: config_dir.join("keys").join(name),
+            config_dir: config_dir.to_owned(),
         });
     }
     Ok(out)
@@ -213,15 +212,18 @@ impl ProviderSettings {
 }
 
 impl Provider {
-    /// The key in the environment. It comes before the one in the file.
+    /// Both the process environment and .env take precedence over keys/<provider>.
     fn key_in_env(&self) -> Option<String> {
         let variable = self.settings.api_key_env.as_deref()?;
-        let key = std::env::var(variable).ok()?.trim().to_string();
-        (!key.is_empty()).then_some(key)
+        mh_profile::env_key(&self.config_dir, variable)
+    }
+
+    fn key_file(&self) -> PathBuf {
+        self.config_dir.join("keys").join(self.id.as_str())
     }
 
     fn key_in_file(&self) -> Option<String> {
-        let key = std::fs::read_to_string(&self.key_file).ok()?;
+        let key = std::fs::read_to_string(self.key_file()).ok()?;
         let key = key.trim().to_string();
         (!key.is_empty()).then_some(key)
     }
@@ -244,23 +246,20 @@ impl Provider {
         use std::io::Write as _;
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
+        let key_file = self.key_file();
         let Some(key) = key else {
-            return match std::fs::remove_file(&self.key_file) {
+            return match std::fs::remove_file(&key_file) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
             };
         };
-        let dir = self.key_file.parent().unwrap_or(Path::new("."));
+        let dir = key_file.parent().unwrap_or(Path::new("."));
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true).mode(0o700).create(dir)?;
         // A reader sees the old key or the new one, never a half.
         // No provider has a name that begins with a dot.
-        let name = self
-            .key_file
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let new = self.key_file.with_file_name(format!(".{name}.new"));
+        let name = key_file.file_name().unwrap_or_default().to_string_lossy();
+        let new = key_file.with_file_name(format!(".{name}.new"));
         let _ = std::fs::remove_file(&new);
         let mut options = std::fs::OpenOptions::new();
         let mut file = options
@@ -271,7 +270,7 @@ impl Provider {
         let written = file
             .write_all(key.expose().trim().as_bytes())
             .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&new, &self.key_file));
+            .and_then(|()| std::fs::rename(&new, &key_file));
         if written.is_err() {
             let _ = std::fs::remove_file(&new);
         }
@@ -284,13 +283,16 @@ impl Provider {
         let key = self.key_in_env().or_else(|| self.key_in_file());
         key.map(Secret::new).ok_or_else(|| {
             let or_variable = match variable {
-                Some(name) => format!("set {name}, or "),
+                Some(name) => format!(
+                    "set {name} in the environment or {}, or ",
+                    self.config_dir.join(".env").display()
+                ),
                 None => String::new(),
             };
             let message = format!(
                 "there is no key for the provider `{}`: {or_variable}put it in the file {}",
                 self.id,
-                self.key_file.display()
+                self.key_file().display()
             );
             LlmError::new(LlmErrorKind::Auth, message)
         })
@@ -398,6 +400,23 @@ max_output = 100
             let error = table(&text).unwrap_err();
             assert!(error.contains(expected), "{text}: {error}");
         }
+    }
+
+    #[test]
+    fn dotenv_takes_precedence_over_the_key_file_and_is_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = toml_settings(
+            "providers = [\"openai\"]\n[provider.openai]\napi_key_env = \"MH_TEST_DOTENV_KEY\"",
+        );
+        let provider = providers(&settings, dir.path()).unwrap().remove(0);
+        provider.set_key(Some(&Secret::new("fallback"))).unwrap();
+        let file = dir.path().join(".env");
+        std::fs::write(&file, "export MH_TEST_DOTENV_KEY='a#b=c' # comment\n").unwrap();
+        assert_eq!(provider.key_source(), KeySource::Env);
+        assert_eq!(provider.key().unwrap().expose(), "a#b=c");
+        std::fs::write(file, "MH_TEST_DOTENV_KEY=\n").unwrap();
+        assert_eq!(provider.key_source(), KeySource::File);
+        assert_eq!(provider.key().unwrap().expose(), "fallback");
     }
 
     #[test]

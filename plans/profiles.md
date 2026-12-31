@@ -188,6 +188,19 @@ background = true
 
 遠端 client 要用這個功能，server 的 `export` 要加 `tools.jobs`；沒有加時 client 得到 `not_exported`，視窗不顯示背景命令的區塊。`tools.jobs` 只在 server 有 `tool-shell` 而且 `background = true` 時有用，但 export 與否和 background 設定分開：export 是授權讓 client 看和停，background 是讓 agent 能啟動。
 
+## API 金鑰
+
+在跑 agent 的機器上，把需要的金鑰放進 `~/.config/mh/.env`。有設絕對路徑的 `XDG_CONFIG_HOME` 時，改用 `$XDG_CONFIG_HOME/mh/.env`。建議檔案權限設為 `0600`。
+
+```dotenv
+OPENAI_API_KEY=...
+ANTHROPIC_API_KEY=...
+OPENCODE_API_KEY=...
+BRAVE_SEARCH_API_KEY=...
+```
+
+自訂 provider 用 `api_key_env` 指定的名稱。mh 依序查找行程的環境變數、設定目錄的 `.env`、個別金鑰檔（`keys/<provider>` 或 `brave-search.key`），取第一個非空值。每次請求都會重讀檔案。mh 不會搜尋專案目錄的 `.env`，也不會把設定目錄的 `.env` 匯出給 shell。
+
 ## 網頁搜尋
 
 在跑 agent 的機器上設定。單機用 `~/.config/mh/desktop.toml`，遠端連線用 server 上的 `~/.config/mh/server.toml`，改完重新啟動 mh。以下範例同時啟用兩家原生搜尋，已有 profile 時只合併需要的欄位。Server 的 `extends` 改成 `"server"`。
@@ -208,7 +221,7 @@ native_web_search = true
 內建的 `desktop` 和 `server` 也載入 [`tool-web`](agent.md#網頁工具)，提供兩個本機工具。
 
 - `web_fetch` 讀取公開網頁，不需要金鑰。
-- `web_search` 使用 [Brave Search API](https://api-dashboard.search.brave.com/documentation/services/web-search)。啟動時設定環境變數 `BRAVE_SEARCH_API_KEY`，或把金鑰放進設定目錄的 `brave-search.key` 純文字檔，建議權限 `0600`。環境變數優先。啟動時沒有金鑰就不註冊這個工具。已註冊後每次呼叫都重讀金鑰。
+- `web_search` 使用 [Brave Search API](https://api-dashboard.search.brave.com/documentation/services/web-search)。依照 [API 金鑰](#api-金鑰) 設定 `BRAVE_SEARCH_API_KEY` 或 `brave-search.key`。啟動時沒有金鑰就不註冊這個工具，首次加入金鑰後要重啟 mh。
 
 模型使用原生搜尋時，工具清單省略同名的本機搜尋，仍保留 `web_fetch`。關閉原生搜尋後，若有 Brave 金鑰就能使用本機搜尋。若要關閉這兩個本機工具，可在 `[profile]` 加上 `remove = ["tool-web"]`。原生搜尋的開關獨立生效。
 
@@ -268,7 +281,7 @@ default_model = "<provider>/<model>"
 - 服務檔是 `~/Library/LaunchAgents/dev.mh.daemon.plist` 或 `~/.config/systemd/user/mh.service`。有這個檔案就是有 daemon，`stop` 會刪掉它。一個使用者只有一個 daemon。
 - Daemon 不綁在某個目錄上，沒有預設的工作目錄：視窗裡[選一個](ui.md#第一版的-ui-插件)，`mh run --profile remote` 要加 `--cwd`。服務檔裡的 `--no-directory` 就是這個意思，`mh --profile <name>` 也可以加。
 - 服務檔記下 `mh` 的路徑，以及 `HOME`、`PATH`、`SHELL`、語言、`MH_LOG` 和 XDG 的環境變數。這些要改就 `stop` 再 `start`；換了 `mh` 的 binary 或改了 profile 只要 `restart`。
-- API key 不會寫進服務檔。只放在環境變數裡的 key，daemon 看不到，要放進 key 檔案。
+- API key 不會寫進服務檔。只放在啟動指令環境裡的 key，daemon 看不到，可以放進設定目錄的 `.env` 或個別金鑰檔。
 - 不正常結束時會自動重新啟動，systemd 等 5 秒，launchd 大約 10 秒。
 - Linux 上使用者登出後服務會停，除非執行過 `loginctl enable-linger`。沒有的話，`start` 會提醒。
 - 沒有 systemd 的 Linux 不支援，用 `mh --profile server`。

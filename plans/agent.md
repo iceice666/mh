@@ -655,7 +655,7 @@ pub struct ProviderInfo {
 
 - `list_providers` 回傳 `llm-core` 的 provider 表裡的每一個。登入的狀態還是問 [`AuthService::status`](llm-auth.md#在-server-上登入)。
 - `set_api_key` 把 key 寫進那台機器設定目錄的 `keys/<provider>`，權限 `0600`；`None` 是刪掉這個檔案。Key 每次請求都重讀，所以不用重啟。
-- 環境變數裡有 key 時它優先，檔案裡的用不到。`list_providers` 說得出現在用的是哪一個。
+- `list_providers` 用 `Env` 表示 key 來自行程的環境變數或設定目錄的 [`.env`](profiles.md#api-金鑰)。兩者都沒有 key 時才用 `keys/<provider>`，來源顯示為 `File`。
 - 這兩個呼叫由 `agent-default` 轉給 `Llm`，跟 `list_models` 一樣，`Llm` 多兩個對應的方法。
 - Key 會經過遠端連線，所以 `rpc-server` 預設只接受從 loopback 來的 `set_api_key`，規則跟 [`import`](llm-auth.md#在-server-上登入) 一樣。
 - Key 不寫進 log，也不出現在任何回傳值裡。

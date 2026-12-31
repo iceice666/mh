@@ -10,12 +10,12 @@ pub const MAX_QUERY: usize = 400;
 pub const MAX_COUNT: usize = 10;
 const MAX_BODY: usize = 1024 * 1024;
 
-pub fn key(file: &Path) -> Option<String> {
-    let nonempty = |s: &String| !s.trim().is_empty();
-    std::env::var("BRAVE_SEARCH_API_KEY")
-        .ok()
-        .filter(nonempty)
-        .or_else(|| std::fs::read_to_string(file).ok().filter(nonempty))
+pub fn key(config_dir: &Path) -> Option<String> {
+    mh_profile::env_key(config_dir, "BRAVE_SEARCH_API_KEY").or_else(|| {
+        std::fs::read_to_string(config_dir.join("brave-search.key"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    })
 }
 
 pub fn client() -> reqwest::Result<Client> {

@@ -225,7 +225,7 @@ impl Accounts {
     fn key_row(&self, provider: &ProviderInfo, cx: &mut Context<Self>) -> AnyElement {
         let id = provider.id.clone();
         let state = match provider.key {
-            KeySource::Env => State::Good("API key from the environment".to_string()),
+            KeySource::Env => State::Good("API key from the environment or .env".to_string()),
             KeySource::File => State::Good(format!("API key in the file keys/{id}")),
             KeySource::None => State::Missing("No key. Its models do not answer.".to_string()),
         };

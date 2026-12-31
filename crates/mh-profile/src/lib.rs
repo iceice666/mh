@@ -8,6 +8,6 @@ mod profile;
 mod source;
 
 pub use crate::config::{NoSettings, PluginConfig};
-pub use crate::paths::{Paths, PathsError};
+pub use crate::paths::{Paths, PathsError, env_key};
 pub use crate::profile::{Enabled, Profile, Profiles};
 pub use crate::source::{ConfigError, Sources};

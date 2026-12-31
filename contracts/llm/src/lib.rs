@@ -131,7 +131,7 @@ pub struct ProviderInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeySource {
-    /// The environment variable has a key. A key in the file is not used then.
+    /// The process environment or the config directory's .env supplies the key.
     Env,
     /// The file `keys/<provider>` in the config directory.
     File,

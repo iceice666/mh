@@ -60,7 +60,7 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 - 非 2xx 的回應要自己看 status，reqwest 不把它當成錯誤。錯誤的 body 各家形狀不同，也可能不是 JSON：找得到 `error.message` 就用，找不到就用整段文字。
 - 分辨失敗的種類時，逾時看 reqwest 的 `is_timeout()`，連不上看 `is_connect()`。連線中途斷掉落在 `is_decode()`，不是 `is_body()`。
 - 用量上限不重試。方案額度回傳 429 `subscription_sharing_usage_limit_exceeded` 時，turn 直接以失敗結束，訊息請使用者到 ChatGPT 設定的 Usage 頁查看。
-- API key 的讀取順序：環境變數優先，其次是設定目錄裡的檔案 `keys/<provider>`。每次請求都重讀，所以換 key 不用重啟。
+- API key 依序從環境變數、設定目錄的 [`.env`](profiles.md#api-金鑰) 和 `keys/<provider>` 讀取。每次請求都重讀，所以換 key 不用重啟。
 - `Usage` 的 `cost` 從步驟 6 起用模型清單的價格算，見[花費](#花費)。
 - 方案額度只有 provider `openai` 能設。`llm-core` 啟動時拒絕其他 provider，以及設成其他協定的模型。
 - Messages 的 `max_tokens` 是必填。用模型清單的 `limit.output`，最多 64000；清單沒有時用 32000。

@@ -19,6 +19,7 @@ alacritty_terminal = "=0.26.0"
 async-trait = "0.1"
 base64 = "0.22"
 clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+dotenvy = "0.15"
 eventsource-stream = "0.2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # `grep` and `glob` of the agent: names with `**`, and what `.gitignore` leaves out.

@@ -937,6 +937,35 @@ async fn a_window_needs_a_display_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_the_config_directory_supplies_a_dotenv_file() {
+    let (url, bodies) = model_server(vec![vec![item(0, message("Ready")), done()]]).await;
+    let home = home(&url);
+    let search = || {
+        let mut command = mh(home.path(), &["run", "Search"]);
+        command.env_remove("TEST_KEY");
+        output(command)
+    };
+    std::fs::write(home.path().join("work/.env"), "TEST_KEY=project-key\n").unwrap();
+    let (status, _, err) = search().await;
+    assert!(!status.status.success());
+    assert!(err.contains("set TEST_KEY"), "{err}");
+
+    std::fs::write(
+        home.path().join("config/mh/.env"),
+        "TEST_KEY='model-key'\nBRAVE_SEARCH_API_KEY=search-key\n",
+    )
+    .unwrap();
+    let (status, _, err) = search().await;
+    assert!(status.status.success(), "{err}");
+    let requests = bodies.lock().unwrap();
+    let body = &requests[0];
+    let tools = body["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "web_search"));
+    assert!(!body.to_string().contains("model-key"));
+    assert!(!body.to_string().contains("search-key"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn web_search_is_off_local_or_hosted_for_the_same_profile() {
     let mut cited = message("Found.");
     cited["content"][0]["annotations"] = json!([{
