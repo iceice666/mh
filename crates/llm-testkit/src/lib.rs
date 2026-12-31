@@ -130,7 +130,9 @@ pub async fn call_all(
     let streamed = Arc::new(Mutex::new((String::new(), String::new())));
     let seen = streamed.clone();
     let sink = LlmSink::new(move |event| match event {
-        LlmEvent::Text(text) => seen.lock().unwrap().0.push_str(&text),
+        LlmEvent::Text(text) | LlmEvent::PhasedText { text, .. } => {
+            seen.lock().unwrap().0.push_str(&text)
+        }
         LlmEvent::Reasoning(text) => seen.lock().unwrap().1.push_str(&text),
         LlmEvent::WebSearch { .. } => {}
         LlmEvent::Retry { .. } => unreachable!("only llm-core retries"),

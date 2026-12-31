@@ -68,8 +68,12 @@ impl Conversation {
                 }
                 Change::Work(group) => {
                     let seconds = self.transcript.works()[group].seconds;
-                    let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
-                    self.summaries.push(row);
+                    if let Some(row) = self.summaries.get(group) {
+                        row.update(cx, |row, cx| row.set(Entry::Work(seconds), cx));
+                    } else {
+                        let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
+                        self.summaries.push(row);
+                    }
                     let items = self.transcript.layout(|_| false);
                     let len = items.len();
                     self.visible = items;
@@ -266,6 +270,7 @@ pub fn measure() -> (f64, f64) {
             attempt: 0,
             offset,
             text: word.to_string(),
+            phase: None,
         });
         offset += word.len() as u64;
         let mut delta = Some(delta);

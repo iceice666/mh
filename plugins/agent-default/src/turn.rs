@@ -362,6 +362,7 @@ impl Service {
                 reply,
                 attempt: 0,
                 text: String::new(),
+                phases: Vec::new(),
             });
         }
         let sink = {
@@ -387,13 +388,10 @@ impl Service {
             content.retain(|block| matches!(block, Block::Text { text, .. } if !text.is_empty()));
             // Not every provider finishes the text item of a reply that it cuts.
             let finished: String = content.iter().filter_map(text_in).collect();
-            let shown = session.data().reply.as_ref().map(|r| r.text.clone());
-            let shown = shown.unwrap_or_default();
-            if let Some(rest) = shown.strip_prefix(&finished).filter(|t| !t.is_empty()) {
-                content.push(Block::Text {
-                    text: rest.to_string(),
-                    phase: None,
-                });
+            if let Some(shown) = session.data().reply.as_ref()
+                && shown.text.starts_with(&finished)
+            {
+                content.extend(partial_text(shown, finished.len()));
             }
         }
         let message = SessionEvent::AssistantMessage {
@@ -468,10 +466,7 @@ impl Service {
                 turn: turn.clone(),
                 reply: partial.reply,
                 origin: None,
-                content: vec![Block::Text {
-                    text: partial.text,
-                    phase: None,
-                }],
+                content: partial_text(&partial, 0).collect(),
                 usage: Usage::default(),
                 incomplete: true,
             });
@@ -575,33 +570,29 @@ fn show(session: &Session, of_turn: &TurnId, of_reply: u32, event: LlmEvent) {
     else {
         return;
     };
-    let (turn, reply_number) = (reply.turn.clone(), reply.reply);
-    let live = match event {
+    let live = apply_event(reply, &mut data.reasoned, event);
+    // An error means that nobody watches.
+    let _ = session.live.send(live);
+}
+
+fn apply_event(reply: &mut ReplySnapshot, reasoned: &mut u64, event: LlmEvent) -> LiveEvent {
+    match event {
         LlmEvent::WebSearch { id, status, query } => LiveEvent::WebSearch {
-            turn,
-            reply: reply_number,
+            turn: reply.turn.clone(),
+            reply: reply.reply,
             attempt: reply.attempt,
             id,
             status,
             query,
         },
-        LlmEvent::Text(text) => {
-            let offset = reply.text.len() as u64;
-            reply.text.push_str(&text);
-            LiveEvent::AssistantDelta {
-                turn,
-                reply: reply_number,
-                attempt: reply.attempt,
-                offset,
-                text,
-            }
-        }
+        LlmEvent::Text(text) => append_text(reply, text, None),
+        LlmEvent::PhasedText { text, phase } => append_text(reply, text, Some(phase)),
         LlmEvent::Reasoning(text) => {
-            let offset = data.reasoned;
-            data.reasoned += text.len() as u64;
+            let offset = *reasoned;
+            *reasoned += text.len() as u64;
             LiveEvent::ReasoningDelta {
-                turn,
-                reply: reply_number,
+                turn: reply.turn.clone(),
+                reply: reply.reply,
                 attempt: reply.attempt,
                 offset,
                 text,
@@ -611,18 +602,44 @@ fn show(session: &Session, of_turn: &TurnId, of_reply: u32, event: LlmEvent) {
         LlmEvent::Retry { error, wait } => {
             reply.attempt += 1;
             reply.text.clear();
-            data.reasoned = 0;
+            reply.phases.clear();
+            *reasoned = 0;
             LiveEvent::Retrying {
-                turn,
-                reply: reply_number,
+                turn: reply.turn.clone(),
+                reply: reply.reply,
                 attempt: reply.attempt,
                 error,
                 wait_ms: wait.as_millis().try_into().unwrap_or(u64::MAX),
             }
         }
-    };
-    // An error means that nobody watches.
-    let _ = session.live.send(live);
+    }
+}
+
+fn append_text(reply: &mut ReplySnapshot, text: String, phase: Option<String>) -> LiveEvent {
+    let offset = reply.text.len() as u64;
+    if !text.is_empty() && reply.phases.last().and_then(|(_, p)| p.as_ref()) != phase.as_ref() {
+        reply.phases.push((offset, phase.clone()));
+    }
+    reply.text.push_str(&text);
+    LiveEvent::AssistantDelta {
+        turn: reply.turn.clone(),
+        reply: reply.reply,
+        attempt: reply.attempt,
+        offset,
+        text,
+        phase,
+    }
+}
+
+/// Preserve phases even when the provider never finishes the message item.
+fn partial_text(reply: &ReplySnapshot, skip: usize) -> impl Iterator<Item = Block> {
+    reply.runs().filter_map(move |(offset, text, phase)| {
+        let text = text.get(skip.saturating_sub(offset)..)?;
+        (!text.is_empty()).then(|| Block::Text {
+            text: text.to_owned(),
+            phase: phase.map(str::to_owned),
+        })
+    })
 }
 
 /// The outcome of a turn whose process died.
@@ -743,4 +760,79 @@ fn text_of(panic: &(dyn Any + Send)) -> &str {
     let text = panic.downcast_ref::<&str>().copied();
     text.or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("without a message")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phases_mark_the_first_final_answer_byte_per_attempt() {
+        let mut reply = ReplySnapshot {
+            turn: TurnId::new("turn"),
+            reply: 0,
+            attempt: 0,
+            text: String::new(),
+            phases: Vec::new(),
+        };
+        let mut reasoned = 0;
+        let phased = |text: &str, phase: &str| LlmEvent::PhasedText {
+            text: text.into(),
+            phase: phase.into(),
+        };
+        let event = apply_event(&mut reply, &mut reasoned, phased("…", "commentary"));
+        assert!(
+            matches!(event, LiveEvent::AssistantDelta { phase: Some(p), .. } if p == "commentary")
+        );
+        assert_eq!(reply.phases.len(), 1);
+        let event = apply_event(&mut reply, &mut reasoned, phased("Y", "final_answer"));
+        assert!(
+            matches!(event, LiveEvent::AssistantDelta { offset: 3, phase: Some(p), .. } if p == "final_answer")
+        );
+        apply_event(&mut reply, &mut reasoned, phased("es", "final_answer"));
+        assert_eq!(reply.text, "…Yes");
+        assert_eq!(
+            reply.runs().collect::<Vec<_>>(),
+            [
+                (0, "…", Some("commentary")),
+                (3, "Yes", Some("final_answer"))
+            ]
+        );
+        assert_eq!(
+            partial_text(&reply, 3).collect::<Vec<_>>(),
+            [Block::Text {
+                text: "Yes".into(),
+                phase: Some("final_answer".into())
+            }]
+        );
+
+        apply_event(
+            &mut reply,
+            &mut reasoned,
+            LlmEvent::Retry {
+                error: "busy".into(),
+                wait: std::time::Duration::ZERO,
+            },
+        );
+        assert!(reply.phases.is_empty());
+        let event = apply_event(&mut reply, &mut reasoned, LlmEvent::Text("ok".into()));
+        assert!(matches!(
+            event,
+            LiveEvent::AssistantDelta {
+                attempt: 1,
+                offset: 0,
+                phase: None,
+                ..
+            }
+        ));
+        let wire = serde_json::to_value(&event).unwrap();
+        assert!(wire["assistant_delta"].get("phase").is_none());
+        assert_eq!(serde_json::from_value::<LiveEvent>(wire).unwrap(), event);
+        let wire = serde_json::to_value(&reply).unwrap();
+        assert!(wire.get("phases").is_none());
+        assert_eq!(
+            serde_json::from_value::<ReplySnapshot>(wire).unwrap(),
+            reply
+        );
+    }
 }

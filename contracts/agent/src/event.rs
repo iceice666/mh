@@ -209,6 +209,9 @@ pub enum LiveEvent {
         /// Where `text` starts, in bytes, in the text of this attempt.
         offset: u64,
         text: String,
+        /// The provider's message phase, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
     },
     ToolProgress {
         turn: TurnId,

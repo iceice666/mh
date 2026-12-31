@@ -301,6 +301,11 @@ pub enum LlmEvent {
         query: Option<String>,
     },
     Text(String),
+    /// A text delta with the provider's message phase.
+    PhasedText {
+        text: String,
+        phase: String,
+    },
     /// A part of the readable reasoning, see [`Block::Reasoning`].
     Reasoning(String),
     /// The call failed and starts again. The text and the reasoning so far are not

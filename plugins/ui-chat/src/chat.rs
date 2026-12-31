@@ -1061,9 +1061,13 @@ impl Chat {
             }
             Change::Work(group) => {
                 let seconds = self.transcript.works()[group].seconds;
-                let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
-                cx.subscribe_in(&row, window, Self::on_row).detach();
-                self.summaries.push(row);
+                if let Some(row) = self.summaries.get(group) {
+                    row.update(cx, |row, cx| row.set(Entry::Work(seconds), cx));
+                } else {
+                    let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
+                    cx.subscribe_in(&row, window, Self::on_row).detach();
+                    self.summaries.push(row);
+                }
                 let following = self.scroller.read(cx).is_following_tail();
                 self.relayout(cx);
                 if following {

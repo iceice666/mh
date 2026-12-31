@@ -415,6 +415,28 @@ pub struct ReplySnapshot {
     /// The next delta starts at `text.len()`. The reasoning of the reply is not here:
     /// a subscriber that comes late shows it from where it is now.
     pub text: String,
+    /// Phase changes at UTF-8 byte offsets in `text`. Unmarked text has no phase.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<(u64, Option<String>)>,
+}
+
+impl ReplySnapshot {
+    /// Non-empty text runs with their byte offsets and phases, in stream order.
+    pub fn runs(&self) -> impl Iterator<Item = (usize, &str, Option<&str>)> {
+        let mut start = 0;
+        let mut phase = None;
+        self.phases
+            .iter()
+            .map(|(at, phase)| (*at as usize, phase.as_deref()))
+            .chain(std::iter::once((self.text.len(), None)))
+            .filter_map(move |(end, next)| {
+                let text = self.text.get(start..end)?;
+                let run = (start, text, phase);
+                start = end;
+                phase = next;
+                (!text.is_empty()).then_some(run)
+            })
+    }
 }
 
 /// What `watch_sessions` delivers.

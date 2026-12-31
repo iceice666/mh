@@ -85,6 +85,7 @@ impl Printer {
                 attempt,
                 offset,
                 text,
+                ..
             }) if turn == self.turn => self.text((reply, attempt), offset, &text),
             SessionItem::Live(LiveEvent::ToolProgress { turn, text, .. }) if turn == self.turn => {
                 prompt(&clean(&text));

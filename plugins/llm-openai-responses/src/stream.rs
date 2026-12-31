@@ -13,6 +13,8 @@ pub struct Reader {
     /// The finished items by `output_index`. Two items can be open at the same time, so
     /// they can finish in another order.
     items: BTreeMap<u64, Block>,
+    /// Message phases arrive before the text deltas, which carry only the index.
+    phases: BTreeMap<u64, String>,
     /// Some servers send URL annotations only as events, others on the item too.
     citations: BTreeMap<u64, Vec<Value>>,
     /// Keep the first id even when only some events carry one.
@@ -32,9 +34,15 @@ impl Reader {
         let response = &event["response"];
         let index = event["output_index"].as_u64().unwrap_or(u64::MAX);
         let stop = match event["type"].as_str().unwrap_or_default() {
+            "response.output_item.added" if event["item"]["type"] == "message" => {
+                if let Some(phase) = event["item"]["phase"].as_str() {
+                    self.phases.insert(index, phase.to_owned());
+                }
+                return Ok(None);
+            }
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
-                    sink.send(LlmEvent::Text(text.to_string()));
+                    sink.send(delta(text, self.phases.get(&index)));
                 }
                 return Ok(None);
             }
@@ -76,7 +84,8 @@ impl Reader {
             "response.output_item.done" => {
                 let item = &event["item"];
                 if let Some(mut block) = block(item) {
-                    if let Block::Text { text, .. } = &mut block {
+                    if let Block::Text { text, phase } = &mut block {
+                        *phase = phase.take().or(self.phases.remove(&index));
                         let pending = self.citations.remove(&index).unwrap_or_default();
                         let parts = item["content"].as_array().into_iter().flatten();
                         let annotations = parts
@@ -86,7 +95,7 @@ impl Reader {
                             append_citation(text, annotation);
                         }
                         if text.len() > before {
-                            sink.send(LlmEvent::Text(text[before..].to_string()));
+                            sink.send(delta(&text[before..], phase.as_ref()));
                         }
                     }
                     self.items.insert(index, block);
@@ -158,6 +167,16 @@ impl Reader {
         self.searches
             .insert(id.clone(), (status.clone(), query.clone()));
         sink.send(LlmEvent::WebSearch { id, status, query });
+    }
+}
+
+fn delta(text: &str, phase: Option<&String>) -> LlmEvent {
+    match phase {
+        Some(phase) => LlmEvent::PhasedText {
+            text: text.to_owned(),
+            phase: phase.clone(),
+        },
+        None => LlmEvent::Text(text.to_owned()),
     }
 }
 
@@ -244,7 +263,7 @@ mod tests {
     use SearchStatus::{Completed, Failed, Searching, Starting};
     use serde_json::json;
 
-    fn progress(events: &[Value]) -> Vec<LlmEvent> {
+    fn stream(events: &[Value]) -> (Vec<LlmEvent>, Vec<Block>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let sink = LlmSink::new(move |event| tx.send(event).unwrap());
         let mut reader = Reader::default();
@@ -253,8 +272,64 @@ mod tests {
         }
         let done = json!({"type":"response.completed", "response":{}});
         let reply = reader.read(&done, &sink).unwrap().unwrap();
-        assert!(reply.content.is_empty());
-        rx.try_iter().collect()
+        (rx.try_iter().collect(), reply.content)
+    }
+
+    fn progress(events: &[Value]) -> Vec<LlmEvent> {
+        let (events, content) = stream(events);
+        assert!(content.is_empty());
+        events
+    }
+
+    #[test]
+    fn interleaved_messages_keep_their_phases_through_citations_and_completion() {
+        let (events, content) = stream(&[
+            json!({"type":"response.output_item.added", "output_index":0,
+                "item":{"type":"message", "phase":"commentary"}}),
+            json!({"type":"response.output_item.added", "output_index":1,
+                "item":{"type":"message", "phase":"final_answer"}}),
+            json!({"type":"response.output_text.delta", "output_index":0, "delta":"Checking"}),
+            json!({"type":"response.refusal.delta", "output_index":1, "delta":"No"}),
+            json!({"type":"response.output_text.annotation.added", "output_index":1,
+                "annotation":{"type":"url_citation", "title":"Source", "url":"https://example.org"}}),
+            json!({"type":"response.output_item.done", "output_index":1, "item":{
+                "type":"message", "content":[{"type":"refusal", "refusal":"No"}]}}),
+            json!({"type":"response.output_item.done", "output_index":0, "item":{
+                "type":"message", "content":[{"type":"output_text", "text":"Checking"}]}}),
+            json!({"type":"response.output_text.delta", "output_index":2, "delta":"Plain"}),
+        ]);
+        let link = " [Source](https://example.org/)";
+        assert_eq!(
+            events,
+            [
+                LlmEvent::PhasedText {
+                    text: "Checking".into(),
+                    phase: "commentary".into()
+                },
+                LlmEvent::PhasedText {
+                    text: "No".into(),
+                    phase: "final_answer".into()
+                },
+                LlmEvent::PhasedText {
+                    text: link.into(),
+                    phase: "final_answer".into()
+                },
+                LlmEvent::Text("Plain".into()),
+            ]
+        );
+        assert_eq!(
+            content,
+            [
+                Block::Text {
+                    text: "Checking".into(),
+                    phase: Some("commentary".into())
+                },
+                Block::Text {
+                    text: format!("No{link}"),
+                    phase: Some("final_answer".into())
+                },
+            ]
+        );
     }
 
     fn search(id: &str, status: SearchStatus, query: Option<&str>) -> LlmEvent {

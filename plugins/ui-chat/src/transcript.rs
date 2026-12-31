@@ -237,8 +237,7 @@ pub enum Change {
     /// There is a new entry at the end.
     New,
     Changed(usize),
-    /// The work of a finished turn is now one group: the summary row that opens and
-    /// closes it is there, and the work is folded by default.
+    /// Create or refresh the work summary, preserving its open state.
     Work(usize),
     /// All entries are gone.
     Cleared,
@@ -249,9 +248,11 @@ struct Live {
     turn: TurnId,
     /// Counts the replies of the turn and the attempts.
     place: (u32, u32),
-    text: String,
-    /// The entry with the text. There is none before the first text.
+    /// Bytes received across both rows. Offsets count the whole reply.
+    received: usize,
     entry: Option<usize>,
+    answer: Option<usize>,
+    commentary: bool,
     thought: String,
     thought_entry: Option<usize>,
     searches: HashMap<String, usize>,
@@ -267,7 +268,10 @@ struct Place {
 #[derive(Default)]
 pub struct Transcript {
     entries: Vec<Entry>,
-    /// The work of each finished turn, in the order in which the turns ended.
+    /// A provisional group is reused when the turn ends.
+    active_work: Option<usize>,
+    answers: Vec<usize>,
+    last_commentary: Option<usize>,
     works: Vec<WorkGroup>,
     /// The group of work that each entry belongs to, if any.
     work_of: Vec<Option<usize>>,
@@ -747,6 +751,7 @@ impl Transcript {
 
     pub fn apply(&mut self, item: SessionItem) -> Vec<Change> {
         let mut changes = Vec::new();
+        let previous_answer = self.streaming_answer();
         match item {
             SessionItem::Durable { seq, at, event } => {
                 self.seq = seq;
@@ -781,7 +786,15 @@ impl Transcript {
                 attempt,
                 offset,
                 text,
-            }) => self.delta(turn, (reply, attempt), offset, &text, &mut changes),
+                phase,
+            }) => self.delta(
+                turn,
+                (reply, attempt),
+                offset,
+                &text,
+                phase.as_deref(),
+                &mut changes,
+            ),
             SessionItem::Live(LiveEvent::ReasoningDelta {
                 turn,
                 reply,
@@ -847,7 +860,16 @@ impl Transcript {
                     let place = (reply.reply, reply.attempt);
                     // It has everything, also what was lost.
                     self.start_live(reply.turn.clone(), place, &mut changes);
-                    self.delta(reply.turn, place, 0, &reply.text, &mut changes);
+                    for (offset, text, phase) in reply.runs() {
+                        self.delta(
+                            reply.turn.clone(),
+                            place,
+                            offset as u64,
+                            text,
+                            phase,
+                            &mut changes,
+                        );
+                    }
                 }
             }
             SessionItem::Reset => {
@@ -855,7 +877,24 @@ impl Transcript {
                 changes.push(Change::Cleared);
             }
         }
+        // Rebuild only when the boundary or the set of rows changes, not per token.
+        let answer = self.streaming_answer();
+        if let Some(from) = self.turn_from
+            && (previous_answer != answer || (answer.is_some() && changes.contains(&Change::New)))
+        {
+            let seconds = seconds_between(self.turn_started, Timestamp::now());
+            let to = if answer.is_some() || !self.answers.is_empty() {
+                self.entries.len()
+            } else {
+                from
+            };
+            self.fold_work(from, to, answer, seconds, &mut changes);
+        }
         changes
+    }
+
+    fn streaming_answer(&self) -> Option<usize> {
+        self.live.as_ref()?.answer
     }
 
     fn push(&mut self, entry: Entry, changes: &mut Vec<Change>) -> usize {
@@ -894,7 +933,12 @@ impl Transcript {
             }
         }
         let kept = old.filter(|live| live.turn == turn && live.place.0 == place.0);
-        let (entry, thought_entry) = kept.map_or((None, None), |l| (l.entry, l.thought_entry));
+        let (entry, thought_entry) = kept.map_or((None, None), |l| {
+            if let Some(answer) = l.answer {
+                self.set(answer, Entry::Gone, changes);
+            }
+            (l.entry, l.thought_entry)
+        });
         if let Some(at) = entry {
             self.set(at, Entry::Assistant(String::new()), changes);
         }
@@ -908,7 +952,9 @@ impl Transcript {
         self.live = Some(Live {
             turn,
             place,
-            text: String::new(),
+            received: 0,
+            answer: None,
+            commentary: false,
             entry,
             thought: String::new(),
             thought_entry,
@@ -934,6 +980,7 @@ impl Transcript {
         place: (u32, u32),
         offset: u64,
         text: &str,
+        phase: Option<&str>,
         changes: &mut Vec<Change>,
     ) {
         if !self.is_live(&turn, place, changes) {
@@ -941,18 +988,30 @@ impl Transcript {
         }
         let live = self.live.as_mut().expect("it was set above");
         // After a gap there is a snapshot, which starts at 0 again.
-        let known = live.text.len().checked_sub(offset as usize);
+        let known = live.received.checked_sub(offset as usize);
         let Some(new) = known.and_then(|known| text.get(known..)) else {
             return;
         };
-        live.text.push_str(new);
-        let text = live.text.clone();
-        match live.entry {
-            Some(at) => self.set(at, Entry::Assistant(text), changes),
-            None if text.is_empty() => {}
-            None => {
-                let at = self.push(Entry::Assistant(text), changes);
-                self.live.as_mut().expect("it was set above").entry = Some(at);
+        live.received += new.len();
+        let final_answer = phase == Some("final_answer");
+        let row = if final_answer {
+            live.answer
+        } else {
+            live.commentary = phase == Some("commentary");
+            live.entry
+        };
+        if let Some(at) = row {
+            if let Entry::Assistant(text) = &mut self.entries[at] {
+                text.push_str(new);
+                changes.push(Change::Changed(at));
+            }
+        } else if !new.is_empty() {
+            let at = self.push(Entry::Assistant(new.to_owned()), changes);
+            let live = self.live.as_mut().expect("current reply");
+            if final_answer {
+                live.answer = Some(at);
+            } else {
+                live.entry = Some(at);
             }
         }
     }
@@ -972,7 +1031,7 @@ impl Transcript {
         match live.thought_entry {
             Some(at) => self.set(at, thought, changes),
             // The text has its entry already: the thoughts came after it.
-            None if live.entry.is_some() => {}
+            None if live.entry.is_some() && live.answer.is_none() => {}
             None => {
                 let at = self.push(thought, changes);
                 self.live.as_mut().expect("it was set above").thought_entry = Some(at);
@@ -1197,6 +1256,11 @@ impl Transcript {
             } => {
                 self.turn = None;
                 if let Some(live) = self.live.take() {
+                    if let Some(answer) = live.answer {
+                        self.answers.push(answer);
+                    } else if live.commentary {
+                        self.last_commentary = live.entry;
+                    }
                     self.stop_searches(&live, changes);
                 }
                 if let Some(retry) = self.retry.take() {
@@ -1220,18 +1284,30 @@ impl Transcript {
                         .map_or(0, |at| at + 1)
                 });
                 let to = self.entries.len();
-                // The last reply of the turn is the answer. Everything else that the
-                // turn did is its work.
+                // A thought can arrive after the streamed answer. Skip it, but
+                // don't look past a tool call for an earlier progress message.
                 let mut answer = None;
                 for at in (from..to).rev() {
                     match &self.entries[at] {
-                        Entry::Gone => continue,
+                        Entry::Gone | Entry::Thought { .. } => continue,
                         Entry::Assistant(_) => {
-                            answer = Some(at);
+                            if self.answers.is_empty() && self.last_commentary != Some(at) {
+                                answer = Some(at);
+                            }
                             break;
                         }
                         _ => break,
                     }
+                }
+                if !self.answers.is_empty() {
+                    self.last_text = self
+                        .answers
+                        .iter()
+                        .filter_map(|&at| match &self.entries[at] {
+                            Entry::Assistant(text) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
                 }
                 let footer = Footer {
                     seq: self.seq,
@@ -1244,6 +1320,9 @@ impl Transcript {
                 };
                 self.push(Entry::Footer(footer), changes);
                 self.fold_work(from, to, answer, seconds, changes);
+                self.active_work = None;
+                self.answers.clear();
+                self.last_commentary = None;
                 self.last_at = None;
             }
             SessionEvent::Compacted { summary, .. } => {
@@ -1267,7 +1346,7 @@ impl Transcript {
         changes: &mut Vec<Change>,
     ) {
         let entries: Vec<usize> = (from..to)
-            .filter(|at| Some(*at) != answer)
+            .filter(|at| Some(*at) != answer && !self.answers.contains(at))
             .filter(|at| {
                 !matches!(
                     self.entries[*at],
@@ -1280,14 +1359,26 @@ impl Transcript {
                 )
             })
             .collect();
-        if entries.is_empty() {
+        let group = if let Some(group) = self.active_work {
+            for &at in &self.works[group].entries {
+                self.work_of[at] = None;
+            }
+            group
+        } else if entries.is_empty() {
             return;
-        }
-        let group = self.works.len();
+        } else {
+            let group = self.works.len();
+            self.active_work = Some(group);
+            self.works.push(WorkGroup {
+                entries: Vec::new(),
+                seconds,
+            });
+            group
+        };
         for &at in &entries {
             self.work_of[at] = Some(group);
         }
-        self.works.push(WorkGroup { entries, seconds });
+        self.works[group] = WorkGroup { entries, seconds };
         changes.push(Change::Work(group));
     }
 
@@ -1368,7 +1459,10 @@ impl Transcript {
         if let Some(live) = &live {
             self.stop_searches(live, changes);
         }
-        let (mut shown, mut thought) = live.map_or((None, None), |l| (l.entry, l.thought_entry));
+        let (rows, mut thought) = live.map_or(([None, None], None), |l| {
+            ([l.entry, l.answer], l.thought_entry)
+        });
+        let mut shown = rows.into_iter().flatten();
         // The call worked in the end.
         if let Some(retry) = self.retry.take() {
             self.set(retry, Entry::Gone, changes);
@@ -1418,14 +1512,24 @@ impl Transcript {
         }
         for block in content {
             match block {
-                Block::Text { text, .. } => {
-                    if !text.is_empty() {
+                Block::Text { text, phase } => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if phase.as_deref() != Some("commentary") {
                         self.last_text = text.clone();
                     }
-                    match shown.take() {
-                        Some(at) => self.set(at, Entry::Assistant(text), changes),
-                        None if text.is_empty() => {}
-                        None => drop(self.push(Entry::Assistant(text), changes)),
+                    let row = match shown.next() {
+                        Some(at) => {
+                            self.set(at, Entry::Assistant(text), changes);
+                            at
+                        }
+                        None => self.push(Entry::Assistant(text), changes),
+                    };
+                    match phase.as_deref() {
+                        Some("final_answer") => self.answers.push(row),
+                        Some("commentary") => self.last_commentary = Some(row),
+                        _ => {}
                     }
                 }
                 Block::ToolCall {
@@ -1442,7 +1546,7 @@ impl Transcript {
             }
         }
         // The text and the thoughts of an attempt that failed.
-        for left in [shown, thought].into_iter().flatten() {
+        for left in shown.chain(thought) {
             self.set(left, Entry::Gone, changes);
         }
     }
@@ -1526,6 +1630,7 @@ mod tests {
             reply: 0,
             attempt,
             offset,
+            phase: None,
             text: text.into(),
         })
     }
@@ -1617,6 +1722,7 @@ mod tests {
             reply: 0,
             attempt: 1,
             text: "Bye bye".into(),
+            phases: Vec::new(),
         })));
         assert_eq!(all.entries(), [Entry::Assistant("Bye bye".into())]);
         all.apply(reply(vec![text("Bye bye!")]));
@@ -2184,6 +2290,166 @@ mod tests {
                 .chain(std::iter::once(LayoutItem::Work(0)))
                 .chain(all_entries[1..].iter().copied())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    fn phased(offset: u64, text: &str, phase: &str) -> SessionItem {
+        let mut item = delta(0, offset, text);
+        if let SessionItem::Live(LiveEvent::AssistantDelta { phase: p, .. }) = &mut item {
+            *p = Some(phase.into());
+        }
+        item
+    }
+
+    fn phased_text(text: &str, phase: &str) -> Block {
+        Block::Text {
+            text: text.into(),
+            phase: Some(phase.into()),
+        }
+    }
+
+    fn completed() -> SessionItem {
+        at(
+            17,
+            SessionEvent::TurnEnded {
+                turn: TurnId::new("t"),
+                outcome: TurnOutcome::Completed,
+                usage: Usage::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn first_final_token_folds_work_and_late_thoughts_join_the_same_group() {
+        let mut all = Transcript::default();
+        all.apply(at(10, started()));
+        all.apply(phased(0, "…", "commentary"));
+        assert!(all.works().is_empty());
+        let changes = all.apply(phased(3, "Y", "final_answer"));
+        assert_eq!(changes, [Change::New, Change::Work(0)]);
+        assert_eq!(
+            all.layout(|_| false),
+            [LayoutItem::Work(0), LayoutItem::Entry(1)]
+        );
+        assert_eq!(
+            all.apply(phased(4, "es", "final_answer")),
+            [Change::Changed(1)]
+        );
+        all.apply(thought(0, "Late"));
+        assert_eq!(all.works()[0].entries, [0, 2]);
+        assert_eq!(all.entries()[1], Entry::Assistant("Yes".into()));
+        let blocks = vec![
+            phased_text("…", "commentary"),
+            phased_text("Yes", "final_answer"),
+            Block::Reasoning {
+                data: json!(1),
+                summary: "Late".into(),
+            },
+        ];
+        all.apply(reply(blocks.clone()));
+        all.apply(completed());
+        assert_eq!(all.works().len(), 1);
+        assert_eq!(all.works()[0].seconds, 7);
+        assert_eq!(
+            all.layout(|_| false),
+            [
+                LayoutItem::Work(0),
+                LayoutItem::Entry(1),
+                LayoutItem::Entry(3)
+            ]
+        );
+        assert_eq!(all.layout(|_| true).len(), 5);
+        assert!(matches!(&all.entries()[3], Entry::Footer(f) if f.reply == "Yes"));
+
+        let mut replay = Transcript::default();
+        replay.apply(at(10, started()));
+        replay.apply(reply(blocks));
+        replay.apply(completed());
+        assert_eq!(replay.works()[0].entries, [0, 1]);
+        assert_eq!(replay.entries()[2], Entry::Assistant("Yes".into()));
+    }
+
+    #[test]
+    fn snapshot_restores_phase_boundaries_and_retry_reopens_work() {
+        let mut all = Transcript::default();
+        all.apply(at(10, started()));
+        all.apply(SessionItem::Snapshot(Some(ReplySnapshot {
+            turn: TurnId::new("t"),
+            reply: 0,
+            attempt: 0,
+            text: "…Y".into(),
+            phases: vec![
+                (0, Some("commentary".into())),
+                (3, Some("final_answer".into())),
+            ],
+        })));
+        all.apply(phased(4, "es", "final_answer"));
+        assert_eq!(all.entries()[1], Entry::Assistant("Yes".into()));
+        assert_eq!(all.works()[0].entries, [0]);
+        all.apply(SessionItem::Live(LiveEvent::Retrying {
+            turn: TurnId::new("t"),
+            reply: 0,
+            attempt: 1,
+            error: "busy".into(),
+            wait_ms: 1000,
+        }));
+        assert!(!all.layout(|_| false).contains(&LayoutItem::Work(0)));
+        all.apply(delta(1, 0, "Retry"));
+        assert_eq!(all.work_of(0), None);
+        all.apply(reply(vec![text("Retry")]));
+        all.apply(completed());
+        assert_eq!(
+            all.layout(|_| false),
+            [LayoutItem::Entry(0), LayoutItem::Entry(3)]
+        );
+    }
+
+    #[test]
+    fn commentary_is_never_the_final_answer() {
+        let mut all = Transcript::default();
+        all.apply(at(10, started()));
+        all.apply(reply(vec![phased_text("Checking", "commentary")]));
+        all.apply(completed());
+        assert_eq!(all.works()[0].entries, [0]);
+        assert!(matches!(&all.entries()[1], Entry::Footer(f) if f.reply.is_empty()));
+    }
+
+    #[test]
+    fn a_thought_after_streamed_text_folds_without_hiding_the_answer() {
+        let mut all = Transcript::default();
+        all.apply(durable(started()));
+        all.apply(SessionItem::Live(LiveEvent::WebSearch {
+            turn: TurnId::new("t"),
+            reply: 0,
+            attempt: 0,
+            id: "search".into(),
+            status: SearchStatus::Completed,
+            query: Some("weather".into()),
+        }));
+        all.apply(delta(0, 0, "Sunny."));
+        all.apply(thought(0, "Checked."));
+        all.apply(reply(vec![
+            text("Sunny."),
+            Block::Reasoning {
+                data: json!(1),
+                summary: "Checked.".into(),
+            },
+        ]));
+        all.apply(durable(SessionEvent::TurnEnded {
+            turn: TurnId::new("t"),
+            outcome: TurnOutcome::Completed,
+            usage: Usage::default(),
+        }));
+
+        assert_eq!(all.entries()[1], Entry::Assistant("Sunny.".into()));
+        assert_eq!(all.works()[0].entries, [0, 2]);
+        assert_eq!(
+            all.layout(|_| false),
+            [
+                LayoutItem::Work(0),
+                LayoutItem::Entry(1),
+                LayoutItem::Entry(3)
+            ]
         );
     }
 

@@ -202,7 +202,10 @@ fn temporary(retry_after: Option<u64>) -> Step {
 fn retries(events: &[LlmEvent]) -> Vec<u64> {
     let wait = |event: &LlmEvent| match event {
         LlmEvent::Retry { wait, .. } => Some(wait.as_secs()),
-        LlmEvent::Text(_) | LlmEvent::Reasoning(_) | LlmEvent::WebSearch { .. } => None,
+        LlmEvent::Text(_)
+        | LlmEvent::PhasedText { .. }
+        | LlmEvent::Reasoning(_)
+        | LlmEvent::WebSearch { .. } => None,
     };
     events.iter().filter_map(wait).collect()
 }
