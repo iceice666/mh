@@ -25,6 +25,8 @@ pub struct Settings {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ProviderSettings {
+    /// Opt in to hosted search for Responses and Messages.
+    pub native_web_search: bool,
     pub base_url: BTreeMap<Protocol, String>,
     /// The environment variable with the key.
     pub api_key_env: Option<String>,
@@ -198,6 +200,7 @@ impl ProviderSettings {
         base.headers.extend(self.headers);
         base.models.extend(self.models);
         Self {
+            native_web_search: self.native_web_search,
             base_url: base.base_url,
             api_key_env: self.api_key_env.or(base.api_key_env),
             headers: base.headers,

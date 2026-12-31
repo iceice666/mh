@@ -343,6 +343,7 @@ impl Service {
             model: turn.model.clone(),
             system: def.system_prompt.clone(),
             messages,
+            allow_web_search: def.tools.allows("web_search"),
             tools: tools
                 .map(|tool| ToolSpec {
                     name: tool.name,
@@ -576,6 +577,14 @@ fn show(session: &Session, of_turn: &TurnId, of_reply: u32, event: LlmEvent) {
     };
     let (turn, reply_number) = (reply.turn.clone(), reply.reply);
     let live = match event {
+        LlmEvent::WebSearch { id, status, query } => LiveEvent::WebSearch {
+            turn,
+            reply: reply_number,
+            attempt: reply.attempt,
+            id,
+            status,
+            query,
+        },
         LlmEvent::Text(text) => {
             let offset = reply.text.len() as u64;
             reply.text.push_str(&text);

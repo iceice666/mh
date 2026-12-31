@@ -240,6 +240,24 @@ pub enum Block {
     },
 }
 
+impl Block {
+    /// The private part of a hosted search follows the same storage and
+    /// origin rules as reasoning. Keep the wire format readable by older clients.
+    pub fn web_search(data: Value) -> Self {
+        Self::Reasoning {
+            data: serde_json::json!({"web_search": data}),
+            summary: String::new(),
+        }
+    }
+
+    pub fn web_search_data(&self) -> Option<&Value> {
+        match self {
+            Self::Reasoning { data, .. } => data.get("web_search"),
+            _ => None,
+        }
+    }
+}
+
 /// A tool as the model sees it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -257,14 +275,31 @@ pub struct LlmRequest {
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    /// Whether the agent allows web search on this call, even without a local tool.
+    pub allow_web_search: bool,
     /// `None` leaves the choice to the provider. A level that the model does not list is
     /// not sent either.
     pub effort: Option<Effort>,
 }
 
+/// Progress of a web search executed by the provider, not the local agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchStatus {
+    Starting,
+    Searching,
+    Completed,
+    Failed,
+}
+
 /// What a call reports while it runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LlmEvent {
+    WebSearch {
+        id: String,
+        status: SearchStatus,
+        query: Option<String>,
+    },
     Text(String),
     /// A part of the readable reasoning, see [`Block::Reasoning`].
     Reasoning(String),
@@ -409,6 +444,8 @@ pub struct ProtocolRequest {
     pub system: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    /// Offer the provider’s own search in place of a local `web_search` function.
+    pub native_web_search: bool,
     /// The model list says that the model reasons. Then the request asks for the
     /// readable form of the reasoning. Models that do not reason can refuse that.
     pub reasoning: bool,

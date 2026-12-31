@@ -31,6 +31,7 @@ gpui-component = { version = "=1.2.0", features = ["syntect"] }
 gpui-kit-assets = "=1.2.0"
 # `runtime_shaders` does without the Metal compiler of Xcode.
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+html5ever = "0.27"
 ignore = "0.4"
 notify = "9.0.1"
 # Only `ui-shell` shows notifications. Tried in `probes/notify`. On macOS gpui does it.

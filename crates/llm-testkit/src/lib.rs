@@ -91,6 +91,7 @@ pub fn request(base_url: String) -> ProtocolRequest {
         system: "sys".into(),
         messages: Vec::new(),
         tools: Vec::new(),
+        native_web_search: false,
         reasoning: false,
         effort: None,
     }
@@ -131,6 +132,7 @@ pub async fn call_all(
     let sink = LlmSink::new(move |event| match event {
         LlmEvent::Text(text) => seen.lock().unwrap().0.push_str(&text),
         LlmEvent::Reasoning(text) => seen.lock().unwrap().1.push_str(&text),
+        LlmEvent::WebSearch { .. } => {}
         LlmEvent::Retry { .. } => unreachable!("only llm-core retries"),
     });
     let result = run.call((request(url), sink)).await.unwrap();

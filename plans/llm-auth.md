@@ -67,6 +67,15 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 - Messages 的請求在最上層帶 `cache_control`，由 API 決定標在哪裡。Go 上的 Claude、Qwen 和 MiniMax 都接受，第二次請求就讀到 cache。
 - Key 放在哪個 header：`api.anthropic.com` 用 `x-api-key`，其他主機一律用 `Authorization: Bearer`。
 
+## 原生網頁搜尋
+
+在 [profile](profiles.md#網頁搜尋) 的 `[plugin.llm-core.provider.<名稱>]` 設定 `native_web_search`。開關只作用於該 provider。每次請求依目前模型的協定決定是否提供搜尋，切換模型時不沿用上一個 provider 的設定。
+
+- [OpenAI Responses](https://developers.openai.com/api/docs/guides/tools-web-search) 在頂層 `tools` 加上 `{"type":"web_search"}`。用 [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) 時，本機函式仍放在 `additional_tools`。Chat Completions 不加原生工具。
+- [Anthropic Messages](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) 使用 `web_search_20250305`。收到 `pause_turn` 時把完整的 assistant 內容送回去，最多續傳五次。原始搜尋結果與引用存成只有原協定會解讀的區塊，跟推理資料用同一套來源檢查。其他 provider 只看到帶來源連結的文字。
+- 兩個協定都把來源轉成 Markdown 連結。搜尋由 provider 執行，agent 不會再執行一次。若 provider 拒絕請求，mh 會顯示錯誤，不會自動把查詢轉交 Brave。mh 的 token 費用估算未包含搜尋費。
+- Agent 的工具篩選必須允許 `web_search`。只讀專案檔案的 `explore`、產生標題和壓縮對話的請求都不開原生搜尋。
+
 ## 推理的強度和顯示
 
 步驟 6。

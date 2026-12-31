@@ -48,6 +48,7 @@ impl Plugin for Fake {
             }
         });
         let protocols = ctx.require::<dyn LlmProtocols>()?;
+        protocols.register(&ctx, Protocol::AnthropicMessages, run.clone())?;
         protocols.register(&ctx, Protocol::OpenaiResponses, run)?;
         self.0.lock().unwrap().llm = Some(ctx.require::<dyn Llm>()?);
         let script = self.0.clone();
@@ -173,6 +174,7 @@ impl Setup {
             system: "sys".into(),
             messages,
             tools: Vec::new(),
+            allow_web_search: false,
             effort: effort.map(|effort| Effort(effort.to_string())),
         };
         let sink = LlmSink::new(move |event| seen.lock().unwrap().push(event));
@@ -200,7 +202,7 @@ fn temporary(retry_after: Option<u64>) -> Step {
 fn retries(events: &[LlmEvent]) -> Vec<u64> {
     let wait = |event: &LlmEvent| match event {
         LlmEvent::Retry { wait, .. } => Some(wait.as_secs()),
-        LlmEvent::Text(_) | LlmEvent::Reasoning(_) => None,
+        LlmEvent::Text(_) | LlmEvent::Reasoning(_) | LlmEvent::WebSearch { .. } => None,
     };
     events.iter().filter_map(wait).collect()
 }
@@ -514,5 +516,61 @@ images = ["image/png"]
     let head = server.await.unwrap();
     assert!(head.starts_with("get /v1/models "), "{head}");
     assert!(head.contains("authorization: bearer the-token"), "{head}");
+    s.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_search_needs_both_the_provider_and_the_agent() {
+    let profile = r#"[profile]
+plugins = ["llm-core"]
+[plugin.llm-core]
+providers = ["openai", "anthropic", "p"]
+[plugin.llm-core.provider.openai]
+native_web_search = true
+api_key_env = "MH_TEST_UNUSED_OPENAI"
+[plugin.llm-core.provider.anthropic]
+native_web_search = true
+api_key_env = "MH_TEST_UNUSED_ANTHROPIC"
+[plugin.llm-core.provider.p]
+base_url = { openai-responses = "http://base" }
+protocol = "openai-responses"
+"#;
+    let s = setup_with(profile, (0..4).map(|_| Ok(reply())).collect(), None).await;
+    for name in ["openai", "anthropic"] {
+        std::fs::write(s.dir.path().join("keys").join(name), "test").unwrap();
+    }
+    let tool = |name: &str| contract_llm::ToolSpec {
+        name: name.into(),
+        description: String::new(),
+        parameters: json!({"type":"object"}),
+    };
+    for (model, allow, local, native) in [
+        ("openai/m", true, true, true),
+        ("anthropic/m", true, false, true),
+        ("p/m", true, true, false),
+        ("openai/m", false, false, false),
+    ] {
+        let mut tools = vec![tool("web_fetch")];
+        if local {
+            tools.push(tool("web_search"));
+        }
+        let request = LlmRequest {
+            session: SessionId::new("s-1"),
+            model: model.parse().unwrap(),
+            system: String::new(),
+            messages: vec![Message::user("search")],
+            tools,
+            allow_web_search: allow,
+            effort: None,
+        };
+        s.llm.call(request, LlmSink::new(|_| {})).await.unwrap();
+        let sent = s.script.lock().unwrap().requests.remove(0);
+        assert_eq!(sent.native_web_search, native, "{model}");
+        assert_eq!(sent.tools[0].name, "web_fetch");
+        assert_eq!(
+            sent.tools.iter().any(|t| t.name == "web_search"),
+            local && !native
+        );
+    }
     s.runtime.shutdown().await;
 }

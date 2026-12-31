@@ -1,0 +1,23 @@
+[package]
+name = "tool-web"
+description = "Plugin: web search and reading public web pages."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+contract-tools.workspace = true
+html5ever.workspace = true
+mh-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "io-util"] }

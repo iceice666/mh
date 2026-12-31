@@ -716,6 +716,13 @@ pub enum Reply {
 - `tool-fs` 加 `grep`（用 regex 找內容）和 `glob`（用樣式找檔名）。兩個都沒有副作用，受到跟 `read_file` 一樣的[路徑限制](#預設的-agent-loop)。
 - 照 `.gitignore` 略過。結果太多時照 tool 輸出的上限截斷。
 
+### 網頁工具
+
+`tool-web` 提供以下兩個可並發的工具。[設定方式](profiles.md#網頁搜尋)包括金鑰與各家原生搜尋的開關。兩個工具都會把查詢或網址送出機器，因此採用 `Effect::Any`，沿用 [Tool 核准](#tool-核准) 的規則。回傳的網頁內容會標明為不可信的外部資料。
+
+- `web_search({query, count?})` 送出最多 400 個字元的查詢，回傳標題、網址和摘要。預設 5 筆，最多 10 筆。
+- `web_fetch({url})` 讀取公開 HTTP 或 HTTPS 網址，從靜態 HTML 擷取文字，也能讀取純文字與 JSON。內容以 UTF-8 解讀，不執行網頁的 JavaScript。最多 20 秒、5 次轉址、下載 2 MiB、回傳 32 KiB。拒絕含帳密的網址、本機和私有位址。連線直接使用檢查過的 DNS 結果，每次轉址都重新檢查。
+
 ### 指示檔
 
 - `agent-instructions` 監聽 `context.build`，把指示檔的內容放在訊息的最前面，是一則使用者訊息，不是 system prompt。

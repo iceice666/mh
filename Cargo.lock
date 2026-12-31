@@ -4697,6 +4697,7 @@ dependencies = [
  "tool-plan",
  "tool-shell",
  "tool-task",
+ "tool-web",
  "tools-core",
  "tracing",
  "tracing-subscriber",
@@ -8702,6 +8703,21 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "tool-web"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-tools",
+ "html5ever",
+ "mh-core",
+ "reqwest 0.13.6",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

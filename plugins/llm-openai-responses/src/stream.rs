@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
-use contract_llm::{Block, LlmError, LlmEvent, LlmSink, ProtocolReply, StopReason, Usage};
+use contract_llm::{
+    Block, LlmError, LlmEvent, LlmSink, ProtocolReply, SearchStatus, StopReason, Usage,
+};
 use contract_session::ToolCallId;
-use llm_http::error;
+use llm_http::{citation, error};
 use serde_json::Value;
 
 /// Puts a stream together.
@@ -11,6 +13,11 @@ pub struct Reader {
     /// The finished items by `output_index`. Two items can be open at the same time, so
     /// they can finish in another order.
     items: BTreeMap<u64, Block>,
+    /// Some servers send URL annotations only as events, others on the item too.
+    citations: BTreeMap<u64, Vec<Value>>,
+    /// Keep the first id even when only some events carry one.
+    search_ids: BTreeMap<u64, String>,
+    searches: BTreeMap<String, (SearchStatus, Option<String>)>,
     /// Readable reasoning went to the sink already.
     has_reasoned: bool,
 }
@@ -23,6 +30,7 @@ impl Reader {
         sink: &LlmSink,
     ) -> Result<Option<ProtocolReply>, LlmError> {
         let response = &event["response"];
+        let index = event["output_index"].as_u64().unwrap_or(u64::MAX);
         let stop = match event["type"].as_str().unwrap_or_default() {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
@@ -45,9 +53,42 @@ impl Reader {
                 }
                 return Ok(None);
             }
+            "response.output_text.annotation.added" => {
+                let annotation = &event["annotation"];
+                if annotation["type"] == "url_citation" {
+                    self.citations
+                        .entry(index)
+                        .or_default()
+                        .push(annotation.clone());
+                }
+                return Ok(None);
+            }
+            kind @ ("response.output_item.added" | "response.output_item.done")
+                if event["item"]["type"] == "web_search_call" =>
+            {
+                let status = event["item"]["status"].as_str().unwrap_or(match kind {
+                    "response.output_item.added" => "in_progress",
+                    _ => "completed",
+                });
+                self.search(event, status, sink);
+                return Ok(None);
+            }
             "response.output_item.done" => {
-                let index = event["output_index"].as_u64().unwrap_or(u64::MAX);
-                if let Some(block) = block(&event["item"]) {
+                let item = &event["item"];
+                if let Some(mut block) = block(item) {
+                    if let Block::Text { text, .. } = &mut block {
+                        let pending = self.citations.remove(&index).unwrap_or_default();
+                        let parts = item["content"].as_array().into_iter().flatten();
+                        let annotations = parts
+                            .flat_map(|part| part["annotations"].as_array().into_iter().flatten());
+                        let before = text.len();
+                        for annotation in annotations.chain(&pending) {
+                            append_citation(text, annotation);
+                        }
+                        if text.len() > before {
+                            sink.send(LlmEvent::Text(text[before..].to_string()));
+                        }
+                    }
                     self.items.insert(index, block);
                 }
                 return Ok(None);
@@ -60,13 +101,80 @@ impl Reader {
             // The status was 200, but the request can still be refused.
             "error" => return Err(error(event)),
             "response.failed" => return Err(error(response)),
-            _ => return Ok(None),
+            kind => {
+                if let Some(status) = kind.strip_prefix("response.web_search_call.") {
+                    self.search(event, status, sink);
+                }
+                return Ok(None);
+            }
         };
         Ok(Some(ProtocolReply {
             content: std::mem::take(&mut self.items).into_values().collect(),
             stop,
             usage: usage(&response["usage"]),
         }))
+    }
+
+    /// Progress and output items can report the same step. The final item may
+    /// add the query even after the provider has reported completion.
+    fn search(&mut self, event: &Value, status: &str, sink: &LlmSink) {
+        let status = match status {
+            "in_progress" => SearchStatus::Starting,
+            "searching" => SearchStatus::Searching,
+            "completed" => SearchStatus::Completed,
+            "failed" | "incomplete" => SearchStatus::Failed,
+            _ => return,
+        };
+        let item = &event["item"];
+        let id = event["item_id"]
+            .as_str()
+            .or_else(|| item["id"].as_str())
+            .filter(|id| !id.is_empty());
+        let id = match event["output_index"].as_u64() {
+            Some(index) => self
+                .search_ids
+                .entry(index)
+                .or_insert_with(|| {
+                    id.map(str::to_owned)
+                        .unwrap_or_else(|| format!("web_search_{index}"))
+                })
+                .clone(),
+            None => match id {
+                Some(id) => id.to_owned(),
+                None => return,
+            },
+        };
+        let action = item.get("action").unwrap_or(&event["action"]);
+        let previous = self.searches.get(&id);
+        let query = [&action["query"], &action["queries"][0], &event["query"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|q| !q.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| previous.and_then(|(_, query)| query.clone()));
+        if previous.is_some_and(|(last, text)| *last == status && *text == query) {
+            return;
+        }
+        self.searches
+            .insert(id.clone(), (status.clone(), query.clone()));
+        sink.send(LlmEvent::WebSearch { id, status, query });
+    }
+}
+
+/// A search can return Markdown links in the text already. The sink only appends,
+/// so put any missing links at the end of the same message.
+fn append_citation(text: &mut String, annotation: &Value) {
+    if annotation["type"] != "url_citation" {
+        return;
+    }
+    let url = annotation["url"].as_str().unwrap_or_default();
+    let title = annotation["title"].as_str().unwrap_or_default();
+    if let Some(link) = citation(url, title)
+        && !text.contains(&format!("]({url})"))
+        && !text.contains(&link)
+    {
+        text.push(' ');
+        text.push_str(&link);
     }
 }
 
@@ -127,5 +235,77 @@ fn usage(usage: &Value) -> Usage {
         cache_read: tokens(&details["cached_tokens"]),
         cache_write: tokens(&details["cache_write_tokens"]),
         cost: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SearchStatus::{Completed, Failed, Searching, Starting};
+    use serde_json::json;
+
+    fn progress(events: &[Value]) -> Vec<LlmEvent> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = LlmSink::new(move |event| tx.send(event).unwrap());
+        let mut reader = Reader::default();
+        for event in events {
+            assert!(reader.read(event, &sink).unwrap().is_none());
+        }
+        let done = json!({"type":"response.completed", "response":{}});
+        let reply = reader.read(&done, &sink).unwrap().unwrap();
+        assert!(reply.content.is_empty());
+        rx.try_iter().collect()
+    }
+
+    fn search(id: &str, status: SearchStatus, query: Option<&str>) -> LlmEvent {
+        LlmEvent::WebSearch {
+            id: id.into(),
+            status,
+            query: query.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn search_progress_keeps_a_query_reported_only_on_the_final_item() {
+        let events = progress(&[
+            json!({"type":"response.output_item.added", "output_index":0,
+                "item":{"type":"web_search_call", "id":"ws_1", "status":"in_progress"}}),
+            json!({"type":"response.web_search_call.in_progress", "output_index":0, "item_id":"ws_1"}),
+            json!({"type":"response.web_search_call.searching", "output_index":0}),
+            json!({"type":"response.web_search_call.completed", "item_id":"ws_1"}),
+            json!({"type":"response.output_item.done", "output_index":0, "item":{
+                "type":"web_search_call", "id":"ws_1", "status":"completed",
+                "action":{"type":"search", "query":"weather"}}}),
+        ]);
+        assert_eq!(
+            events,
+            [
+                search("ws_1", Starting, None),
+                search("ws_1", Searching, None),
+                search("ws_1", Completed, None),
+                search("ws_1", Completed, Some("weather")),
+            ]
+        );
+    }
+
+    #[test]
+    fn interleaved_searches_keep_their_ids_and_queries_on_failure() {
+        let events = progress(&[
+            json!({"type":"response.output_item.added", "output_index":2, "item":{
+                "type":"web_search_call", "action":{"type":"search", "queries":["rain"]}}}),
+            json!({"type":"response.web_search_call.searching", "output_index":3, "item_id":"ws_3"}),
+            json!({"type":"response.web_search_call.failed", "output_index":3}),
+            json!({"type":"response.output_item.done", "output_index":2,
+                "item":{"type":"web_search_call", "id":"late", "status":"failed"}}),
+        ]);
+        assert_eq!(
+            events,
+            [
+                search("web_search_2", Starting, Some("rain")),
+                search("ws_3", Searching, None),
+                search("ws_3", Failed, None),
+                search("web_search_2", Failed, Some("rain")),
+            ]
+        );
     }
 }

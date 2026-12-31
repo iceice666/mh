@@ -935,3 +935,47 @@ async fn a_window_needs_a_display_server() {
         assert!(!error.contains("panicked"), "{environment:?}: {error}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_is_off_local_or_hosted_for_the_same_profile() {
+    let mut cited = message("Found.");
+    cited["content"][0]["annotations"] = json!([{
+        "type": "url_citation", "url": "https://example.org/page", "title": "Source"
+    }]);
+    let (url, bodies) = model_server(vec![
+        vec![item(0, message("Off")), done()],
+        vec![item(0, message("Local")), done()],
+        vec![
+            item(0, json!({"type":"web_search_call","status":"completed"})),
+            item(1, cited),
+            done(),
+        ],
+    ])
+    .await;
+    let home = home(&url);
+    for (key, native) in [(false, false), (true, false), (true, true)] {
+        let mut command = mh(home.path(), &["run", "Search"]);
+        if key {
+            command.env("BRAVE_SEARCH_API_KEY", "private-token");
+        }
+        if native {
+            let path = home.path().join("config/mh/desktop.toml");
+            let profile = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, profile + "native_web_search = true\n").unwrap();
+        }
+        let (status, out, err) = output(command).await;
+        assert!(status.status.success(), "{err}");
+        if native {
+            assert_eq!(out, "Found. [Source](https://example.org/page)\n");
+        }
+        let requests = bodies.lock().unwrap();
+        let body = requests.last().unwrap();
+        assert!(!body.to_string().contains("private-token"));
+        let tools = body["tools"].as_array().unwrap();
+        let count =
+            |field: &str, name: &str| tools.iter().filter(|tool| tool[field] == name).count();
+        assert_eq!(count("name", "web_fetch"), 1);
+        assert_eq!(count("name", "web_search"), usize::from(key && !native));
+        assert_eq!(count("type", "web_search"), usize::from(native));
+    }
+}

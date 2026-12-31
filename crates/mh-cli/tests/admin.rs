@@ -71,6 +71,7 @@ async fn a_plugin_is_stopped_and_started() {
             "tool-plan",
             "tool-shell",
             "tool-task",
+            "tool-web",
             "workspace-direnv",
         ]
     );

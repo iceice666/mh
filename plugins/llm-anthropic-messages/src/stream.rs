@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use contract_llm::{
-    Block, LlmError, LlmErrorKind, LlmEvent, LlmSink, ProtocolReply, StopReason, Usage,
+    Block, LlmError, LlmErrorKind, LlmEvent, LlmSink, ProtocolReply, SearchStatus, StopReason,
+    Usage,
 };
 use contract_session::ToolCallId;
 use serde_json::{Map, Value, json};
@@ -11,6 +12,10 @@ use serde_json::{Map, Value, json};
 pub struct Reader {
     /// The blocks by `index`, and the JSON text of the input of a tool.
     blocks: BTreeMap<u64, (Value, String)>,
+    /// Only outstanding searches survive a pause_turn. Block indices restart at zero.
+    queries: BTreeMap<String, String>,
+    /// The block whose input or citations still need to be flushed.
+    pending: Option<u64>,
     stop: Option<StopReason>,
     /// The last event has only the counts that changed.
     usage: Map<String, Value>,
@@ -32,6 +37,7 @@ impl Reader {
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => self.count(&event["message"]["usage"]),
             "content_block_start" => {
+                self.end_block(sink)?;
                 let block = event["content_block"].clone();
                 if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
                     sink.send(LlmEvent::Text(text.to_string()));
@@ -43,7 +49,29 @@ impl Reader {
                     }
                     self.think(block["thinking"].as_str().unwrap_or_default(), sink);
                 }
+                if is_search(&block)
+                    && let Some(id) = block["id"].as_str()
+                {
+                    sink.send(LlmEvent::WebSearch {
+                        id: id.to_owned(),
+                        status: SearchStatus::Starting,
+                        query: query(&block),
+                    });
+                } else if block["type"] == "web_search_tool_result"
+                    && let Some(id) = block["tool_use_id"].as_str()
+                {
+                    sink.send(LlmEvent::WebSearch {
+                        id: id.to_owned(),
+                        status: if search_failed(&block) {
+                            SearchStatus::Failed
+                        } else {
+                            SearchStatus::Completed
+                        },
+                        query: self.queries.remove(id),
+                    });
+                }
                 self.blocks.insert(index, (block, String::new()));
+                self.pending = Some(index);
             }
             "content_block_delta" => {
                 if let Some((block, input)) = self.blocks.get_mut(&index) {
@@ -56,6 +84,14 @@ impl Reader {
                         }
                         "input_json_delta" => {
                             input.push_str(delta["partial_json"].as_str().unwrap_or_default());
+                        }
+                        "citations_delta" => {
+                            if !block["citations"].is_array() {
+                                block["citations"] = json!([]);
+                            }
+                            if let Some(citations) = block["citations"].as_array_mut() {
+                                citations.push(delta["citation"].clone());
+                            }
                         }
                         "thinking_delta" => {
                             add(block, delta, "thinking");
@@ -70,7 +106,9 @@ impl Reader {
                     }
                 }
             }
+            "content_block_stop" => self.end_block(sink)?,
             "message_delta" => {
+                self.end_block(sink)?;
                 self.count(&event["usage"]);
                 match event["delta"]["stop_reason"].as_str() {
                     None => {}
@@ -86,6 +124,36 @@ impl Reader {
             _ => {}
         }
         Ok(None)
+    }
+
+    fn end_block(&mut self, sink: &LlmSink) -> Result<(), LlmError> {
+        if let Some(index) = self.pending.take()
+            && let Some((block, input)) = self.blocks.get_mut(&index)
+        {
+            if is_search(block) {
+                if !input.is_empty() {
+                    block["input"] = serde_json::from_str(input).map_err(|_| {
+                        LlmError::new(LlmErrorKind::Temporary, "incomplete web search input")
+                    })?;
+                }
+                if let Some(id) = block["id"].as_str() {
+                    let query = query(block);
+                    if let Some(text) = &query {
+                        self.queries.insert(id.to_owned(), text.clone());
+                    }
+                    sink.send(LlmEvent::WebSearch {
+                        id: id.to_owned(),
+                        status: SearchStatus::Searching,
+                        query,
+                    });
+                }
+            }
+            let links = sources(block);
+            if !links.is_empty() {
+                sink.send(LlmEvent::Text(links));
+            }
+        }
+        Ok(())
     }
 
     fn think(&mut self, text: &str, sink: &LlmSink) {
@@ -108,11 +176,42 @@ impl Reader {
             let message = "the stream ended before the reply was complete";
             return Err(LlmError::new(LlmErrorKind::Temporary, message));
         };
-        let blocks = std::mem::take(&mut self.blocks).into_values();
+        let mut content = Vec::new();
+        for (block, input) in std::mem::take(&mut self.blocks).into_values() {
+            match block["type"].as_str() {
+                _ if is_search(&block) => {
+                    content.push(Block::web_search(block));
+                }
+                Some("web_search_tool_result") => {
+                    let error = sources(&block);
+                    content.push(Block::web_search(block));
+                    if !error.is_empty() {
+                        content.push(Block::Text {
+                            text: error,
+                            phase: None,
+                        });
+                    }
+                }
+                Some("text")
+                    if block["citations"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty()) =>
+                {
+                    let mut text = block["text"].as_str().unwrap_or_default().to_string();
+                    text.push_str(&sources(&block));
+                    content.push(Block::web_search(block));
+                    content.push(Block::Text { text, phase: None });
+                }
+                _ => content.extend(finished((block, input))),
+            }
+        }
+        let usage = self.usage();
+        self.usage.clear();
+        self.has_thought = false;
         Ok(ProtocolReply {
-            content: blocks.filter_map(finished).collect(),
+            content,
             stop,
-            usage: self.usage(),
+            usage,
         })
     }
 
@@ -129,6 +228,37 @@ impl Reader {
             cost: None,
         }
     }
+}
+
+fn is_search(block: &Value) -> bool {
+    block["type"] == "server_tool_use" && block["name"] == "web_search"
+}
+
+fn query(block: &Value) -> Option<String> {
+    block["input"]["query"].as_str().map(str::to_owned)
+}
+
+fn search_failed(block: &Value) -> bool {
+    block["content"]["type"] == "web_search_tool_result_error"
+}
+
+fn sources(block: &Value) -> String {
+    if block["type"] == "web_search_tool_result" && search_failed(block) {
+        let code = block["content"]["error_code"].as_str().unwrap_or("unknown");
+        return format!("\n\nWeb search failed ({code}).\n\n");
+    }
+    let mut links = String::new();
+    for citation in block["citations"].as_array().into_iter().flatten() {
+        if citation["type"] == "web_search_result_location"
+            && let Some(url) = citation["url"].as_str()
+            && let Some(link) =
+                llm_http::citation(url, citation["title"].as_str().unwrap_or_default())
+        {
+            links.push(' ');
+            links.push_str(&link);
+        }
+    }
+    links
 }
 
 fn add(block: &mut Value, delta: &Value, field: &str) {

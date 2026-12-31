@@ -21,6 +21,7 @@ plugins = [
     "tools-core",
     "tool-fs",
     "tool-shell",
+    "tool-web",
     "workspace-direnv",
     "ptc-quickjs",
     "agent-default",
@@ -79,6 +80,7 @@ plugins = [
     "tools-core",
     "tool-fs",
     "tool-shell",
+    "tool-web",
     "workspace-direnv",
     "ptc-quickjs",
     "agent-default",
@@ -147,6 +149,30 @@ allow_remote_credential_import = false
 每次 agent 的 `shell` 工具通過原有的核准流程後，都會從該 session 的工作目錄用 `direnv exec` 啟動命令，不需要 shell hook，也不用重開 session。direnv 會自行尋找並檢查 `.envrc`；未核准或修改後尚未重新核准的 `.envrc` 會讓命令停止，mh 不會自動核准。找不到 direnv 時，`shell` 維持原有行為。這只影響 agent 的 shell 子程序，不會修改 mh 本身或使用者的互動終端機。
 
 若不想啟用，可在自己的 profile 用 `remove = ["workspace-direnv"]` 移除。
+
+## 網頁搜尋
+
+在跑 agent 的機器上設定。單機用 `~/.config/mh/desktop.toml`，遠端連線用 server 上的 `~/.config/mh/server.toml`，改完重新啟動 mh。以下範例同時啟用兩家原生搜尋，已有 profile 時只合併需要的欄位。Server 的 `extends` 改成 `"server"`。
+
+```toml
+[profile]
+extends = "desktop"
+
+[plugin.llm-core.provider.openai]
+native_web_search = true
+
+[plugin.llm-core.provider.anthropic]
+native_web_search = true
+```
+
+每個 provider 預設都是 `false`。設成 `true` 後，模型可以自行決定何時搜尋。查詢交給 provider 處理，不經過 mh 的單次工具核准，可能另計費。模型和帳號需支援[原生搜尋](llm-auth.md#原生網頁搜尋)。不需要 Brave 金鑰。
+
+內建的 `desktop` 和 `server` 也載入 [`tool-web`](agent.md#網頁工具)，提供兩個本機工具。
+
+- `web_fetch` 讀取公開網頁，不需要金鑰。
+- `web_search` 使用 [Brave Search API](https://api-dashboard.search.brave.com/documentation/services/web-search)。啟動時設定環境變數 `BRAVE_SEARCH_API_KEY`，或把金鑰放進設定目錄的 `brave-search.key` 純文字檔，建議權限 `0600`。環境變數優先。啟動時沒有金鑰就不註冊這個工具。已註冊後每次呼叫都重讀金鑰。
+
+模型使用原生搜尋時，工具清單省略同名的本機搜尋，仍保留 `web_fetch`。關閉原生搜尋後，若有 Brave 金鑰就能使用本機搜尋。若要關閉這兩個本機工具，可在 `[profile]` 加上 `remove = ["tool-web"]`。原生搜尋的開關獨立生效。
 
 ## 覆寫內建的 profile
 

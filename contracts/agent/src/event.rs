@@ -193,6 +193,15 @@ pub enum SubsessionOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveEvent {
+    /// Hosted search IDs are scoped to a single attempt.
+    WebSearch {
+        turn: TurnId,
+        reply: u32,
+        attempt: u32,
+        id: String,
+        status: contract_llm::SearchStatus,
+        query: Option<String>,
+    },
     AssistantDelta {
         turn: TurnId,
         reply: u32,

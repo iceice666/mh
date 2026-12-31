@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use contract_llm::{
     LlmError, LlmErrorKind, LlmProtocols, LlmSink, Protocol, ProtocolReply, ProtocolRequest,
+    StopReason,
 };
 use contract_session::SessionId;
 use llm_http::Client;
@@ -82,9 +83,37 @@ impl Messages {
         sink: &LlmSink,
         drop: bool,
     ) -> Result<ProtocolReply, LlmError> {
+        let mut body = request::body(request, drop);
+        let mut reader = Reader::default();
+        let mut reply = self.stream(request, sink, drop, &body, &mut reader).await?;
+        // A search can outlast a response. Resume the same assistant turn with all
+        // the server blocks, without inventing a user message or a client tool result.
+        if request.native_web_search {
+            for _ in 0..5 {
+                if !matches!(&reply.stop, StopReason::Other(reason) if reason == "pause_turn") {
+                    break;
+                }
+                request::resume(&mut body, &reply.content);
+                let next = self.stream(request, sink, drop, &body, &mut reader).await?;
+                reply.usage = reply.usage.plus(next.usage);
+                reply.content.extend(next.content);
+                reply.stop = next.stop;
+            }
+        }
+        Ok(reply)
+    }
+
+    async fn stream(
+        &self,
+        request: &ProtocolRequest,
+        sink: &LlmSink,
+        drop: bool,
+        body: &serde_json::Value,
+        reader: &mut Reader,
+    ) -> Result<ProtocolReply, LlmError> {
         let mut post = llm_http::post(&self.http, request, "messages")
             .header("anthropic-version", VERSION)
-            .json(&request::body(request, drop));
+            .json(body);
         if drop {
             post = post.header("anthropic-beta", BINDING_BETA);
         }
@@ -94,7 +123,6 @@ impl Messages {
             true => post.header("x-api-key", key),
             false => post.bearer_auth(key),
         };
-        let mut reader = Reader::default();
         let result = llm_http::stream(post, |event| reader.read(event, sink)).await;
         result.map_err(|mut error| {
             // This has no code either.

@@ -103,6 +103,12 @@ impl Service {
         // something else with it without a word. So only a listed level is sent.
         let effort = request.effort.clone();
         let effort = effort.filter(|effort| model.efforts.contains(&effort.0));
+        let native_web_search = settings.native_web_search
+            && request.allow_web_search
+            && matches!(
+                model.protocol,
+                Protocol::OpenaiResponses | Protocol::AnthropicMessages
+            );
         let request = ProtocolRequest {
             session: request.session.clone(),
             base_url: model.base_url,
@@ -113,7 +119,13 @@ impl Service {
             max_output: model.max_output,
             system: request.system.clone(),
             messages: without_foreign_reasoning(&request.messages, &origin),
-            tools: request.tools.clone(),
+            native_web_search,
+            tools: request
+                .tools
+                .iter()
+                .filter(|tool| !native_web_search || tool.name != "web_search")
+                .cloned()
+                .collect(),
             reasoning: model.reasons,
             effort,
         };

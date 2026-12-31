@@ -153,6 +153,9 @@ impl Table {
         table.add("tool-plan", |_| tool_plan::ToolPlan);
         table.add("tool-shell", |_| tool_shell::ToolShell);
         table.add("tool-task", |_| tool_task::ToolTask);
+        table.add("tool-web", |host| {
+            tool_web::ToolWeb::new(host.paths.config.clone())
+        });
         table.add("tools-core", |host| {
             tools_core::ToolsCore::new(host.paths.data.clone())
         });

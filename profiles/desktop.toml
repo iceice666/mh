@@ -12,6 +12,7 @@ plugins = [
     "tool-ask",
     "tool-plan",
     "tool-task",
+    "tool-web",
     "ptc-quickjs",
     "agent-default",
     "agent-instructions",

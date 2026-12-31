@@ -1,8 +1,8 @@
 //! Calls against a server in this process that sends recorded shapes.
 
 use contract_llm::{
-    Block, Effort, LlmError, LlmErrorKind, LlmSink, Message, Protocol, ProtocolReply, StopReason,
-    ToolSpec,
+    Block, Effort, LlmError, LlmErrorKind, LlmEvent, LlmSink, Message, Protocol, ProtocolReply,
+    SearchStatus, StopReason, ToolSpec,
 };
 use contract_session::{SessionId, ToolCallId};
 use llm_anthropic_messages::LlmAnthropicMessages;
@@ -33,6 +33,209 @@ fn tool(id: &str, name: &str, arguments: &str) -> Block {
         name: name.into(),
         arguments: arguments.into(),
     }
+}
+
+fn progress(id: &str, status: SearchStatus, query: Option<&str>) -> LlmEvent {
+    LlmEvent::WebSearch {
+        id: id.into(),
+        status,
+        query: query.map(str::to_owned),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_progress_matches_out_of_order_results_to_their_queries() {
+    use SearchStatus::{Completed, Failed, Searching, Starting};
+
+    let mut events = vec![
+        json!({"type":"content_block_start","index":0,"content_block":{
+            "type":"server_tool_use","id":"s1","name":"web_search","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"ra"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"in\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{
+            "type":"server_tool_use","id":"s2","name":"web_search","input":{"query":"snow"}}}),
+        json!({"type":"content_block_start","index":2,"content_block":{
+            "type":"web_search_tool_result","tool_use_id":"s2","content":{
+                "type":"web_search_tool_result_error","error_code":"unavailable"}}}),
+        json!({"type":"content_block_start","index":3,"content_block":{
+            "type":"web_search_tool_result","tool_use_id":"s1","content":[]}}),
+    ];
+    events.extend(end("end_turn"));
+    let (runtime, run) = start(LlmAnthropicMessages, Protocol::AnthropicMessages).await;
+    let (url, server) = serve(sse(&events), false).await;
+    let mut request = request(url);
+    request.native_web_search = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink = LlmSink::new(move |event| tx.send(event).unwrap());
+    let reply = run.call((request, sink)).await.unwrap().unwrap();
+    assert!(
+        !reply
+            .content
+            .iter()
+            .any(|block| matches!(block, Block::ToolCall { .. }))
+    );
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            progress("s1", Starting, None),
+            progress("s1", Searching, Some("rain")),
+            progress("s2", Starting, Some("snow")),
+            progress("s2", Searching, Some("snow")),
+            progress("s2", Failed, Some("snow")),
+            LlmEvent::Text("\n\nWeb search failed (unavailable).\n\n".into()),
+            progress("s1", Completed, Some("rain")),
+        ]
+    );
+    server.await.unwrap();
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn searches_run_on_the_server_and_their_sources_survive_the_next_call() {
+    let search = json!({"type":"server_tool_use", "id":"s1", "name":"web_search","input":{}});
+    let results = json!({"type":"web_search_tool_result","tool_use_id":"s1","content":[
+        {"type":"web_search_result","url":"https://example.org/news","title":"News","encrypted_content":"secret"}
+    ]});
+    let source = json!({"type":"web_search_result_location","url":"https://example.org/news",
+        "title":"News","encrypted_index":"index","cited_text":"a quotation"});
+    let mut events = vec![
+        json!({"type":"content_block_start","index":0,"content_block":search}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"news\"}"}}),
+        json!({"type":"content_block_start","index":1,"content_block":results}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"","citations":null}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":source}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Today."}}),
+        json!({"type":"content_block_stop","index":2}),
+    ];
+    events.extend(end("end_turn"));
+    let (reply, shown) = call(sse(&events)).await;
+    let content = reply.unwrap().content;
+    assert_eq!(shown, "Today. [News](https://example.org/news)");
+    assert_eq!(content.last(), Some(&text(&shown)));
+    assert!(
+        !content
+            .iter()
+            .any(|block| matches!(block, Block::ToolCall { .. }))
+    );
+
+    let (runtime, run) = start(LlmAnthropicMessages, Protocol::AnthropicMessages).await;
+    let (url, server) = serve(sse(&end("end_turn")), false).await;
+    let mut request = request(url);
+    request.native_web_search = true;
+    request.messages = vec![
+        Message::user("news"),
+        Message::Assistant {
+            origin: None,
+            content,
+        },
+        Message::user("more"),
+    ];
+    run.call((request, LlmSink::new(|_| {})))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, body) = server.await.unwrap();
+    assert_eq!(
+        body["tools"],
+        json!([{"type":"web_search_20250305","name":"web_search"}])
+    );
+    let mut search = search;
+    search["input"] = json!({"query":"news"});
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([
+            search, results, {"type":"text","text":"Today.","citations":[source]}
+        ])
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_search_continues_the_same_turn() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let search =
+        json!({"type":"server_tool_use","id":"s1","name":"web_search","input":{"query":"news"}});
+    let mut paused = vec![json!({"type":"content_block_start","index":0,"content_block":search})];
+    paused.extend(end("pause_turn"));
+    let mut done = vec![
+        json!({"type":"content_block_start","index":0,
+        "content_block":{"type":"web_search_tool_result","tool_use_id":"s1","content":[]}}),
+        json!({"type":"content_block_start","index":1,
+        "content_block":{"type":"text","text":"Ready."}}),
+    ];
+    done.extend(end("end_turn"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for events in [paused, done] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            loop {
+                let mut bytes = [0; 4096];
+                let n = socket.read(&mut bytes).await.unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&bytes[..n]);
+                if let Some((_, body)) = String::from_utf8_lossy(&data).split_once("\r\n\r\n")
+                    && let Ok(body) = serde_json::from_str::<Value>(body)
+                {
+                    bodies.push(body);
+                    break;
+                }
+            }
+            socket.write_all(sse(&events).as_bytes()).await.unwrap();
+        }
+        bodies
+    });
+    let (runtime, run) = start(LlmAnthropicMessages, Protocol::AnthropicMessages).await;
+    let mut request = request(url);
+    request.native_web_search = true;
+    request.messages = vec![Message::user("news")];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink = LlmSink::new(move |event| tx.send(event).unwrap());
+    let reply = run.call((request, sink)).await.unwrap().unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            progress("s1", SearchStatus::Starting, Some("news")),
+            progress("s1", SearchStatus::Searching, Some("news")),
+            progress("s1", SearchStatus::Completed, Some("news")),
+            LlmEvent::Text("Ready.".into()),
+        ]
+    );
+    assert_eq!(reply.stop, StopReason::Done);
+    assert_eq!(reply.usage.output, 40);
+    assert_eq!(reply.content.last(), Some(&text("Ready.")));
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+    assert_eq!(
+        bodies[1]["messages"],
+        json!([
+            {"role":"user","content":[{"type":"text","text":"news"}]},
+            {"role":"assistant","content":[search]},
+        ])
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_search_error_is_visible() {
+    let mut events = vec![
+        json!({"type":"content_block_start", "index":0,"content_block":{
+            "type":"web_search_tool_result","tool_use_id":"s1","content":{
+                "type":"web_search_tool_result_error","error_code":"unavailable"
+            }
+        }}),
+    ];
+    events.extend(end("end_turn"));
+    let (reply, shown) = call(sse(&events)).await;
+    assert!(shown.contains("unavailable"));
+    assert_eq!(reply.unwrap().content.last(), Some(&text(&shown)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

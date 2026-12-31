@@ -20,28 +20,31 @@ pub fn body(request: &ProtocolRequest) -> Value {
             body["reasoning"]["effort"] = json!(effort);
         }
     }
-    if !request.tools.is_empty() {
-        let tool = |tool: &contract_llm::ToolSpec| {
-            json!({
-                "type": "function",
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.parameters,
-                // Strict mode does not know optional parameters.
-                "strict": false,
-            })
-        };
-        let tools: Vec<_> = request.tools.iter().map(tool).collect();
-        match request.auth {
-            AuthKind::ApiKey => body["tools"] = json!(tools),
-            // The plan of ChatGPT takes functions only as an item of the input.
-            AuthKind::Siwc => {
-                input.insert(
-                    0,
-                    json!({"type": "additional_tools", "role": "developer", "tools": tools}),
-                );
-            }
-        }
+    let tool = |tool: &contract_llm::ToolSpec| {
+        json!({
+            "type": "function",
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+            // Strict mode does not know optional parameters.
+            "strict": false,
+        })
+    };
+    let mut tools: Vec<_> = request.tools.iter().map(tool).collect();
+    // The plan of ChatGPT takes functions only as an item of the input.
+    if request.auth == AuthKind::Siwc && !tools.is_empty() {
+        input.insert(
+            0,
+            json!({"type": "additional_tools", "role": "developer", "tools": tools}),
+        );
+        tools.clear();
+    }
+    // Hosted tools go at the top level for both kinds of authentication.
+    if request.native_web_search {
+        tools.push(json!({"type": "web_search"}));
+    }
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
     }
     body["input"] = json!(input);
     body

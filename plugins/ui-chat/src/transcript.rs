@@ -9,7 +9,7 @@ use contract_agent::{
     QueueKind, QueuedId, Reply, RequestKey, Rule, Seq, SessionEvent, SessionId, SessionItem,
     SubsessionOutcome, Timestamp, ToolCallId, TurnId, TurnOutcome, UnqueueReason, Usage,
 };
-use contract_llm::Block;
+use contract_llm::{Block, SearchStatus};
 use serde_json::Value;
 
 /// The most of one output that is shown, in bytes.
@@ -52,6 +52,10 @@ pub enum Entry {
     /// Markdown of the model.
     Assistant(String),
     Tool(Tool),
+    WebSearch {
+        status: SearchStatus,
+        query: Option<String>,
+    },
     /// Calls that only look, one after another.
     Reads {
         /// What the model thought before them, and for how long.
@@ -250,6 +254,7 @@ struct Live {
     entry: Option<usize>,
     thought: String,
     thought_entry: Option<usize>,
+    searches: HashMap<String, usize>,
 }
 
 /// Where the entry of a call is: the entry, and the place in it for a row of several.
@@ -784,6 +789,30 @@ impl Transcript {
                 text,
                 ..
             }) => self.thinks(turn, (reply, attempt), &text, &mut changes),
+            SessionItem::Live(LiveEvent::WebSearch {
+                turn,
+                reply,
+                attempt,
+                id,
+                status,
+                query,
+            }) => {
+                if self.is_live(&turn, (reply, attempt), &mut changes) {
+                    let live = self.live.as_mut().expect("current reply");
+                    let query = query.map(|q| readable(&q));
+                    let row = Entry::WebSearch { status, query };
+                    if let Some(&at) = live.searches.get(&id) {
+                        self.set(at, row, &mut changes);
+                    } else {
+                        let at = self.push(row, &mut changes);
+                        self.live
+                            .as_mut()
+                            .expect("current reply")
+                            .searches
+                            .insert(id, at);
+                    }
+                }
+            }
             SessionItem::Live(LiveEvent::Retrying {
                 turn,
                 reply,
@@ -852,7 +881,18 @@ impl Transcript {
     /// Makes `live` the reply at `place`. Another attempt at the same reply keeps the
     /// entries, but not what is in them.
     fn start_live(&mut self, turn: TurnId, place: (u32, u32), changes: &mut Vec<Change>) {
-        let old = self.live.take();
+        let mut old = self.live.take();
+        // Keep progress across a snapshot of the same attempt, not a retry.
+        let mut searches = HashMap::new();
+        if let Some(previous) = &mut old {
+            if previous.turn == turn && previous.place == place {
+                searches = std::mem::take(&mut previous.searches);
+            } else {
+                for &at in previous.searches.values() {
+                    self.set(at, Entry::Gone, changes);
+                }
+            }
+        }
         let kept = old.filter(|live| live.turn == turn && live.place.0 == place.0);
         let (entry, thought_entry) = kept.map_or((None, None), |l| (l.entry, l.thought_entry));
         if let Some(at) = entry {
@@ -872,6 +912,7 @@ impl Transcript {
             entry,
             thought: String::new(),
             thought_entry,
+            searches,
         });
     }
 
@@ -1155,7 +1196,9 @@ impl Transcript {
                 usage,
             } => {
                 self.turn = None;
-                self.live = None;
+                if let Some(live) = self.live.take() {
+                    self.stop_searches(&live, changes);
+                }
                 if let Some(retry) = self.retry.take() {
                     self.set(retry, Entry::Gone, changes);
                 }
@@ -1295,6 +1338,21 @@ impl Transcript {
         Some(self.queue.remove(at))
     }
 
+    // A truncated stream or a cancelled turn may have no terminal search event.
+    fn stop_searches(&mut self, live: &Live, changes: &mut Vec<Change>) {
+        for &at in live.searches.values() {
+            if matches!(
+                self.entries[at],
+                Entry::WebSearch {
+                    status: SearchStatus::Starting | SearchStatus::Searching,
+                    ..
+                }
+            ) {
+                self.set(at, Entry::Gone, changes);
+            }
+        }
+    }
+
     /// A whole reply. Its text takes the place of the live text.
     fn reply(
         &mut self,
@@ -1307,12 +1365,40 @@ impl Transcript {
         let live = self
             .live
             .take_if(|live| live.turn == turn && live.place.0 == reply);
+        if let Some(live) = &live {
+            self.stop_searches(live, changes);
+        }
         let (mut shown, mut thought) = live.map_or((None, None), |l| (l.entry, l.thought_entry));
         // The call worked in the end.
         if let Some(retry) = self.retry.take() {
             self.set(retry, Entry::Gone, changes);
         }
         let seconds = seconds_between(self.last_at, at);
+        // Search citations can split a single Markdown answer across many
+        // blocks. Keep it in one row when the earlier work folds away.
+        let content = if content.iter().any(|b| b.web_search_data().is_some()) {
+            let mut rows = Vec::new();
+            for block in content {
+                if block.web_search_data().is_some() {
+                    continue;
+                }
+                match (rows.last_mut(), block) {
+                    (
+                        Some(Block::Text { text, phase: None }),
+                        Block::Text {
+                            text: more,
+                            phase: None,
+                        },
+                    ) => {
+                        text.push_str(&more);
+                    }
+                    (_, block) => rows.push(block),
+                }
+            }
+            rows
+        } else {
+            content
+        };
         let summaries = content.iter().filter_map(|block| match block {
             Block::Reasoning { summary, .. } => Some(readable(summary)),
             _ => None,
@@ -1535,6 +1621,58 @@ mod tests {
         assert_eq!(all.entries(), [Entry::Assistant("Bye bye".into())]);
         all.apply(reply(vec![text("Bye bye!")]));
         assert_eq!(all.entries(), [Entry::Assistant("Bye bye!".into())]);
+    }
+
+    #[test]
+    fn hosted_search_updates_one_row_per_call_and_stops_with_the_reply() {
+        use SearchStatus::*;
+        let mut all = Transcript::default();
+        let search = |id: &str, attempt, status| {
+            SessionItem::Live(LiveEvent::WebSearch {
+                turn: TurnId::new("t"),
+                reply: 0,
+                attempt,
+                id: id.into(),
+                status,
+                query: (status == Completed).then(|| "weather".into()),
+            })
+        };
+        assert_eq!(all.apply(search("a", 0, Starting)), [Change::New]);
+        assert_eq!(all.apply(search("a", 0, Searching)), [Change::Changed(0)]);
+        all.apply(search("a", 1, Starting));
+        assert_eq!(all.entries()[0], Entry::Gone);
+        assert!(all.apply(search("a", 0, Completed)).is_empty());
+        all.apply(search("b", 1, Searching));
+        assert_eq!(all.apply(search("a", 1, Completed)), [Change::Changed(1)]);
+        all.apply(reply(vec![text("Answer")]));
+        assert_eq!(
+            all.entries(),
+            [
+                Entry::Gone,
+                Entry::WebSearch {
+                    status: Completed,
+                    query: Some("weather".into())
+                },
+                Entry::Gone,
+                Entry::Assistant("Answer".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn web_citations_stay_in_the_answer_without_a_thought_row() {
+        let mut all = Transcript::default();
+        all.apply(durable(started()));
+        let source = Block::web_search(json!({"encrypted_index": "opaque"}));
+        all.apply(reply(vec![
+            text("One. "),
+            source,
+            text("[Two](https://example.org/)"),
+            text(" Three."),
+        ]));
+        let whole = "One. [Two](https://example.org/) Three.";
+        assert_eq!(all.entries(), [Entry::Assistant(whole.into())]);
+        assert_eq!(all.last_text, whole);
     }
 
     #[test]

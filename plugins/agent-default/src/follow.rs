@@ -98,6 +98,7 @@ impl Done {
     fn has(&self, live: &LiveEvent) -> bool {
         match live {
             LiveEvent::AssistantDelta { turn, reply, .. }
+            | LiveEvent::WebSearch { turn, reply, .. }
             | LiveEvent::ReasoningDelta { turn, reply, .. }
             | LiveEvent::Retrying { turn, reply, .. } => self.has_reply(turn, *reply),
             LiveEvent::ToolProgress { turn, call, .. } => {

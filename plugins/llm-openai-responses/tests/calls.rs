@@ -211,6 +211,73 @@ async fn the_chatgpt_plan_gets_its_tools_in_the_input() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn web_search_is_hosted_with_either_kind_of_authentication() {
+    let (runtime, run) = start(LlmOpenaiResponses, Protocol::OpenaiResponses).await;
+    for auth in [AuthKind::ApiKey, AuthKind::Siwc] {
+        let done = json!({"type": "response.completed", "response": {}});
+        let (url, server) = serve(sse(&[done]), false).await;
+        let mut request = request(url);
+        request.auth = auth;
+        request.native_web_search = true;
+        request.tools.push(ToolSpec {
+            name: "web_fetch".into(),
+            description: "Fetch one page".into(),
+            parameters: json!({"type": "object"}),
+        });
+        run.call((request, LlmSink::new(|_| {})))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, body) = server.await.unwrap();
+        let hosted = json!({"type": "web_search"});
+        match auth {
+            AuthKind::ApiKey => {
+                assert_eq!(body["tools"][0]["name"], "web_fetch");
+                assert_eq!(body["tools"][1], hosted);
+            }
+            AuthKind::Siwc => {
+                assert_eq!(body["input"][0]["tools"][0]["name"], "web_fetch");
+                assert_eq!(body["tools"], json!([hosted]));
+            }
+        }
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hosted_search_shows_its_sources_once_and_needs_no_local_call() {
+    let cite = |url: &str, title: &str| json!({"type":"url_citation", "url":url, "title":title});
+    let link = cite("https://example.org/one", "One");
+    let another = cite("https://example.org/two", "Two");
+    let event_only = cite("https://example.org/four", "Four");
+    let text = "See [the post](https://example.org/one).";
+    let answer = sse(&[
+        json!({"type":"response.output_item.done", "output_index":0, "item":
+            {"type":"web_search_call", "status":"completed", "action":{"type":"search","query":"weather"}}}),
+        json!({"type":"response.output_text.delta", "output_index":1, "delta":text}),
+        json!({"type":"response.output_text.annotation.added", "output_index":1, "annotation":another}),
+        json!({"type":"response.output_text.annotation.added", "output_index":1, "annotation":event_only}),
+        json!({"type":"response.output_item.done", "output_index":1, "item":
+        {"type":"message", "content":[{"type":"output_text", "text":text, "annotations":[
+            link, another, cite("javascript:alert(1)", "bad"), cite("https://example.org/three", "Three")
+        ]}]}}),
+        json!({"type":"response.completed", "response":{}}),
+    ]);
+    let (reply, streamed) = call(answer).await;
+    let expected = format!(
+        "{text} [Two](https://example.org/two) [Three](https://example.org/three) [Four](https://example.org/four)"
+    );
+    assert_eq!(streamed, expected);
+    assert_eq!(
+        reply.unwrap().content,
+        [Block::Text {
+            text: expected,
+            phase: None
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn failures_are_told_apart() {
     use LlmErrorKind::{Auth, ContextOverflow, Refused, Revoked, Temporary};
     let body = |code: &str| {

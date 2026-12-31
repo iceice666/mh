@@ -974,10 +974,14 @@ Fork：
 - 整份 `ci/check.sh` 在 macOS 的 dev shell 裡通過：451 個測試，0 個失敗，4 個平常不跑。
 - 沒有測的：寫成 JS 插件的 Command 從 `/` 執行，以及遠端 server 上的 Command 從 `/` 執行（兩者走的是 Command 清單同一條 `invoke`，那一條在步驟 4、5、6 測過）；符合的 Command 超過 8 個時的最後一行；清單很長時的樣子。沒有在 Linux 上跑整份 `ci/check.sh`。
 
+## 網頁搜尋
+
+內建的 `desktop` 和 `server` 已加入 `tool-web`。OpenAI Responses 和 Anthropic Messages 可各自開啟原生搜尋。見[設定方式](profiles.md#網頁搜尋)。
+
 ## 之後
 
 這八步之後才考慮：描述式 UI、TUI、WASM 插件、JS binding 的巨集、插件自己宣告的 slot、父 turn 結束後還能繼續對話的子 agent。
 
 主流有、但[決定先不做](decisions.md#2026-12-30-重新設計-gui-之後)的：內建瀏覽器、排程、分割檢視和多視窗、語音、手機遙控、PR 和 CI 的整合。
 
-對照時看到、還沒排進去的：MCP、web fetch、`shell` 的 sandbox、agent 留在背景的命令、釘選、把好幾台機器的 session 列在同一個清單、逐個 hunk 的 stage、通用的設定寫回。
+對照時看到、還沒排進去的：MCP、`shell` 的 sandbox、agent 留在背景的命令、釘選、把好幾台機器的 session 列在同一個清單、逐個 hunk 的 stage、通用的設定寫回。

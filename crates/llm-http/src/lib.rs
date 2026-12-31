@@ -167,3 +167,56 @@ fn with_advice(code: Option<&str>, message: &str) -> String {
         _ => message.to_string(),
     }
 }
+
+/// A Markdown link for a source supplied by a search provider. Both parts can
+/// contain punctuation that would otherwise end the link or start another one.
+pub fn citation(url: &str, title: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let title = title.trim();
+    let title = if title.is_empty() {
+        url.host_str()?
+    } else {
+        title
+    };
+    let mut label = String::new();
+    for ch in title.chars().take(160) {
+        if matches!(
+            ch,
+            '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '~' | '|'
+        ) {
+            label.push('\\');
+        }
+        label.push(if ch.is_control() { ' ' } else { ch });
+    }
+    let href = url
+        .as_str()
+        .replace('(', "%28")
+        .replace(')', "%29")
+        .replace('\\', "%5C");
+    Some(format!("[{label}]({href})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn citations_keep_the_provider_link_inside_markdown() {
+        assert_eq!(
+            citation("https://example.org/a(b)", "a]\n[b").unwrap(),
+            r"[a\] \[b](https://example.org/a%28b%29)"
+        );
+        assert_eq!(
+            citation("https://example.org/", "").unwrap(),
+            "[example.org](https://example.org/)"
+        );
+        assert!(citation("javascript:alert(1)", "bad").is_none());
+        assert!(citation("https://user:pass@example.org/", "bad").is_none());
+    }
+}

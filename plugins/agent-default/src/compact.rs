@@ -131,6 +131,7 @@ impl Service {
             system: TITLE_SYSTEM.to_string(),
             messages: vec![Message::user(format!("{about}\n\n{TITLE_ASK}"))],
             tools: Vec::new(),
+            allow_web_search: false,
             effort: None,
         };
         let reply = tokio::select! {
@@ -195,6 +196,7 @@ impl Service {
             system: SYSTEM.to_string(),
             messages,
             tools: Vec::new(),
+            allow_web_search: false,
             effort: None,
         };
         // Nobody reads the summary while it is written.

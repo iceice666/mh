@@ -6,6 +6,7 @@ use contract_agent::{
     Answer, ApprovalId, Question, QuestionId, Remember, Reply, Rule, RuleScope, Seq, SessionId,
     TurnId,
 };
+use contract_llm::SearchStatus;
 use contract_workspace::SnapshotId;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
@@ -139,6 +140,19 @@ fn code(cx: &App) -> Div {
     div()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(u(12.))
+}
+
+fn search_label(status: SearchStatus, query: Option<&str>) -> String {
+    let label = match status {
+        SearchStatus::Starting => "Starting web search…",
+        SearchStatus::Searching => "Searching the web…",
+        SearchStatus::Completed => "Searched the web",
+        SearchStatus::Failed => "Web search failed",
+    };
+    match query {
+        Some(q) => format!("{label} · {q}"),
+        None => label.to_owned(),
+    }
 }
 
 /// The icon at the start of a card: whether the call runs, or how it ended.
@@ -1545,6 +1559,26 @@ impl Row {
                     .into_any_element()
             }
             Entry::Thought { text, seconds } => self.thought(text, *seconds, cx),
+            Entry::WebSearch { status, query } => {
+                let state = match status {
+                    SearchStatus::Starting | SearchStatus::Searching => ToolState::Running,
+                    SearchStatus::Completed => ToolState::Done,
+                    SearchStatus::Failed => ToolState::Failed,
+                };
+                h_flex()
+                    .w_full()
+                    .gap(u(8.))
+                    .text_color(c.muted)
+                    .child(sign(&state, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(search_label(*status, query.as_deref())),
+                    )
+                    .into_any_element()
+            }
             Entry::Tool(tool) => self.tool(tool, window, cx),
             Entry::Reads { thought, tools } => self.reads(thought.as_ref(), tools, cx),
             Entry::Child {
@@ -1747,6 +1781,9 @@ fn label(entry: &Entry) -> (Role, String) {
             let seconds = thought.as_ref().map(|(_, seconds)| *seconds);
             let text = thought.as_ref().map_or("", |(text, _)| text);
             (Role::Group, with(looked_title(seconds, tools), text))
+        }
+        Entry::WebSearch { status, query } => {
+            (Role::Status, search_label(*status, query.as_deref()))
         }
         Entry::Child { agent, .. } => (Role::Group, format!("Session of {agent}")),
         Entry::Retry { error, wait_ms } => {

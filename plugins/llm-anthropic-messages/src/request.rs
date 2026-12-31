@@ -19,14 +19,14 @@ pub fn body(request: &ProtocolRequest, drop_thinking: bool) -> Value {
         "model": request.model,
         "stream": true,
         "max_tokens": max_tokens,
-        "messages": messages(&request.messages),
+        "messages": messages(&request.messages, request.native_web_search),
         // Marks the end of the request, so that the next one can read it from the cache.
         "cache_control": {"type": "ephemeral"},
     });
     if !request.system.is_empty() {
         body["system"] = json!(request.system);
     }
-    if !request.tools.is_empty() {
+    if !request.tools.is_empty() || request.native_web_search {
         let tool = |tool: &ToolSpec| {
             json!({
                 "name": tool.name,
@@ -34,7 +34,11 @@ pub fn body(request: &ProtocolRequest, drop_thinking: bool) -> Value {
                 "input_schema": tool.parameters,
             })
         };
-        body["tools"] = request.tools.iter().map(tool).collect();
+        let mut tools: Vec<_> = request.tools.iter().map(tool).collect();
+        if request.native_web_search {
+            tools.push(json!({"type": "web_search_20250305", "name": "web_search"}));
+        }
+        body["tools"] = Value::Array(tools);
     }
     if request.reasoning {
         body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
@@ -58,7 +62,7 @@ fn image(image: &Image) -> Value {
     })
 }
 
-fn messages(history: &[Message]) -> Vec<Value> {
+fn messages(history: &[Message], search: bool) -> Vec<Value> {
     let mut out: Vec<(&str, Vec<Value>)> = Vec::new();
     for message in history {
         let (role, content) = match message {
@@ -71,9 +75,7 @@ fn messages(history: &[Message]) -> Vec<Value> {
                 }
                 ("user", parts)
             }
-            Message::Assistant { content, .. } => {
-                ("assistant", content.iter().filter_map(block).collect())
-            }
+            Message::Assistant { content, .. } => ("assistant", assistant(content, search)),
             Message::ToolResult {
                 call,
                 content,
@@ -96,6 +98,43 @@ fn messages(history: &[Message]) -> Vec<Value> {
     }
     let message = |(role, content)| json!({"role": role, "content": content});
     out.into_iter().map(message).collect()
+}
+
+/// The API needs the original encrypted results and citation references. The text
+/// with Markdown links that follows a cited block is only for display and for
+/// protocols that cannot read the original.
+fn assistant(content: &[Block], search: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut blocks = content.iter().peekable();
+    while let Some(part) = blocks.next() {
+        if search
+            && let Some(data) = part.web_search_data()
+            && (data["type"] == "server_tool_use" && data["name"] == "web_search"
+                || data["type"] == "web_search_tool_result"
+                || data["type"] == "text" && data["citations"].is_array())
+        {
+            out.push(data.clone());
+            if data["type"] == "text" || data["content"]["type"] == "web_search_tool_result_error" {
+                blocks.next_if(|next| matches!(next, Block::Text { .. }));
+            }
+            continue;
+        }
+        out.extend(block(part));
+    }
+    out
+}
+
+pub fn resume(body: &mut Value, content: &[Block]) {
+    let messages = body["messages"]
+        .as_array_mut()
+        .expect("messages is an array");
+    if messages
+        .last()
+        .is_some_and(|message| message["role"] == "assistant")
+    {
+        messages.pop();
+    }
+    messages.push(json!({"role": "assistant", "content": assistant(content, true)}));
 }
 
 /// `None` for what the API would refuse.
@@ -142,13 +181,13 @@ mod tests {
              "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
             {"type": "text", "text": "What is this?"},
         ]}]);
-        assert_eq!(json!(messages(&[with])), expected);
+        assert_eq!(json!(messages(&[with], false)), expected);
         // An empty text would be refused, so it is left out.
         let only = Message::User {
             text: String::new(),
             images: vec![picture],
         };
-        let sent = json!(messages(&[only]));
+        let sent = json!(messages(&[only], false));
         assert_eq!(sent[0]["content"].as_array().map(Vec::len), Some(1));
     }
 }
