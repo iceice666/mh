@@ -947,8 +947,32 @@ Fork：
   - 測試的：回覆已經在畫面上，但 turn 還在收尾，這時換模型會照 spec 被拒絕。測試現在先等 turn 結束。把收尾拖慢 1.5 秒，原本的步驟一定失敗，現在的會通過。
 - 平常不跑的兩個「另一台機器的 server」測試也改成新的畫面，對著同一台 Mac 上另外跑的 `mh --profile server` 跑過，沒有再對著 Linux 跑一次。
 - 對話有 5,004 列時，frame time 第 95 百分位：回覆逐字進來 6.28 毫秒，一次捲一列 5.69 毫秒，門檻 16 毫秒。量的是 release build，在 macOS 上。
-- Mockup 上有、還沒有功能的，畫面上就沒有：輸入框打 `/` 列出 Command、「改了再送」、改檔卡片的行號、設定頁上模型清單的時間。Review 一次只顯示一個檔案，而且有新舊兩欄行號，因為 `diff` 元件是這樣。
+- Mockup 上有、還沒有功能的，畫面上就沒有：「改了再送」、改檔卡片的行號、設定頁上模型清單的時間。輸入框打 `/` 列出 Command 那時候也沒有，後來在[指令清單](#指令清單)補上。Review 一次只顯示一個檔案，而且有新舊兩欄行號，因為 `diff` 元件是這樣。
 - 沒有在螢幕上開過這一版真的 `mh`，也沒有在 Linux 上看過。圖片用的是同一個 renderer，但沒有視窗，所以標題列裡紅黃綠三顆按鈕的位置、拖標題列移動視窗，都還沒有人看過。
+
+## 指令清單
+
+視窗的外觀做完時，mockup 上還有一樣沒有功能：輸入框打 `/` 不會列出 Command。2026-12-31 補上。
+
+規格：[輸入框](ui.md#ui-chat-的輸入框)、[UiShell 多出來的方法](ui.md#ui-插件互相不認識要配合時透過-uishell)
+
+範圍：`contracts/ui`、`ui-shell`、`ui-chat`。
+
+2026-12-31 的結果：
+
+- 輸入框打 `/` 在輸入框上面列出 Command，跟 `secondary-shift-p` 是同一份清單、同一個順序，也帶著使用者自己改過的快捷鍵。上下鍵移動，Enter 或滑鼠執行，Esc 收起；執行或收起之後，`/` 和後面的文字一起從輸入框消失。新 session 的輸入框也一樣：`@` 在那裡沒有清單，`/` 有。
+- 一個詞都不符合時不是清單，那一行照原樣是一則訊息。
+- 多出來的介面：`UiShell` 多了 `commands()` 和 `run_command(id)`。`ui-shell` 把合併後的清單放進一個 watch，有改動就送一份全新的；執行由它做，跟清單上點一下走同一條路。`ui-chat` 不知道是哪個插件提供的。
+- 測試：`crates/mh-cli/tests/gui.rs` 的 `a_command_after_a_slash`。
+  - 新的 session 打 `/open the set` 列出「Open the settings」，點了打開設定頁，文字跟著不見；`/etc/hosts` 沒有符合的 Command，Enter 把它當訊息送出去。
+  - 在 session 裡打 `/summ` 列出 `ui-chat` 的摘要 Command，Enter 之後壓縮，下一個請求只有摘要和新的訊息。
+  - `/plugin ui-t` 列出 `host-admin` 的兩個 Command，按下鍵一次之後執行的是清單上的第二個，第一個的插件沒有被動到。測試從畫面上讀出哪一個是第二個，所以不看主機或啟動順序。
+  - Esc 把清單和文字一起收掉。
+  - `plugins/ui-chat` 的單元測試檢查什麼算 `/` 之後的查詢，以及哪些 Command 符合。
+- 輸入框的提示文字改成 mockup 上的「`@` adds a file, / runs a command」，新 session 那一邊多了同一句。
+- `cargo run -p mh-cli --example screens` 多畫一張 `slash`：清單在輸入框上面。這張圖沒有人看過，畫圖的是程式。
+- 整份 `ci/check.sh` 在 macOS 的 dev shell 裡通過：451 個測試，0 個失敗，4 個平常不跑。
+- 沒有測的：寫成 JS 插件的 Command 從 `/` 執行，以及遠端 server 上的 Command 從 `/` 執行（兩者走的是 Command 清單同一條 `invoke`，那一條在步驟 4、5、6 測過）；符合的 Command 超過 8 個時的最後一行；清單很長時的樣子。沒有在 Linux 上跑整份 `ci/check.sh`。
 
 ## 之後
 
