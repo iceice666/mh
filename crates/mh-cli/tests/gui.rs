@@ -755,6 +755,8 @@ fn the_model_and_the_mode_of_a_session() {
     assert_eq!(request.model.to_string(), "fake/default");
     assert_eq!(request.effort, Some(Effort("high".into())));
     test.screen.shows("Context in the input 11 of 200.0k");
+    // The answer is there before the turn is done, and no model changes in a turn.
+    test.screen.shows("s \u{b7} 20 in \u{b7} 2 out");
 
     // A model without levels has no such menu, and the level does not go with it.
     test.screen.click("fake/default");
