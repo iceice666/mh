@@ -86,33 +86,41 @@ colors! {
 
 /// The colours of the theme that the window has now.
 pub fn colors(cx: &App) -> Colors {
+    if super::is_native(cx) {
+        return super::native::current(cx, cx.theme().mode.is_dark());
+    }
     match cx.theme().mode.is_dark() {
         true => *DARK,
         false => *LIGHT,
     }
 }
 
+/// The contrast of WCAG. A text needs 4.5.
+pub(super) fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let light = |color: Hsla| {
+        let color = color.to_rgb();
+        let part = |value: f32| match value <= 0.04045 {
+            true => value / 12.92,
+            false => ((value + 0.055) / 1.055).powf(2.4),
+        };
+        0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
+    };
+    let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+    a.max(b) / a.min(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The contrast of WCAG. A text needs 4.5.
-    fn contrast(a: Hsla, b: Hsla) -> f32 {
-        let light = |color: Hsla| {
-            let color = color.to_rgb();
-            let part = |value: f32| match value <= 0.04045 {
-                true => value / 12.92,
-                false => ((value + 0.055) / 1.055).powf(2.4),
-            };
-            0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
-        };
-        let (a, b) = (light(a) + 0.05, light(b) + 0.05);
-        a.max(b) / a.min(b)
-    }
-
     #[test]
     fn every_text_can_be_read() {
-        for (theme, c) in [("light", *LIGHT), ("dark", *DARK)] {
+        for (theme, c) in [
+            ("light", *LIGHT),
+            ("dark", *DARK),
+            ("native light", *super::super::native::LIGHT),
+            ("native dark", *super::super::native::DARK),
+        ] {
             let texts = [
                 ("text", c.text),
                 ("soft", c.soft),

@@ -45,6 +45,55 @@ fn view_icon(name: &str) -> IconName {
 }
 
 impl Shell {
+    /// Keep the two workspaces reachable when the sidebar is closed. A return
+    /// to the conversation keeps its active turn and draft.
+    fn navigation(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.native {
+            return None;
+        }
+        let views = self.slot(Slot::WorkspaceTabs);
+        if !views.iter().any(|p| p.info.name == "inbox")
+            || !views.iter().any(|p| p.info.name == "chat")
+        {
+            return None;
+        }
+        let items = [
+            ("inbox", "Show inbox", IconName::Inbox),
+            ("chat", "Show conversation", IconName::MessageSquare),
+        ];
+        let parts = items.into_iter().map(|(name, title, image)| {
+            let picked = self
+                .front(Slot::WorkspaceTabs)
+                .is_some_and(|v| v.info.name == name);
+            let badge = self.badges.get(name).copied().unwrap_or_default();
+            let count = (badge.count > 0).then(|| {
+                div()
+                    .text_size(u(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(badge.count.to_string())
+            });
+            let click = cx.listener(move |shell: &mut Shell, _, _, cx| {
+                shell.show_tab(Slot::WorkspaceTabs, name, cx);
+            });
+            look::segment(name, title, picked, cx)
+                .role(Role::Tab)
+                .aria_selected(picked)
+                .tooltip(title)
+                .h(u(26.))
+                .px(u(7.))
+                .child(h_flex().gap(u(4.)).child(icon(image, 15.)).children(count))
+                .on_click(click)
+        });
+        Some(
+            look::segments(cx)
+                .id("workspace-switch")
+                .role(Role::TabList)
+                .aria_label("Workspace")
+                .children(parts)
+                .into_any_element(),
+        )
+    }
+
     fn switches(&self) -> Vec<Switch> {
         let mut all = Vec::new();
         for slot in [Slot::SidebarRight, Slot::PanelBottom] {
@@ -93,12 +142,16 @@ impl Shell {
     /// The bar at the top of the window. On macOS the buttons of the window are in it.
     fn bar(&self, window: &Window, cx: &App) -> TitleBar {
         let has_buttons = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let mut tint = cx.theme().title_bar;
+        if cfg!(target_os = "macos") && self.native {
+            tint = tint.alpha(0.94);
+        }
         TitleBar::new()
             .h(u(44.))
             .min_h(px(40.))
             .pl(px(if has_buttons { 82. } else { 12. }))
             .pr(u(12.))
-            .bg(cx.theme().title_bar)
+            .bg(tint)
             .text_size(u(13.))
             .line_height(relative(1.5))
     }
@@ -109,11 +162,12 @@ impl Shell {
         let c = colors(cx);
         let left = Slot::SidebarLeft;
         let side = self.has_place(left).then(|| {
-            let verb = if self.layout.left.open && !self.reveal_right {
-                "Hide"
+            let visible = if self.native {
+                self.shown[0] || self.reveal_left
             } else {
-                "Show"
+                self.layout.left.open && !self.reveal_right
             };
+            let verb = if visible { "Hide" } else { "Show" };
             let name = format!("{verb} the {}", layout::title(left));
             let toggle = cx.listener(move |shell: &mut Self, _, _, cx| shell.toggle(left, cx));
             icon_button("left", icon(IconName::PanelLeft, 16.), name)
@@ -123,8 +177,16 @@ impl Shell {
         let of = |at_end: bool| -> Vec<AnyView> {
             let views = self.slot(Slot::Titlebar).into_iter();
             let views = views.filter(|placed| placed.info.at_end == at_end);
+            let views = views.filter(|placed| {
+                !self.in_inbox()
+                    || !matches!(
+                        placed.info.name.as_str(),
+                        "sessions.title" | "review.branch"
+                    )
+            });
             views.map(|placed| placed.view.clone()).collect()
         };
+        let navigation = self.navigation(cx);
         let compact = window.viewport_size().width < u(780.).to_pixels(cx.theme().font_size);
         let switches = self.switches();
         let switches = (!switches.is_empty()).then(|| {
@@ -171,6 +233,7 @@ impl Shell {
                 .min_w_0()
                 .gap(u(10.))
                 .children(side)
+                .children(navigation)
                 .child(h_flex().flex_1().min_w_0().children(of(false)))
                 .children(of(true))
                 .children(switches),
@@ -180,6 +243,15 @@ impl Shell {
     /// The tabs of a slot. The right side also has a button that closes it.
     fn tabs(&self, slot: Slot, cx: &mut Context<Self>) -> Option<AnyElement> {
         let views = self.slot(slot);
+        if self.native
+            && slot == Slot::WorkspaceTabs
+            && views.len() == 2
+            && views
+                .iter()
+                .all(|placed| matches!(placed.info.name.as_str(), "chat" | "inbox"))
+        {
+            return None;
+        }
         let can_close = slot == Slot::SidebarRight;
         if views.len() < 2 && !can_close {
             return None;
@@ -259,6 +331,7 @@ impl Shell {
         v_flex()
             .size_full()
             .min_w_0()
+            .bg(colors(cx).ground)
             .children(self.tabs(slot, cx))
             .child(div().flex_1().min_h_0().w_full().children(view))
     }
@@ -284,6 +357,10 @@ impl Shell {
             }
         }
         self.shown = [left, right || self.reveal_right, bottom];
+        self.reveal_left &= sides.0 && !left;
+        if self.native {
+            look::set_sidebar_visible(left, cx);
+        }
 
         let limits = px(MIN)..px(MAX);
         let left_views = self.slot(Slot::SidebarLeft).into_iter();
@@ -299,7 +376,35 @@ impl Shell {
                 });
             }
         };
-        let side = v_flex().size_full().bg(colors(cx).panel);
+        let c = colors(cx);
+        let material = self.native && cfg!(target_os = "macos");
+        let side = v_flex().size_full().bg(if material {
+            c.panel.alpha(0.94)
+        } else {
+            c.panel
+        });
+        let overlay = self.reveal_left.then(|| {
+            let close = cx.listener(|shell: &mut Shell, _, _, cx| {
+                shell.reveal_left = false;
+                cx.notify();
+            });
+            let panel = v_flex()
+                .h_full()
+                .w(px(self.layout.left.size().min(width * 0.8)))
+                .bg(c.panel)
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(left_views.iter().cloned());
+            div()
+                .id("compact-sidebar")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(cx.theme().overlay)
+                .on_mouse_down(MouseButton::Left, close)
+                .child(panel)
+        });
         let columns = h_resizable("columns")
             .with_state(&self.columns)
             .child(
@@ -327,7 +432,7 @@ impl Shell {
                     shell.layout.right.size = size.as_f32();
                 }
             }));
-        v_resizable("rows")
+        let rows = v_resizable("rows")
             .with_state(&self.rows)
             .child(resizable_panel().child(columns))
             .child(
@@ -342,7 +447,8 @@ impl Shell {
                 if let (true, Some(size)) = (shell.shown[2], sizes.get(1)) {
                     shell.layout.bottom.size = size.as_f32();
                 }
-            }))
+            }));
+        div().size_full().relative().child(rows).children(overlay)
     }
 
     /// The state of the session on the left. On the right: the items of the plugins, what
@@ -640,7 +746,13 @@ impl Render for Shell {
         div()
             .size_full()
             .relative()
-            .bg(c.ground)
+            .bg(
+                if cfg!(target_os = "macos") && self.native && self.settings.is_none() {
+                    c.ground.alpha(0.)
+                } else {
+                    c.ground
+                },
+            )
             .text_color(c.text)
             .text_size(u(13.))
             .line_height(relative(1.5))

@@ -4706,6 +4706,7 @@ dependencies = [
  "ui-auth",
  "ui-chat",
  "ui-files",
+ "ui-inbox",
  "ui-native-api",
  "ui-review",
  "ui-sessions",
@@ -8978,6 +8979,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ui-inbox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-agent",
+ "contract-llm",
+ "contract-ui",
+ "futures-util",
+ "gpui",
+ "gpui-component",
+ "mh-core",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "ui-native-api",
+]
+
+[[package]]
 name = "ui-native-api"
 version = "0.1.0"
 dependencies = [
@@ -8990,6 +9014,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui_platform",
  "mh-core",
+ "objc2-app-kit 0.3.2",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",

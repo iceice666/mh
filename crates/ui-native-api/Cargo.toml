@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 # An app without a display, for tests.
-test-support = ["dep:gpui-base", "dep:serde_json", "gpui-base/test-support", "gpui/test-support", "gpui-component/test-support", "gpui_platform/test-support"]
+test-support = ["dep:gpui-base", "gpui-base/test-support", "gpui/test-support", "gpui-component/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 anyhow.workspace = true
@@ -22,6 +22,9 @@ gpui-component.workspace = true
 gpui-kit-assets.workspace = true
 gpui_platform.workspace = true
 mh-core.workspace = true
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", features = ["NSColor", "NSColorSpace"] }

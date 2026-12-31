@@ -1,0 +1,20 @@
+[profile]
+plugins = [
+    "rpc-client",
+    "ui-shell",
+    "ui-inbox",
+    "ui-chat",
+    "ui-sessions",
+    "ui-status",
+    "ui-auth",
+    "ui-review",
+    "ui-files",
+    "ui-terminal",
+    "ui-tasks",
+]
+
+[plugin.rpc-client]
+url = "ws://127.0.0.1:7400"
+
+[plugin.ui-shell]
+native = true

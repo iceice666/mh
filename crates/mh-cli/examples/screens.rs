@@ -459,7 +459,8 @@ fn draw(out: &Path, theme: &str, wanted: Vec<String>) -> anyhow::Result<()> {
         builtin: BUILT_IN_PROFILES,
         dir: paths.config.clone(),
     };
-    let profile = profiles.read("desktop")?;
+    let native = wanted.iter().any(|s| s.starts_with("native"));
+    let profile = profiles.read(if native { "native" } else { "desktop" })?;
     let host = Host::new(paths, mh.clone(), Runtime::new()).with_window(Some(window));
     let is_real = |name: &str| !name.starts_with("llm-");
     let built = build(&Table::built_in(), &profile, &host, is_real);
@@ -510,10 +511,64 @@ fn draw(out: &Path, theme: &str, wanted: Vec<String>) -> anyhow::Result<()> {
     };
     let runtime = studio.wait(launch(host.runtime, plugins))?;
     studio.services = found.lock().unwrap().take();
-    let drawn = scenes(&mut studio, &mh, &dotfiles);
+    let drawn = if native {
+        inbox(&mut studio, &mh)
+    } else {
+        scenes(&mut studio, &mh, &dotfiles)
+    };
     studio.services = None;
     studio.wait(async move { runtime.shutdown().await });
     drawn
+}
+
+fn inbox(studio: &mut Studio, mh: &Path) -> anyhow::Result<()> {
+    let at = || SessionOpts {
+        cwd: Some(mh.into()),
+        model: MODEL.parse().ok(),
+        ..opts()
+    };
+    studio.drawing.resize(1240., 810.)?;
+    studio.picture("native-empty")?;
+    studio.llm.push([Step::Reply(vec![text(
+        "Removed duplicate matches and added a regression test. All 12 tests passed.",
+    )])]);
+    let done = studio.session(
+        "Fix duplicate entries in session search",
+        input("Fix duplicates"),
+        at(),
+    );
+    studio.play(&done, 0);
+    studio.llm.push([Step::Reply(vec![call(
+        "c",
+        "shell",
+        json!({"command":"cargo test -p ui-sessions"}),
+    )])]);
+    let checks = studio.session("Run the session tests", input("Test the changes"), at());
+    studio.play(&checks, 0);
+    let ask = json!({"question": "Where should archived conversations appear?", "options": [
+        {"label": "In Settings", "description":"Keep the sidebar focused on active work."},
+        {"label": "In a sidebar folder", "description":"Show archived sessions below the active list."}
+    ]});
+    studio
+        .llm
+        .push([Step::Reply(vec![call("q", "ask_user", ask)])]);
+    let question = studio.session("Organize the sidebar", input("Add an archive"), at());
+    studio.play(&question, 0);
+    studio.drawing.settle(Duration::from_millis(500));
+    studio.shell().reveal("inbox");
+    studio.drawing.settle(Duration::from_millis(150));
+    studio.drawing.click("Inspect Organize the sidebar")?;
+    studio.picture("native-inbox")?;
+    studio.drawing.resize(520., 740.)?;
+    studio.picture("native-narrow")?;
+    studio.drawing.resize(1240., 810.)?;
+    studio.drawing.settle(Duration::from_millis(150));
+    studio.drawing.click("Mission Control")?;
+    studio.picture("native-missions")?;
+    studio.drawing.click("While You Were Away")?;
+    studio.picture("native-away")?;
+    studio.show(Some(&checks));
+    studio.picture("native-chat")
 }
 
 fn scenes(studio: &mut Studio, mh: &Path, dotfiles: &Path) -> anyhow::Result<()> {

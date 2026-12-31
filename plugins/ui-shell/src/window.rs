@@ -38,6 +38,7 @@ pub fn open(
     released: oneshot::Sender<()>,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
+    look::set_native(shared.native, cx);
     // On a smaller display it is as large as there is room.
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     let options = WindowOptions {
@@ -51,6 +52,11 @@ pub fn open(
         app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(480.), px(320.))),
         app_id: Some("mh".into()),
+        window_background: if shared.native && cfg!(target_os = "macos") {
+            gpui::WindowBackgroundAppearance::Blurred
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        },
         ..WindowOptions::default()
     };
     let opening = cx.open_window(options, move |window, cx| {
@@ -179,6 +185,9 @@ pub struct Shell {
     /// Which of left, right and bottom the last frame showed. Only these have a size
     /// that the user chose.
     pub shown: [bool; 3],
+    pub native: bool,
+    /// Temporarily lay the sessions over a workspace too narrow for a column.
+    pub reveal_left: bool,
     /// A request to see a right tab that the window hid for lack of space.
     /// This never changes the saved width or visibility of the left sidebar.
     pub reveal_right: bool,
@@ -235,13 +244,33 @@ impl Shell {
         let mut shown = shared.session.subscribe();
         let session = cx.spawn(async move |shell, cx| {
             while shown.changed().await.is_ok() {
-                if shell.update(cx, |_, cx| cx.notify()).is_err() {
+                if shell
+                    .update(cx, |shell, cx| {
+                        if shell.native {
+                            shell.workspace("chat");
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
         });
         let layout = shared.state(layout::KEY);
         let layout = layout.and_then(|layout| serde_json::from_value(layout).ok());
+        let mut layout = Layout::initial(shared.native, layout);
+        if shared.native {
+            let start = if shared.session.borrow().is_none() {
+                "inbox"
+            } else {
+                "chat"
+            };
+            layout
+                .tabs
+                .insert(layout::name(Slot::WorkspaceTabs).into(), start.into());
+            shared.workspace.send_replace(start.to_string());
+        }
         if let Some(problem) = shared.problem.clone() {
             // The window can show a notification only when it is complete.
             cx.defer_in(window, |_, window, cx| notify(problem, true, window, cx));
@@ -250,10 +279,12 @@ impl Shell {
             views: Vec::new(),
             badges: HashMap::new(),
             contributions: Contributions::default(),
-            layout: layout.unwrap_or_default(),
+            layout,
+            native: shared.native,
             columns: cx.new(|_| ResizableState::default()),
             rows: cx.new(|_| ResizableState::default()),
             shown: [false; 3],
+            reveal_left: false,
             reveal_right: false,
             settings: None,
             recording: None,
@@ -295,6 +326,12 @@ impl Shell {
             ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
         }
         look::set_text_size(appearance.font_size, cx);
+        if cfg!(target_os = "macos") && self.native {
+            // The component root paints this token behind the whole window. Only
+            // the sidebar and title bar let the system material show through.
+            let theme = Theme::global_mut(cx);
+            theme.tokens.background = theme.background.alpha(0.).into();
+        }
     }
 
     pub fn save_layout(&self) {
@@ -320,6 +357,10 @@ impl Shell {
             view,
         });
         let place = |view: &Placed| {
+            if self.native && view.slot == Slot::SidebarLeft && view.info.name == "inbox.navigation"
+            {
+                return 0;
+            }
             let known = layout::TABS.iter().position(|name| view.info.name == *name);
             known.unwrap_or(layout::TABS.len())
         };
@@ -351,10 +392,26 @@ impl Shell {
         self.session.borrow().is_none()
     }
 
+    /// The inbox keeps the selected conversation alive in the background.
+    pub fn in_inbox(&self) -> bool {
+        self.native
+            && self
+                .front(Slot::WorkspaceTabs)
+                .is_some_and(|v| v.info.name == "inbox")
+    }
+
+    fn workspace(&mut self, name: &str) {
+        self.reveal_left = false;
+        self.layout
+            .tabs
+            .insert(layout::name(Slot::WorkspaceTabs).into(), name.to_owned());
+        self.shared.workspace.send_replace(name.to_owned());
+    }
+
     /// Whether the window has a place for this slot now. The right side is about a
     /// session, so a new one has none.
     pub fn has_place(&self, slot: Slot) -> bool {
-        let is_hidden = slot == Slot::SidebarRight && self.is_new();
+        let is_hidden = slot == Slot::SidebarRight && (self.is_new() || self.in_inbox());
         !is_hidden && !self.slot(slot).is_empty()
     }
 
@@ -363,6 +420,14 @@ impl Shell {
     pub fn toggle(&mut self, slot: Slot, cx: &mut Context<Self>) {
         if !self.has_place(slot) {
             return;
+        }
+        if self.native && slot == Slot::SidebarLeft && !self.shown[0] {
+            self.reveal_left = !self.reveal_left;
+            self.reveal_right = false;
+            if self.reveal_left {
+                self.layout.left.open = true;
+            }
+            return cx.notify();
         }
         // Dismiss a temporary view without closing the pane on a larger screen.
         if self.reveal_right && matches!(slot, Slot::SidebarLeft | Slot::SidebarRight) {
@@ -394,6 +459,9 @@ impl Shell {
         if slot == Slot::Settings {
             return self.open_settings(Some(name.to_string()), window, cx);
         }
+        if self.native && slot == Slot::SidebarRight {
+            self.workspace("chat");
+        }
         if let Some(pane) = self.layout.pane_mut(slot) {
             pane.open = true;
         }
@@ -402,11 +470,26 @@ impl Shell {
 
     /// Brings a view of a slot to the front.
     pub fn show_tab(&mut self, slot: Slot, name: &str, cx: &mut Context<Self>) {
+        if self.native && slot == Slot::SidebarLeft {
+            self.reveal_right = false;
+            self.reveal_left = !self.shown[0];
+        }
         if slot == Slot::SidebarRight && !self.shown[1] {
             self.reveal_right = true;
         }
-        let tabs = &mut self.layout.tabs;
-        tabs.insert(layout::name(slot).to_string(), name.to_string());
+        if self.native && slot == Slot::WorkspaceTabs {
+            if name == "chat" && self.in_inbox() {
+                // Selecting a session again focuses its composer, like clicking
+                // the row of the same conversation in the sidebar.
+                let current = self.session.borrow().clone();
+                self.shared.session.send_replace(current);
+            }
+            self.workspace(name);
+        } else {
+            self.layout
+                .tabs
+                .insert(layout::name(slot).to_string(), name.to_string());
+        }
         self.save_layout();
         cx.notify();
     }
@@ -445,7 +528,7 @@ impl Shell {
     /// looks at.
     pub fn alert(&mut self, alert: Alert, window: &mut Window, cx: &mut Context<Self>) {
         let is_front = window.is_window_active();
-        if is_front && self.session.borrow().as_ref() == Some(&alert.session) {
+        if is_front && !self.in_inbox() && self.session.borrow().as_ref() == Some(&alert.session) {
             return;
         }
         if !is_front && self.prefs.notifications.wants(alert.kind) {
@@ -539,6 +622,9 @@ impl Shell {
             self.close_palette(cx);
         } else if typed.key == "escape" && self.settings.is_some() {
             self.close_settings(cx);
+        } else if typed.key == "escape" && self.reveal_left {
+            self.reveal_left = false;
+            cx.notify();
         } else {
             return false;
         }

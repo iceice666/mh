@@ -209,6 +209,9 @@ pub struct Sessions {
     list: List,
     rows: Vec<Row>,
     current: Option<SessionId>,
+    /// A selected session can be kept open behind the inbox. Leave new
+    /// activity unread until its conversation is actually visible.
+    workspace: watch::Receiver<String>,
     error: Option<String>,
     filter: Filter,
     search: Entity<InputState>,
@@ -230,7 +233,7 @@ pub struct Sessions {
     /// The home directory on the machine of the agent, for short paths.
     home: Option<PathBuf>,
     scroll: VirtualListScrollHandle,
-    _tasks: [Task<()>; 6],
+    _tasks: [Task<()>; 7],
     _on_search: Subscription,
 }
 
@@ -240,6 +243,7 @@ impl Sessions {
         servers: Option<Arc<dyn Connections>>,
         items: Items,
         mut searches: mpsc::UnboundedReceiver<()>,
+        workspace: watch::Receiver<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -271,6 +275,7 @@ impl Sessions {
                 this.refresh(cx);
             }),
             focus,
+            on_change(workspace.clone(), cx),
             on_change(shell.place(), cx),
             // The buttons show the shortcuts.
             on_change(shell.prefs(), cx),
@@ -288,6 +293,7 @@ impl Sessions {
             },
             rows: Vec::new(),
             current: None,
+            workspace,
             error: None,
             filter: Filter::All,
             search,
@@ -543,8 +549,10 @@ impl Sessions {
         if self.follow_place() {
             self.look(cx);
         }
-        if let Some(current) = self.current.clone() {
-            self.list.look(&current);
+        if *self.workspace.borrow() == "chat"
+            && let Some(current) = &self.current
+        {
+            self.list.look(current);
         }
         let query = self.search.read(cx).value().to_string();
         self.rows = self.list.rows(self.filter, &query, &self.closed);
@@ -789,7 +797,8 @@ impl Sessions {
             Some(mark) => format!("{name}, {mark}"),
             None => name,
         };
-        let is_picked = self.current.as_ref() == Some(&info.id);
+        let is_picked =
+            *self.workspace.borrow() == "chat" && self.current.as_ref() == Some(&info.id);
         let weight = match mark {
             Mark::Unread => FontWeight::SEMIBOLD,
             _ if is_picked || mark == Mark::NeedsYou => FontWeight::MEDIUM,
@@ -1074,7 +1083,7 @@ impl Sessions {
             let hint = div().flex_none().text_size(u(11.)).text_color(c.muted);
             Some(hint.font_weight(FontWeight::NORMAL).child(keys))
         };
-        let is_new = self.current.is_none();
+        let is_new = *self.workspace.borrow() == "chat" && self.current.is_none();
         let content = h_flex()
             .w_full()
             .min_w_0()

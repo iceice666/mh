@@ -8,6 +8,11 @@ use mh_profile::{ConfigError, NoSettings, Paths, PluginConfig, Profile};
 /// The profiles in the program.
 pub const BUILT_IN_PROFILES: &[(&str, &str)] = &[
     ("desktop", include_str!("../../../profiles/desktop.toml")),
+    ("native", include_str!("../../../profiles/native.toml")),
+    (
+        "native-remote",
+        include_str!("../../../profiles/native-remote.toml"),
+    ),
     ("server", include_str!("../../../profiles/server.toml")),
     ("remote", include_str!("../../../profiles/remote.toml")),
 ];
@@ -200,14 +205,16 @@ impl Table {
         });
         self.add("ui-chat", |_| ui_chat::UiChat);
         self.add("ui-files", |_| ui_files::UiFiles);
+        self.add("ui-inbox", |_| ui_inbox::UiInbox);
         self.add("ui-review", |_| ui_review::UiReview);
         self.add("ui-sessions", |_| ui_sessions::UiSessions);
         self.add_with("ui-shell", |host, config| {
-            config.parse::<NoSettings>()?;
+            let settings = config.parse::<ui_shell::Settings>()?;
             let window = host.window.clone();
             let window = window.ok_or_else(|| config.error("there is no window here"))?;
             let (config, state) = (&host.paths.config, &host.paths.state);
-            let shell = ui_shell::UiShellPlugin::new(window.ui, window.closed, config, state);
+            let shell = ui_shell::UiShellPlugin::new(window.ui, window.closed, config, state)
+                .with_settings(settings);
             Ok(match window.notifier {
                 Some(notifier) => shell.with_notifier(notifier),
                 None => shell,
@@ -225,6 +232,7 @@ impl Table {
             "ui-auth",
             "ui-chat",
             "ui-files",
+            "ui-inbox",
             "ui-review",
             "ui-sessions",
             "ui-shell",
