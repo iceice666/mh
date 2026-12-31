@@ -15,10 +15,9 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Disableable as _, h_flex};
 use ui_native_api::look::{
-    IconName, button, colors, field, icon, segment, segments, settings, tick, u,
+    IconName, ModelMenu, button, colors, field, icon, segment, segments, settings, tick, u,
 };
 use ui_native_api::on_runtime;
 
@@ -380,31 +379,32 @@ impl Accounts {
             .child(icon(IconName::ChevronDown, 12.));
         let hidden = self.prefs.models.hidden.clone();
         let is_shown = |id: &String| !hidden.contains(id) || now.model.as_ref() == Some(id);
-        let ids = models.iter().map(|info| info.id.to_string());
-        let ids: Vec<String> = ids.filter(is_shown).collect();
-        let (shell, current) = (self.shell.clone(), now.model.clone());
-        let menu = Button::new("default-model")
+        let ids = models
+            .iter()
+            .filter(|info| is_shown(&info.id.to_string()))
+            .map(|info| info.id.clone())
+            .collect();
+        let shell = self.shell.clone();
+        let trigger = Button::new("default-model")
             .h(u(30.))
             .px(u(10.))
             .bg(colors(cx).ground)
             .accessibility_label("Choose the default model")
             // A menu keeps the items that it opens with, so it waits for them.
             .disabled(self.loaded.is_none() && self.error.is_none())
-            .child(shown)
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                let all = std::iter::once(None).chain(ids.iter().cloned().map(Some));
-                all.fold(menu.scrollable(true), |menu, model| {
-                    let (shell, new) = (shell.clone(), model.clone());
-                    let item = PopupMenuItem::new(name(&model)).checked(model == current);
-                    menu.item(item.on_click(move |_, _, _| {
-                        // Another model has other levels.
-                        shell.set_model(ModelChoice {
-                            model: new.clone(),
-                            effort: None,
-                        });
-                    }))
-                })
+            .child(shown);
+        let menu = ModelMenu {
+            models: ids,
+            recent: Vec::new(),
+            current: now.model.as_deref().and_then(|id| id.parse().ok()),
+            default: "Default of the agent",
+        }
+        .popover(trigger, Anchor::BottomRight, move |model, _| {
+            shell.set_model(ModelChoice {
+                model: model.map(|id| id.to_string()),
+                effort: None,
             });
+        });
 
         let info = models.iter().find(|info| {
             let id = info.id.to_string();

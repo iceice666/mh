@@ -845,7 +845,21 @@ fn the_model_and_the_mode_of_a_session() {
     // A model that has levels shows the menu for them.
     assert!(!test.screen.has("Default effort"));
     test.screen.click("Default model");
-    test.screen.click("fake/default");
+    test.screen.write("OTHER");
+    test.screen.shows("other/hidden");
+    test.screen
+        .until("provider search", |screen| !screen.has("fake/plain"));
+    test.screen.click("Clear");
+    test.screen.shows("fake/plain");
+    test.screen.click("other");
+    test.screen.shows("other/hidden");
+    assert!(!test.screen.has("fake/plain"));
+    test.screen.write("DEFAULT");
+    test.screen.shows("No matching models");
+    test.screen.click("All providers");
+    test.screen.shows("fake/default");
+    assert!(!test.screen.has("fake/plain"));
+    test.screen.press("enter");
     test.screen.click("Default effort");
     test.screen.click("Effort high");
     test.screen.shows("Effort high");

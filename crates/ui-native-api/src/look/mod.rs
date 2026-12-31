@@ -5,6 +5,7 @@
 //! theme and the text size of the user reach all of it.
 
 mod colors;
+mod model_menu;
 mod native;
 mod parts;
 pub mod settings;
@@ -14,6 +15,7 @@ use gpui_component::{Theme, ThemeRegistry};
 pub use gpui_kit_assets::IconName;
 
 pub use self::colors::{Colors, colors};
+pub use self::model_menu::ModelMenu;
 pub use self::native::set_native;
 pub use self::parts::{
     Busy, button, card, card_head, counts, dot, field, icon, icon_button, keys, notice, pill,

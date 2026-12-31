@@ -1721,17 +1721,13 @@ impl Chat {
         let is_shown = |model: &ModelId| {
             !hidden.contains(&model.to_string()) || Some(model) == current.as_ref()
         };
-        let known = |model: &&ModelId| self.models.iter().any(|info| info.id == **model);
-        let recent: Vec<ModelId> = self.choice.recent.iter().filter(known).cloned().collect();
-        // By provider, in the order of the list.
-        let mut groups: Vec<(String, Vec<ModelId>)> = Vec::new();
-        for info in self.models.iter().filter(|info| is_shown(&info.id)) {
-            let provider = info.id.provider.to_string();
-            match groups.iter_mut().find(|(name, _)| *name == provider) {
-                Some((_, models)) => models.push(info.id.clone()),
-                None => groups.push((provider, vec![info.id.clone()])),
-            }
-        }
+        let models = self
+            .models
+            .iter()
+            .map(|info| &info.id)
+            .filter(|id| is_shown(id))
+            .cloned()
+            .collect();
         let chat = cx.weak_entity();
         // The name of the provider is in the menu.
         let short = current.as_ref().map(|model| model.model.clone());
@@ -1743,31 +1739,15 @@ impl Chat {
             false => chooser_without_arrow("model", label(&current), shown, cx).pr(u(2.)),
         };
         let button = self.when_listed(button, cx);
-        let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-            let item = |model: Option<ModelId>| {
-                let (chat, new, effort) = (chat.clone(), model.clone(), effort.clone());
-                let item = PopupMenuItem::new(label(&model)).checked(model == current);
-                item.on_click(move |_, _, cx| {
-                    let (new, effort) = (new.clone(), effort.clone());
-                    let _ = chat.update(cx, |chat, cx| chat.set_model(new, effort, cx));
-                })
-            };
-            let mut menu = menu.scrollable(true).item(item(None));
-            if !recent.is_empty() {
-                menu = menu.separator().label("Recent");
-                for model in &recent {
-                    menu = menu.item(item(Some(model.clone())));
-                }
-            }
-            for (provider, models) in &groups {
-                menu = menu.separator().label(provider.clone());
-                for model in models {
-                    menu = menu.item(item(Some(model.clone())));
-                }
-            }
-            menu
-        });
-        menu.into_any_element()
+        look::ModelMenu {
+            models,
+            recent: self.choice.recent.clone(),
+            current,
+            default: "Default model",
+        }
+        .popover(button, Anchor::BottomLeft, move |model, cx| {
+            let _ = chat.update(cx, |chat, cx| chat.set_model(model, effort.clone(), cx));
+        })
     }
 
     /// The levels of the reasoning effort that the model of now has.

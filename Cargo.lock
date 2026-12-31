@@ -9018,6 +9018,7 @@ name = "ui-native-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "contract-llm",
  "contract-ui",
  "futures-util",
  "gpui",
