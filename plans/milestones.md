@@ -23,7 +23,7 @@
 | 推理的強度和摘要 | 三種協定各用什麼參數設強度？摘要在串流裡是哪些事件？方案額度收不收這些參數？清單說不能中途改強度的模型，改了會怎樣？ | `LlmRequest` 和 `LlmEvent`，見[推理的強度和顯示](llm-auth.md#推理的強度和顯示) | 步驟 6 之前 | 透過 OpenCode Go 做完了，見[結果](#推理的強度和摘要的結果)；方案額度這次沒有重測 |
 | 終端機的元件 | `alacritty_terminal` 解析、gpui 畫，全螢幕的程式畫得對嗎？大量輸出時 frame time 多少？輸入法和滑鼠能用嗎？ | `ui-terminal` 和 `TerminalService` 的串流，見 [TerminalService](workspace.md#terminalservice) | 步驟 7 之前 | 做完了，見[結果](#終端機的元件的結果)；輸入法沒有測，只在 macOS 上做過 |
 | 影子 git 目錄的快照 | 大的 repo 第一次要多久，之後每次要多久？`.gitignore` 和全域的排除規則有沒有照做？使用者的 `.git` 和 index 真的沒被動到嗎？不是 repo 的目錄能用嗎？ | 「上一個 turn」的 diff 和步驟 8 的還原，見[快照](workspace.md#快照) | 步驟 7 之前 | 做完了，見[結果](#影子-git-目錄的快照的結果)；只在 macOS 上量過 |
-| 圖片輸入 | 三種協定各怎麼送圖片？經過 gateway 轉換的模型收得到嗎？方案額度收嗎？ | `UserInput` 和 `Message` 的形狀，見[圖片](agent.md#圖片) | 步驟 8 之前 | 還沒做 |
+| 圖片輸入 | 三種協定各怎麼送圖片？經過 gateway 轉換的模型收得到嗎？方案額度收嗎？ | `UserInput` 和 `Message` 的形狀，見[圖片](agent.md#圖片) | 步驟 8 之前 | 透過 OpenCode Go 做完了，見[結果](#圖片輸入的結果)；方案額度沒有測 |
 
 ### gpui 加 tokio 的結果
 
@@ -472,6 +472,31 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 
 寫進了 [TerminalService](workspace.md#terminalservice)。
 
+### 圖片輸入的結果
+
+2026-12-31 用 `probes/image-input` 做的，走 OpenCode Go 的訂閱。圖片是左半紅、右半藍的色塊，問模型兩邊各是什麼顏色；沒看到圖片就回答 none。`cd probes/image-input && cargo run -- [大圖]`。
+
+- 三種協定各用自己的形狀，都是 base64，都收得到：
+
+  | 協定 | 使用者訊息的 `content` 裡的一塊 |
+  | --- | --- |
+  | Chat Completions | `{"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}` |
+  | Messages | `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "…"}}` |
+  | Responses | `{"type": "input_image", "image_url": "data:image/png;base64,…"}`，文字那一塊是 `input_text` |
+
+- 試過的九個模型都答對：Chat 的 `kimi-k3.2-flash`、`deepseek-v4.1-flash`、`glm-5.3-flash`、`minimax-m4`，Messages 的 `claude-haiku-5-5`、`qwen3.8-flash`、`minimax-m4`，Responses 的 `grok-4.7`、`muse-ember-1.1`。PNG、JPEG 和 GIF 都試過。
+- 經過 gateway 轉換的也收得到：`gemini-4-argon` 走 Chat 和 Responses、`kimi-k3.2-flash` 走 Messages、`claude-haiku-5-5` 走 Chat，清單都沒有列這些走法，圖片照樣到。
+- 圖片留在歷史裡，下一個問題照樣答得出來。128 像素見方的 PNG 在 `kimi` 上是 24 個 token，在 `claude-haiku-5-5` 上是 28 個。
+- 模型清單的 `modalities.input` 不是「收不收圖片」，是一串 media type，每個模型不一樣：`grok-4.7` 沒有 `image/gif`，`glm-5.4` 只有 JPEG 和 PNG，`glm-5.3` 和 `deepseek-v4-pro` 只有 `text`。所以 `ModelInfo` 要記的是這一串，見[圖片](agent.md#圖片)。
+- 送了模型不收的東西，三種結果都有，所以要在送出之前自己擋：
+  - `glm-5.3` 回 400：`Invalid image or video input`。
+  - `deepseek-v4-pro` 回 200，回覆是空的，沒有任何錯誤。
+  - `grok-4.7` 收到 GIF 回 400。`glm-5.3-flash` 的清單沒有 GIF，卻答對了。清單是下限，不是全部。
+- Media type 寫錯（內容是 PNG、標成 JPEG）：Messages 回 400，說標的跟內容不一樣；Chat 和 Responses 不在意。所以 media type 要從內容的開頭幾個位元組判斷，不能相信副檔名。
+- 2.8 MB 的 PNG（base64 之後 3.7 MB）三種協定都收，在 [`prompt` 的 4 MB 上限](agent.md#agentservice)之內。更大的沒有試。
+- 太小的圖片有的模型會看錯：`gpt-5.6-luna` 和 `gpt-6-luna` 把 128 像素的 PNG 看成兩邊都是紅的，512 像素的就對；同一張小圖轉成 JPEG 也對。這是模型的事，跟怎麼送沒有關係，mh 不處理。
+- 沒有測的：方案額度（這台機器的環境變數裡沒有它的 token）、直接連 OpenAI 和 Anthropic、WebP、tool 的結果裡帶圖片。
+
 ## 1. Runtime 核心
 
 `mh-core` 的 primitive、生命週期、事件和 `Runtime`，加上 CI 的依賴檢查和釘住的 Rust 版本。
@@ -758,18 +783,138 @@ Review、Files 和終端機三塊面板，以及它們需要的兩個可遠端 c
 
 完成條件：
 
-- [ ] 貼上的圖片送到三種協定的模型，模型說得出圖片的內容。模型不收圖片時，`prompt` 回傳錯誤，不寫任何事件。
-- [ ] `ask_user` 的問題顯示成卡片，答案回到模型。Turn 在等答案時被取消，log 仍然符合[不變式](agent.md#log-的不變式)。
-- [ ] `Plan` 模式下有副作用的呼叫全部被拒絕。模型提出計畫之後，使用者選的模式生效，同一個 session 接著做。
-- [ ] 模型更新 todo 清單時，面板上的清單跟著變。
-- [ ] `task` 開出子 session；子 session 的核准請求在視窗裡看得到、答得了；父 turn 取消時子 session 一起結束。同一則回覆裡的兩個 `task` 同時跑。
-- [ ] `grep` 和 `glob` 受到跟 `read_file` 一樣的路徑限制。
-- [ ] 工作目錄和它上層的 `AGENTS.md` 會送給模型。檔案沒變時，第二個 turn 讀得到 prompt cache。
-- [ ] Context 超過門檻時自動壓縮：之後的請求從摘要開始，使用者仍然看得到完整的歷史。手動壓縮也一樣。
-- [ ] Fork 出來的 session 有分叉點之前的全部事件，兩邊之後互不影響。重送同一個 fork 請求不會多出一個 session。
-- [ ] 把檔案還原到某個 turn 之前，工作目錄跟當時的快照一致，包括 `shell` 改的檔案。還原本身可以復原。
-- [ ] 搜尋找得到舊 session 裡的一句話，點了結果會到那一則訊息。
-- [ ] 模型產生的標題取代第一則訊息的開頭；改過名的 session 不會被蓋掉。
+- [x] 貼上的圖片送到三種協定的模型，模型說得出圖片的內容。模型不收圖片時，`prompt` 回傳錯誤，不寫任何事件。
+- [x] `ask_user` 的問題顯示成卡片，答案回到模型。Turn 在等答案時被取消，log 仍然符合[不變式](agent.md#log-的不變式)。
+- [x] `Plan` 模式下有副作用的呼叫全部被拒絕。模型提出計畫之後，使用者選的模式生效，同一個 session 接著做。
+- [x] 模型更新 todo 清單時，面板上的清單跟著變。
+- [x] `task` 開出子 session；子 session 的核准請求在視窗裡看得到、答得了；父 turn 取消時子 session 一起結束。同一則回覆裡的兩個 `task` 同時跑。
+- [x] `grep` 和 `glob` 受到跟 `read_file` 一樣的路徑限制。
+- [x] 工作目錄和它上層的 `AGENTS.md` 會送給模型。檔案沒變時，第二個 turn 讀得到 prompt cache。
+- [x] Context 超過門檻時自動壓縮：之後的請求從摘要開始，使用者仍然看得到完整的歷史。手動壓縮也一樣。
+- [x] Fork 出來的 session 有分叉點之前的全部事件，兩邊之後互不影響。重送同一個 fork 請求不會多出一個 session。
+- [x] 把檔案還原到某個 turn 之前，工作目錄跟當時的快照一致，包括 `shell` 改的檔案。還原本身可以復原。
+- [x] 搜尋找得到舊 session 裡的一句話，點了結果會到那一則訊息。
+- [x] 模型產生的標題取代第一則訊息的開頭；改過名的 session 不會被蓋掉。
+
+2026-12-31 做完了，十二項條件都有測試。最後一次 `ci/check.sh` 是 435 個測試通過、0 個失敗、4 個平常不跑（兩個要另一台機器的 server，兩個是量測）。遠端協定的版本因為步驟 7 和 8 的修改改成了 `3`，session 資料庫的版本因為搜尋的索引改成了 `2`。每一項的做法、測了什麼和沒測什麼在下面，最新的在最上面。
+
+整個步驟都沒做的：
+
+- 沒有人坐在視窗前面用過這些功能。視窗的測試是程式讀 accessibility tree、點按鈕；畫面長什麼樣子只看過 `cargo run -p mh-cli --example screens` 拍的圖。
+- 用真的模型試過的只有圖片和 `AGENTS.md`。問使用者、計畫、子 agent、壓縮和標題都只用照劇本回答的假模型測過，真的模型會不會好好用這些 tool、摘要和標題寫得好不好，都不知道。
+- 使用者訊息上的「改了再送」、「正在寫摘要」的提示、搜尋結果裡把符合的字標出來，這三樣畫面上還沒有。
+
+搜尋對話的內容：
+
+- `SessionStore` 多了 `search`，`NewEvent` 多了 `text`；`AgentService` 多了 `search`，經過 RPC 的方法也加了；`UiShell` 多了 `show_message` 和 `shown_messages`。
+- `session-sqlite` 的索引是 FTS5 的 trigram，跟事件在同一個交易裡寫入。少於三個字的詞索引查不了，改成逐段比對。
+- `plugins/session-sqlite/tests/store.rs`：
+  - 找得到詞、詞的一部分、不分大小寫、幾個詞不管順序、沒有空白的中文句子中間的詞和只有兩個字的詞。`%`、`_`、引號和 `OR`、`*` 都只是字，不是語法。
+  - 片段是一行，圍著第一個符合的詞，長的文字前後有刪節號。分頁接得上。重開之後還在，刪掉的 session 找不到了。
+  - 手寫一個版本 1 的資料庫，裡面是當時形狀的訊息：打開之後找得到舊的訊息，推理的摘要、tool 的參數和結果找不到，新寫的訊息進同一個索引，log 一筆都沒變。
+- `crates/mh-cli/tests/search.rs`：結果由新到舊，每一筆指到的事件真的是那則 `UserMessage` 或 `AssistantMessage`；tool 的名字和參數找不到；一頁兩筆一路翻到底，跟一次拿全部一樣；fork 出來的 session 也找得到，封存的照樣找得到，刪掉的找不到；整個 app 重開之後結果相同。經過 RPC 在 `tests/remote.rs` 的 `a_search_from_far`。
+- 視窗：`tests/gui_history.rs` 的 `a_sentence_of_long_ago`。一個比視窗高很多的舊對話，在清單的搜尋框打一個不在任何標題裡的詞，底下出現那則訊息；點了之後視窗打開那個 session，停在那一則訊息，不是對話的結尾。Session 已經在畫面上時，點另一筆結果也會捲過去。清空搜尋框之後結果消失。
+- 量過一次（`cargo test -p session-sqlite --release -- --ignored --nocapture`，這台 Mac，十萬則各約 600 bytes 的訊息）：資料庫 117 MB；三個字以上的詞 0.1 到 2 ms；兩個字的詞有符合的時候 0.3 到 10 ms，完全沒有符合、要比對全部文字時 34 ms；刪一個 200 則訊息的 session 24 ms；替十萬則舊訊息補建索引 5 秒，這段時間 mh 還沒啟動完。
+- 跟 [agent.md](agent.md#搜尋) 原本寫的不一樣、已經改回去的：查詢是「每個詞都要有」，不是一整句；游標不是 `seq`，是索引裡的位置。
+- 找到並改掉的：session 清單的每一列高度不一樣（目錄那一列比較矮），而清單拿第一列的高度排所有的列，所以 session 的列一直互相蓋住 2 px。現在每一列一樣高。
+- 沒有做的和沒有測的：
+  - 索引存了一份訊息的文字，所以資料庫大約變成兩倍。沒有量過真的使用者的資料庫。
+  - 每打一個字就問一次，沒有等使用者停下來；過時的回答會被丟掉。連到遠端的 server 時沒有量過這樣夠不夠快。
+  - 「More messages」的按鈕（超過 50 筆時）沒有視窗的測試，分頁本身在 agent 那一端測過。
+  - 換 server 之後重新搜尋，程式是這樣寫的，沒有測試。
+  - 結果裡符合的字沒有標出來；點了之後那一則訊息捲到畫面的最上面，沒有另外標示是哪一則。
+  - 壓縮的摘要、問題和回答、子 session 的任務說明不在索引裡，照規格只有使用者和模型的訊息。
+
+
+還原檔案：
+
+- `WorkspaceService` 多了 `restore`，做在 `workspace-git`，經過 RPC 的方法也加了。還原之前先把當下的工作目錄記成一個快照（ref 是 `refs/mh/<session>/saved/<tree>`），回傳的 `SnapshotId` 就是它。
+- `crates/mh-cli/tests/workspace.rs` 的 `the_files_go_back_to_before_a_turn`：
+  - 一個 turn 用 `shell` 改一個檔案、新增一個、刪一個、寫一個被 `.gitignore` 排除的，之後使用者自己又改了一個檔案。還原到那個 turn 之前：改過和刪掉的跟原本一樣，新增的沒了，使用者改的也回去了，被排除的沒動，`SinceTurn` 的修改是空的。
+  - 用回傳的 id 再還原一次，全部回到還原之前；再用這一次回傳的 id，又回到 turn 之前。
+  - 只讀檔案的 turn 沒有自己的快照：在還沒有任何快照時回傳 `NoScope`，之後有了就用它後面的第一個快照。
+  - 不存在的和形狀不對的 `SnapshotId` 回傳 `NotFound`；session 正在跑 turn 時回傳 `Busy`，取消之後就可以。使用者自己的 `.git` 從頭到尾逐檔相同。
+- 視窗：`tests/gui_history.rs` 的 `the_files_go_back_and_forth`。完成的 turn 的結尾有一顆「Restore files」，按了先列出會變的檔案，這時檔案還沒動；確認之後檔案回去，對話沒變，同一個地方變成 Undo，按了又回到還原之前。
+- 跟 [workspace.md](workspace.md#還原檔案) 不一樣的地方：正在跑 turn 時的錯誤是 `WorkspaceError::Busy`，因為 `SessionBusy` 是 `AgentError` 的；按鈕在回覆的結尾，不在使用者的訊息上，因為 turn 的結尾本來就有一排動作。`ui-chat` 因此需要 `WorkspaceService`。
+- 找到並改掉的：Review 的按鈕比較晚出現，會把同一排的按鈕往後推，點的那一下就落在別的按鈕上。現在它排在最後面。每個 turn 的 Fork 和還原的標籤也帶上那一則回覆的開頭，測試才分得出是哪一個 turn 的。
+- 沒有測的：`restore` 經過 RPC（三個 Service 的其他方法在步驟 7 測過，這一個走的是同一個巨集）；很大的目錄還原要多久；Undo 只留在畫面上，重開視窗之後就沒有那顆按鈕了，快照還在。
+
+Fork：
+
+- `AgentService` 多了 `fork_session`，`SessionCreated` 多了 `forked_from`。做在 `agent-default`，經過 RPC 的方法也加了。
+- `crates/mh-cli/tests/fork.rs`：
+  - 只有 `TurnEnded` 的位置可以分叉，其他的 `seq` 回傳 `InvalidFork`。同一個請求重送得到同一個 session，同一個 key 配另一個位置是 `KeyConflict`。
+  - 複製的事件內容跟原本一樣，`seq` 從 1 重新編；新的 session 記著它從哪個 session 的哪個 `seq` 來。之後兩邊各送一則訊息，模型各自只收到自己那一邊的歷史。
+  - 原本的 session 有排過隊的輸入和一筆摘要時：排隊和取回的事件不複製，`UserMessage` 不再說它來自佇列，摘要涵蓋的 `seq` 跟著新的編號走，複製出來的 session 送給模型的還是「摘要加上它之後的訊息」。
+- 視窗：`tests/gui_history.rs`。每個完成的 turn 的結尾有一顆 Fork，按了之後視窗顯示複製出來的 session，裡面只有分叉點之前的對話，接著送的訊息只到它自己。
+- 這個測試找到一個死結：重送同一個 fork 請求時，程式握著狀態的鎖又去拿一次。改掉了。
+- 還沒做的：使用者訊息上的「改了再送」（它就是在前一個 `TurnEnded` 分叉再送出，agent 這一端已經能做）；子 session 不能 fork，回傳 `SessionClosed`；複製過去的事件時間是複製的當下，所以複製出來的對話裡「想了幾秒」和 turn 花的時間都是 0；複製過去的推理區塊 provider 還收不收，沒有用真的模型試。
+
+標題：
+
+- `crates/mh-cli/tests/titles.rs`：設了 `small_model` 時，第一個 turn 完成之後有一次給小模型的呼叫，它讀到第一則訊息和第一則回覆、沒有 tool；回覆的第一行去掉引號和句點之後成為標題，log 多一筆來源是模型的 `SessionRenamed`。第二個 turn 不再問。使用者先改過名的 session 不問模型；呼叫失敗時標題還是第一則訊息的開頭，也不重試；沒有設 `small_model` 時什麼都不做。
+- 子 session 不產生標題。產生標題的呼叫跟下一個 turn 同時進行，不擋住排著的輸入。
+- 沒有用真的模型看過標題寫得好不好。
+
+壓縮：
+
+- `Compacted` 現在帶著摘要和它涵蓋到的 `seq`。`agent-default` 從最新的一筆開始組訊息；`AgentService` 多了 `compact`；`[plugin.agent-default]` 多了 `small_model`，是 `agent-default` 的第一個設定。
+- `crates/mh-cli/tests/compact.rs`：
+  - 自動：模型回報的 input 超過 context 上限的 80% 之後，下一次呼叫之前先有一次產生摘要的呼叫，它收到完整的歷史、沒有 tool、最後一則是要求寫摘要的訊息。之後的請求只有一則摘要；下一個 turn 再壓一次時，新的摘要是從舊的摘要加上後來的訊息做的。Log 一筆都沒少，第一筆 `Compacted` 涵蓋到那個 tool 結果為止。
+  - 手動：沒有東西可以壓時不呼叫模型；模型失敗時回傳錯誤、不寫 `Compacted`；成功之後下一個 turn 從摘要開始；馬上再壓一次是沒事；turn 進行中回傳 `SessionBusy`。
+- 視窗：`tests/gui_plan.rs` 的 `a_summary_for_the_model`。指令清單多了「Summarise the conversation for the model」，執行之後對話多一條分隔線，前面的訊息都還在畫面上，下一個請求只有摘要和新的訊息。
+- 沒有測的：`small_model` 真的被拿去用（測試裡沒有設）；`compact` 經過 RPC；真的模型寫出來的摘要夠不夠接著做事；自動壓縮時產生摘要的呼叫失敗之後 turn 照常繼續（程式是這樣寫的，但測試只測了手動的那一條）。
+- 視窗還沒有顯示「正在寫摘要」。手動壓縮要等一次模型呼叫，這段時間畫面沒有變化。
+
+子 agent：
+
+- 新的插件 `tool-task` 註冊 `task` 和只能讀的 agent 定義 `explore`，加進了內建的 `desktop` 和 `server`。`ToolDef` 多了 `concurrent`；`agent-default` 把一則回覆裡相鄰的、能並發的呼叫一起執行，結果照完成的順序寫入。
+- `crates/mh-cli/tests/tasks.rs`：
+  - 同一則回覆的兩個 `task` 各開一個子 session，兩個同時在 `Running`；先做完的那一個，結果先寫進 log。子 session 的工作目錄和模型跟父 session 一樣。
+  - `explore` 呼叫 `write_file` 得到「沒有這個 tool」；子 session 裡呼叫 `task` 得到錯誤；不存在的 agent 定義和空的任務也是錯誤，不開 session。
+  - 子 session 的核准請求在它自己的 log 裡，它的狀態是 `WaitingApproval`，父 session 還是 `Running`；核准之後命令執行，回覆成為父 session 那個呼叫的結果。
+  - 父 turn 被取消時，還在跑的子 session 一起以取消結束，父 session 的 log 有兩筆 `ChildSessionEnded`，三份 log 都符合不變式。
+- `tests/gui_tasks.rs`：清單上子 session 排在父 session 底下，兩列都標著在等使用者；點進子 session 看得到請求，按了核准之後命令執行；回到父 session 看得到它接著做完；Tasks 面板上那個任務從「在等你」變成「完成」。
+- 跟 [agent.md](agent.md#子-agent) 的差別：子 session 沒有自己的模型時用父 session 的模型，這一條做在 `agent-default` 裡，不在 `tool-task` 裡，所以所有的子 session 都一樣。「只有一層」是 `tool-task` 記住自己開的 session 來擋的。
+- 沒有測的：子 session 拿到同一份 `AGENTS.md`（它的 `cwd` 一樣，走的是同一段程式）；真的模型會不會好好用 `task`。
+
+計畫（這一項和下一項也做完了）：
+
+- 新的插件 `tool-plan` 註冊 `update_plan` 和 `propose_plan`，並在 `Plan` 模式下替每個請求的尾端加一段說明；`context.build` 因此多帶 session 當時的模式。新的插件 `ui-tasks` 在右側欄顯示計畫和子任務。兩個都加進了內建的 profile。
+- `crates/mh-cli/tests/plan.rs`：`Plan` 模式下 `write_file` 和 `shell` 都被拒絕，沒有人被問，模型讀到原因；`propose_plan` 是一個有三個選項的問題；使用者選「開始、不問檔案的修改」之後，log 多一筆 `ModeChanged`，同一個 turn 裡的 `write_file` 直接執行，請求的尾端不再有計畫模式的說明。使用者說還缺什麼、或選繼續計畫時，模式不變，修改照樣被拒絕。
+- `tests/gui_plan.rs`：模式選單多了 Plan；計畫顯示成問題卡片，點了選項之後輸入框底下的模式跟著變；Tasks 面板的三個步驟跟著模型的兩次 `update_plan` 從「進行中、待辦、待辦」變成「完成、完成、進行中」；新的 session 沒有計畫。
+- `update_plan` 多一條 spec 沒寫的規則：同時只能有一個步驟在進行中，不然回傳錯誤。面板只認 tool 會接受的參數，被拒絕的呼叫不改變畫面上的計畫。
+
+問使用者：
+
+- `agent-default` 提供 `Questions`，做法跟 `Approvals` 一樣；新的插件 `tool-ask` 註冊 `ask_user`，加進了內建的 `desktop` 和 `server`。
+- `crates/mh-cli/tests/questions.rs`：單選、多選、自己寫和跳過四種回答各自回到模型；等回答時清單上的狀態是 `WaitingAnswer`；不合的回答（沒有這個選項、單選卻選了兩個、空的）被拒絕；同一個回答重送沒事，不同的回答得到 `AlreadyAnswered`。Turn 在等回答時被取消，log 裡補上 `Skipped`，測試用的不變式檢查多了「每個問題都有回答」這一條。
+- 經過 RPC 在 `tests/remote.rs` 的 `a_question_from_far`；視窗在 `tests/gui_questions.rs`：四種回答都用卡片上的元件做，狀態列顯示在等使用者；`cli-run` 把一行輸入變成回答的規則有單元測試。
+- 跟 [agent.md](agent.md#問使用者) 不一樣的地方：`QuestionAsked` 沒有帶發起它的 tool call，因為 `ToolCx` 裡沒有自己那個呼叫的 id；回答對不上時的錯誤是新的 `AlreadyAnswered`，不是 `AlreadyResolved`，因為後者帶的是核准的答案。卡片是自己排的，沒有用 GPUI Kit 的 `questionnaire`。
+- `cli-run` 在真的終端機上問問題這一段沒有人試過，測試裡的 stdin 不是 TTY。
+
+搜尋的 tool：
+
+- `grep` 和 `glob` 在 `plugins/tool-fs/src/search.rs`，測試在同一個檔案。每個檔案都用 `read_file` 的那個 `Confine` 打開，所以 `..`、絕對路徑、經過 symlink 離開的路徑和 mh 自己的目錄都被拒絕；走訪目錄時不跟著 symlink 走。`.gitignore` 略過的、`.git` 裡的和二進位檔不搜尋，不是 repo 時 `.gitignore` 照樣有效。
+- `grep` 最多回傳 1,000 行、每行 300 個字，`glob` 最多 2,000 個檔名，超過時最後一行說明。再長的輸出由 `tools-core` 原本的上限處理。
+- 用的是 `ignore`、`regex` 和 `globset` 三個 crate，本來就在 `Cargo.lock` 裡。使用者全域的 gitignore 也會生效。
+
+指示檔：
+
+- 新的插件 `agent-instructions`，加進了內建的 `desktop` 和 `server`。`context.build` 因此多帶 session 的 `cwd`。
+- `crates/mh-cli/tests/instructions.rs`：設定目錄、repo 根目錄和工作目錄三份 `AGENTS.md` 照這個順序成為請求的第一則訊息；第二個 turn 的請求以第一個 turn 的訊息開頭，一個位元組都沒變；檔案改了之後下一個請求讀到新的；log 裡沒有這則訊息。不在 repo 裡時只讀 `cwd` 那一層，在插件自己的測試裡。
+- 真的模型：`AGENTS.md` 約 16 KB，裡面有一個只有它知道的詞。用真的 `mh run` 走 OpenCode Go，`gpt-5.6-luna`、`claude-haiku-5-5` 和 `kimi-k3.2-flash` 都答得出那個詞；同一個 session 的第二個 turn，三個模型回報的 cached token 分別是 5,265、7,560 和 5,632，幾乎是整個 input。
+- 子 session 拿到同一份這一點沒有另外測。
+
+圖片：
+
+- Agent 這一端在 `crates/mh-cli/tests/images.rs`：圖片跟著訊息到模型、寫進 log、可以排隊；模型不收的種類、不是圖片的內容、超過 4 MB、不收圖片的模型都在寫入之前被拒絕，log 沒有變，模型沒有被呼叫。Session 換到不收圖片的模型之後，歷史裡的圖片變成一行說明。
+- 三個協定插件送出的 JSON 跟[實驗](#圖片輸入的結果)裡模型收下的一樣，各有一個單元測試。
+- 真的模型：`mh run` 多了 `--image`。用真的 `mh` 走 OpenCode Go，把同一張色塊圖送給 `kimi-k3.2-flash`（Chat Completions）、`claude-haiku-5-5`（Messages）和 `gpt-5.6-luna`（Responses），三個都答出左紅右藍。
+- 視窗在 `tests/gui_images.rs`：貼上的圖片成為輸入框上面的一塊、可以拿掉；模型不收時，送出之前就有一行說明；送出後模型收到的位元組跟貼上的一樣；只有圖片、沒有文字的訊息也送得出去。拖進來的檔案走同一段程式，但測試只做了貼上。
+- 「貼上」和「真的模型」是分兩半驗證的：視窗用假的模型，真的模型用命令列。沒有人在視窗裡貼一張圖給真的模型。
+- 跟 [agent.md](agent.md#圖片) 原本寫的不一樣：`ModelInfo::images` 是一串 media type，不是 `bool`；media type 由 agent 從內容判斷。
+- 還沒做：等著送出的圖片不存進[視窗的狀態](ui.md#視窗的設定和狀態)，關掉視窗就沒了；對話裡的圖片是縮圖，不能點開放大。
 
 ## 之後
 

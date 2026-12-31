@@ -160,10 +160,11 @@ async fn set_api_key(&self, provider: ProviderId, key: Option<Secret>) -> Result
 /// 回答一個等待中的問題。
 async fn answer(&self, session: SessionId, question: QuestionId, reply: Reply) -> Result<()>;
 async fn compact(&self, session: SessionId) -> Result<()>;
-/// `at` 是一筆 `TurnEnded` 的 `seq`；`None` 表示最後一個完成的 turn。
-async fn fork_session(&self, session: SessionId, at: Option<Seq>, key: RequestKey)
+/// `at` 是一筆 `TurnEnded` 的 `seq`。
+async fn fork_session(&self, session: SessionId, at: Seq, key: RequestKey)
     -> Result<SessionId>;
-async fn search(&self, query: String, after: Option<SearchCursor>, limit: u32)
+/// `limit` 最多是 `MAX_HITS`。
+async fn search(&self, text: String, after: Option<SearchCursor>, limit: u32)
     -> Result<SearchPage>;
 ```
 
@@ -191,7 +192,7 @@ pub struct SessionInfo {
 pub struct ModelInfo {
     // 原本的欄位，再加上：
     pub efforts: Vec<Effort>, // 步驟 6：可以選的推理強度；空的表示不能調
-    pub images: bool,         // 步驟 8：收不收圖片
+    pub images: Vec<String>,  // 步驟 8：收哪幾種圖片，例如 image/png；空的是不收
 }
 
 pub struct UserInput {
@@ -651,7 +652,8 @@ pub struct Image {
 
 - `UserInput` 多一個 `images`。圖片跟文字一起寫進 `UserMessage`，所以它也算在 `prompt` 的 4 MB 上限裡。
 - 只收圖片。其他的檔案用 `@` 給路徑，讓模型自己用 tool 讀。
-- `ModelInfo` 的 `images` 說模型收不收圖片，從模型清單的 `modalities.input` 來。不收時 `prompt` 回傳 `NoImages`，不寫任何事件。
+- `ModelInfo` 的 `images` 是模型收的圖片 media type，從模型清單的 `modalities.input` 裡 `image/` 開頭的那幾項來；空的就是不收。圖片的 media type 不在裡面時，`prompt` 回傳 `NoImages`，不寫任何事件。[實驗](milestones.md#圖片輸入的結果)看到不收的模型有的回 400、有的回空的回覆，所以不能等模型自己拒絕。
+- Media type 由 agent 從內容開頭的位元組判斷，跟 client 給的不一樣時用判斷出來的。Messages 遇到標錯的會回 400。
 - Session 中途換到不收圖片的模型時，歷史裡的圖片換成一行說明再送出。
 - 排隊和插話的輸入也可以帶圖片。
 - 三種協定各怎麼送，見[圖片輸入的實驗](milestones.md#開工前的實驗)。
@@ -682,7 +684,7 @@ pub enum Reply {
 - `tool-ask` 註冊 `ask_user`，沒有副作用。它呼叫 `Questions::ask`，把回答當成結果交給模型。
 - 等回答時 session 的狀態是 `WaitingAnswer`。
 - [不變式](#log-的不變式)多一條：每個 `QuestionAsked` 都有 `QuestionAnswered`。Turn 在有回答之前結束時補上 `Skipped`，`ask` 回傳錯誤。
-- `answer` 重送的規則跟 `respond` 一樣：回答相同就回傳成功，不同就回傳 `AlreadyResolved`。
+- `answer` 重送的規則跟 `respond` 一樣：回答相同就回傳成功，不同就回傳 `AlreadyAnswered`，帶著原本的回答。
 - `cli-run` 在 stdin 是 TTY 時印出問題和選項，再讀一行；不是 TTY 就回答 `Skipped`。
 
 ### 計畫
@@ -746,11 +748,13 @@ pub enum Reply {
 
 ### 搜尋
 
-- `search` 在所有 session 的 `UserMessage` 和 `AssistantMessage` 的文字裡找，回傳 session、`seq` 和前後的一小段文字。結果由新到舊，一頁最多 50 筆（建議值）。
-- 索引是 `session-sqlite` 裡的全文索引，跟事件在同一個交易裡寫入。`SessionStore` 不認識事件的型別，所以 `NewEvent` 多一個欄位，由寫入的人交代哪一段文字要進索引。
-- 斷詞用 trigram（建議），因為預設的斷詞找不到中文句子中間的詞。
-- 舊的資料庫在升級時補建索引，照[版本](contracts.md#版本)的規則是一次 migration。
-- 刪掉的 session 從索引拿掉，封存的還找得到。
+- `search` 在所有 session 的 `UserMessage` 和 `AssistantMessage` 的文字裡找，回傳 session、`seq`、時間、是誰說的，以及前後的一小段文字。結果由新到舊，一頁最多 50 筆。Tool 的參數和結果、推理的摘要都不算訊息的文字。
+- 查詢用空白分成幾個詞，每個詞都要出現，順序不限。一個詞可以在句子或另一個詞的中間，不分大小寫。超過 1024 bytes 的查詢回傳 `TooLarge`，只有空白的查詢什麼都找不到。
+- 索引是 `session-sqlite` 裡的全文索引（FTS5），跟事件在同一個交易裡寫入。`SessionStore` 不認識事件的型別，所以 `NewEvent` 多一個欄位 `text`，由寫入的人交代哪一段文字要進索引；`SessionEvent::to_new` 是唯一寫它的地方。
+- 斷詞用 trigram，因為預設的斷詞找不到中文句子中間的詞。Trigram 的索引查不了少於三個字的詞，中文的詞又大多是兩個字，所以這種詞改成把每一段文字比對一遍。十萬則訊息時最慢是 34 ms，數字在[里程碑](milestones.md#8-agent-的能力)。
+- 舊的資料庫在升級時補建索引，照[版本](contracts.md#版本)的規則是一次 migration：資料庫的版本從 1 變成 2，舊的 mh 打不開新的資料庫。Migration 裡自己寫著版本 1 的訊息長什麼樣子，之後事件的型別改了，它也不跟著變。
+- 刪掉的 session 從索引拿掉，跟刪事件在同一個交易裡。封存的還找得到。Fork 複製過去的訊息也在索引裡。
+- 游標是索引裡的位置，只有給出它的那個 agent 看得懂。
 
 ### 標題
 

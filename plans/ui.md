@@ -34,6 +34,11 @@ pub trait UiShell: Send + Sync {
     /// 使用者正在看的 session。None 是還沒建立的新 session。
     fn session(&self) -> watch::Receiver<Option<SessionId>>;
     fn show_session(&self, session: Option<SessionId>);
+
+    /// 步驟 8：顯示一個 session，並且讓其中一則訊息在畫面上。`seq` 是那則訊息的事件。
+    fn show_message(&self, session: SessionId, seq: Seq);
+    /// 給顯示對話的插件：之後每一次 `show_message` 的參數。
+    fn shown_messages(&self) -> broadcast::Receiver<(SessionId, Seq)>;
 }
 
 /// 成功時可以有一段給使用者看的文字，失敗時是原因。
@@ -327,7 +332,7 @@ pub struct Alert {
 - 清單照最後一個 turn 的時間排。改名和封存不會讓 session 跳到最上面。
 - 未讀是視窗自己記的：每個 session 看到的最後一個 `seq` 存在[視窗的狀態](#視窗的設定和狀態)裡。Session 不在畫面上時 turn 結束了，就是未讀。
 - 子 session 縮排在父 session 底下，父 turn 結束後收起來。
-- 搜尋比對標題和目錄，快捷鍵是 `secondary-k`。步驟 8 加上[對話的內容](agent.md#搜尋)。
+- 搜尋比對標題和目錄，快捷鍵是 `secondary-k`。同一個輸入框也找[對話的內容](agent.md#搜尋)：符合的 session 列在上面，符合的訊息列在它們底下，每一筆兩行，上面是訊息的片段，下面是誰說的、多久以前和 session 的標題。點了會打開那個 session，並且捲到那一則訊息。篩選只管 session，不管訊息。
 - 右鍵選單有改名、封存、刪除和複製 id。刪除要再確認一次。
 - 封存的 session 不在清單裡。清單最底下有一列說封存了幾個，點了打開設定的 Archived sessions 那一頁。
 - 新的 session 的快捷鍵是 `secondary-n`。

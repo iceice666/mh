@@ -115,7 +115,7 @@ pub enum RestorePoint {
 - 那個 turn 沒有記快照時，用它之後的第一個快照。沒有副作用的 turn 沒有改檔案，所以兩者相同。
 - 使用者自己在這段時間改的檔案也會被改回去。視窗先用 `changes` 的 `SinceTurn` 列出會變的檔案，確認之後才還原。
 - 只動檔案，不動對話。要連對話一起回去，另外用 [fork](agent.md#fork)。
-- Session 正在跑 turn 時回傳 `SessionBusy`。
+- Session 正在跑 turn 時回傳 `WorkspaceError::Busy`。
 
 ## Worktree
 

@@ -107,7 +107,15 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 
 ## 圖片
 
-步驟 8。`Message::User` 多了圖片的區塊，三個協定插件各自轉成自己的格式。模型收不收圖片看模型清單的 `modalities.input`。規則在 [agent.md](agent.md#圖片)，各協定的送法等[實驗](milestones.md#開工前的實驗)。
+步驟 8。`Message::User` 多了 `images`，三個協定插件各自轉成自己的格式。模型收哪幾種圖片看模型清單的 `modalities.input`；自己在 profile 裡寫的模型用 `images = ["image/png", …]`。規則在 [agent.md](agent.md#圖片)。
+
+各協定的送法是[實驗](milestones.md#圖片輸入的結果)試出來的，都是 base64：
+
+- Chat Completions：`content` 變成陣列，文字是 `{"type": "text"}`，圖片是 `{"type": "image_url", "image_url": {"url": "data:…;base64,…"}}`。
+- Messages：圖片是 `{"type": "image", "source": {"type": "base64", "media_type": …, "data": …}}`，放在文字前面。空的文字不送，會被拒絕。
+- Responses：文字是 `input_text`，圖片是 `{"type": "input_image", "image_url": "data:…;base64,…"}`。
+
+沒有圖片的訊息還是原本的樣子，`content` 是一個字串。
 
 ## Sign in with ChatGPT
 
