@@ -1,0 +1,10 @@
+[codex]
+profile = "review"
+tools = true
+inherit_config = true
+inherit_git_config = true
+export_commits = true
+
+[codex.tests]
+pty = "ask"
+socket = "ask"
