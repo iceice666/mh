@@ -81,7 +81,7 @@ JS 插件拿到的是 `ctx` 物件，上面有 `require`、`on`、`effect` 和 `
 | --- | --- | --- |
 | `tools.registry` | `ToolRegistry` | 註冊 tool |
 | `agent.registry` | `AgentRegistry` | 註冊 agent 定義 |
-| `ui.registry` | `UiRegistry` | 加 Command 和 StatusItem |
+| `ui.registry` | `UiRegistry` | 加 Command、StatusItem 和 Panel |
 
 - 第一版的 JS 插件不能呼叫 `Llm`、`SessionStore` 和 `AgentService`。
 - JS 能監聽的事件是 `context.build`、`tool.before` 和 `tool.after`。這三個事件型別要能用 serde 轉成 JSON 再轉回來。

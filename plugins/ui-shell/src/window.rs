@@ -155,8 +155,8 @@ pub fn notify(text: String, is_error: bool, window: &mut Window, cx: &mut App) {
 }
 
 pub struct Placed {
-    slot: Slot,
-    plugin: String,
+    pub slot: Slot,
+    pub plugin: String,
     pub id: ContributionId,
     pub info: ViewInfo,
     pub view: AnyView,
@@ -174,6 +174,7 @@ pub struct SettingsOpen {
 pub struct Shell {
     /// In the order of their tabs.
     views: Vec<Placed>,
+    pub panels: Vec<Placed>,
     /// What stands next to the title of a view, by its name.
     pub badges: HashMap<String, Badge>,
     pub contributions: Contributions,
@@ -277,6 +278,7 @@ impl Shell {
         }
         Self {
             views: Vec::new(),
+            panels: Vec::new(),
             badges: HashMap::new(),
             contributions: Contributions::default(),
             layout,
@@ -370,7 +372,11 @@ impl Shell {
     }
 
     pub fn slot(&self, slot: Slot) -> Vec<&Placed> {
-        self.views.iter().filter(|p| p.slot == slot).collect()
+        self.views
+            .iter()
+            .chain(&self.panels)
+            .filter(|p| p.slot == slot)
+            .collect()
     }
 
     /// The view of a slot that is in front of the others.
@@ -451,6 +457,7 @@ impl Shell {
         let Some(slot) = self
             .views
             .iter()
+            .chain(&self.panels)
             .find(|v| v.info.name == name)
             .map(|v| v.slot)
         else {
@@ -553,22 +560,25 @@ impl Shell {
         );
     }
 
-    pub fn add(&mut self, new: Contribution, cx: &mut Context<Self>) {
-        self.contributions.add(new);
+    fn refresh_contributions(&mut self, cx: &mut Context<Self>) {
+        self.panels = crate::panel::tabs(&self.contributions, &self.panels, cx);
         self.publish_commands();
         cx.notify();
+    }
+
+    pub fn add(&mut self, new: Contribution, cx: &mut Context<Self>) {
+        self.contributions.add(new);
+        self.refresh_contributions(cx);
     }
 
     pub fn remove(&mut self, id: &ContributionId, cx: &mut Context<Self>) {
         self.contributions.remove(id);
-        self.publish_commands();
-        cx.notify();
+        self.refresh_contributions(cx);
     }
 
     pub fn set_feed(&mut self, all: Vec<Contribution>, cx: &mut Context<Self>) {
         self.contributions.set_agent(all);
-        self.publish_commands();
-        cx.notify();
+        self.refresh_contributions(cx);
     }
 
     /// Runs a command of the list, for a plugin of the window that shows the list too:

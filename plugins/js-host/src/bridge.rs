@@ -16,7 +16,8 @@ use contract_tools::{
     Effect, TOOL_REGISTRY, ToolAfter, ToolBefore, ToolCall, ToolCx, ToolDef, ToolFilter, ToolOutput,
 };
 use contract_ui::{
-    Action, ActionResult, Command, ContributionId, DataContribution, StatusItem, UI_REGISTRY,
+    Action, ActionResult, Command, Component, ContributionId, DataContribution, Panel, StatusItem,
+    UI_REGISTRY,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
@@ -116,7 +117,7 @@ struct Agent {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "item")]
-enum Item {
+enum UiDeclaration {
     #[serde(rename_all = "camelCase")]
     Command {
         name: Option<String>,
@@ -124,14 +125,17 @@ enum Item {
         shortcut: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
-    StatusItem { text: String },
+    StatusItem {
+        text: String,
+    },
+    Panel(Panel),
 }
 
-impl Item {
-    fn into_contribution(self, has_run: bool) -> DataContribution {
-        // Each item has a function of its own, so the id says nothing.
+impl UiDeclaration {
+    fn into_contribution(self, has_run: bool) -> Result<DataContribution, String> {
+        // Commands and status items have just one action each.
         let action = Action::new("run");
-        match self {
+        Ok(match self {
             Self::Command {
                 name,
                 title,
@@ -146,7 +150,19 @@ impl Item {
                 text,
                 action: has_run.then_some(action),
             }),
-        }
+            Self::Panel(panel) => {
+                panel.validate()?;
+                if !has_run
+                    && panel
+                        .children
+                        .iter()
+                        .any(|child| matches!(child, Component::Button { .. }))
+                {
+                    return Err("a panel with buttons needs a `run` function".into());
+                }
+                DataContribution::Panel(panel)
+            }
+        })
     }
 }
 
@@ -251,9 +267,9 @@ impl Bridge {
         self.shared.agents.register(ctx, agent).map_err(text)
     }
 
-    fn add_item(&self, run: Option<String>, item: Item) -> Result<ContributionId, String> {
+    fn add_item(&self, run: Option<String>, item: UiDeclaration) -> Result<ContributionId, String> {
         let ctx = self.ctx_for(UI_REGISTRY)?;
-        let item = item.into_contribution(run.is_some());
+        let item = item.into_contribution(run.is_some())?;
         let function = run.map(|run| self.function(run)).transpose()?;
         let limit = self.shared.await_limit;
         let on_action = ctx.callback(move |action: Action| {
@@ -328,7 +344,7 @@ impl Host for Bridge {
                 self.ctx_for(UI_REGISTRY)?;
                 let id: ContributionId = read(args["id"].take())?;
                 let has_run = args["hasRun"] == true;
-                let item = read::<Item>(args)?.into_contribution(has_run);
+                let item = read::<UiDeclaration>(args)?.into_contribution(has_run)?;
                 self.shared.ui.update(&id, item).map_err(text)?;
             }
             "ui.remove" => {
@@ -404,7 +420,7 @@ async fn run_action(function: Function, action: Action, limit: Duration) -> Acti
         limit: Some(limit),
         on_call: None,
     };
-    let args = json!({ "session": action.session });
+    let args = json!(action);
     match function.call(args, opts).await {
         Ok(Value::String(text)) => Ok(Some(text)),
         Ok(_) => Ok(None),

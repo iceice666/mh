@@ -1,4 +1,4 @@
-import { reject, type Context, type Manifest } from "mh";
+import { reject, type Component, type Context, type Manifest } from "mh";
 
 export const manifest: Manifest = {
   name: "word-count",
@@ -11,6 +11,26 @@ export default async function apply(ctx: Context) {
   const status = ui.addStatusItem({ text: "0 words" });
   let total = 0;
 
+  const children = (): Component[] => [
+    { type: "heading", text: `${total} words` },
+    { type: "text", text: "Counted across all sessions since the last reset." },
+    { type: "divider" },
+    { type: "button", label: "Reset count", action: { id: "reset" } },
+  ];
+  const panel = ui.addPanel({
+    title: "Word count",
+    children: children(),
+    run: ({ id }) => {
+      if (id === "reset") setTotal(0);
+    },
+  });
+
+  function setTotal(words: number) {
+    total = words;
+    status.update({ text: `${total} words` });
+    panel.update({ children: children() });
+  }
+
   ctx.require("tools.registry").register({
     name: "word_count",
     description: "Count words in a string",
@@ -22,8 +42,7 @@ export default async function apply(ctx: Context) {
     sideEffect: false,
     run: async ({ text }: { text: string }) => {
       const words = text.split(/\s+/).filter(Boolean).length;
-      total += words;
-      status.update({ text: `${total} words` });
+      setTotal(total + words);
       return words;
     },
   });
@@ -37,9 +56,6 @@ export default async function apply(ctx: Context) {
 
   ui.addCommand({
     title: "Forget the counted words",
-    run: () => {
-      total = 0;
-      status.update({ text: "0 words" });
-    },
+    run: () => setTotal(0),
   });
 }

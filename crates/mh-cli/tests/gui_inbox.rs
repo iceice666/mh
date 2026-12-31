@@ -1,4 +1,4 @@
-//! The native profile makes decisions in the inbox without opening a review.
+//! The default window makes decisions in the inbox without opening a review.
 mod common;
 #[path = "common/window.rs"]
 mod window;
@@ -26,7 +26,7 @@ fn snoozing_is_local_and_a_decision_is_for_one_call() {
         command("two"),
         Step::Reply(vec![text("Finished the checks.")]),
     ]);
-    let (runtime, plugins) = test.plugins(dir.path(), "native", &llm);
+    let (runtime, plugins) = test.profile(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200., 900.);
     test.screen.shows("All caught up");
@@ -86,7 +86,7 @@ fn inbox_drafts_and_questions_are_independent_of_chat() {
         Step::Reply(vec![call("name", "ask_user", json!({"question":"Which package?"}))]),
         Step::Reply(vec![text("Targets configured.")]),
     ]);
-    let (runtime, plugins) = test.plugins(dir.path(), "native", &llm);
+    let (runtime, plugins) = test.profile(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200., 900.);
     test.screen.shows("All caught up");
@@ -128,7 +128,7 @@ fn a_child_request_can_be_handled_without_opening_its_parent() {
         Step::Reply(vec![text("Child finished.")]),
         Step::Reply(vec![text("Parent finished.")]),
     ]);
-    let (runtime, plugins) = test.plugins(dir.path(), "native", &llm);
+    let (runtime, plugins) = test.profile(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1100., 850.);
     test.screen.shows("All caught up");
@@ -173,13 +173,11 @@ fn a_remote_inbox_answers_the_server() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("token"), TOKEN).unwrap();
     std::fs::write(
-        config.join("native-remote.toml"),
-        format!(
-            "[profile]\nextends = \"native-remote\"\n[plugin.rpc-client]\nurl = \"ws://{addr}\"\n"
-        ),
+        config.join("remote.toml"),
+        format!("[profile]\nextends = \"remote\"\n[plugin.rpc-client]\nurl = \"ws://{addr}\"\n"),
     )
     .unwrap();
-    let (runtime, mut plugins) = test.plugins(dir.path(), "native-remote", &FakeLlm::default());
+    let (runtime, mut plugins) = test.profile(dir.path(), "remote", &FakeLlm::default());
     plugins.pop();
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1050., 810.);
@@ -215,7 +213,7 @@ fn navigation_moves_between_requests_and_never_sends_one() {
             json!({"question":"Choose a target"}),
         )]),
     ]);
-    let (runtime, plugins) = test.plugins(dir.path(), "native", &llm);
+    let (runtime, plugins) = test.profile(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1100., 850.);
     test.screen.shows("All caught up");

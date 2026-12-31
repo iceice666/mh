@@ -71,7 +71,7 @@
     fetch,
   });
 
-  // An item of the window. `run` is optional for a status item.
+  // An item of the window. The same function handles all of a panel's actions.
   const contribute = (kind, { run, ...item }) => {
     const add = (id) => host.now("ui.add", { kind, item, run: id });
     const answer = async (action) => {
@@ -82,8 +82,9 @@
       run === undefined ? add(null) : give("ui.add", { kind, item }, answer);
     return {
       update: (changes) => {
-        Object.assign(item, changes);
-        host.now("ui.update", { id, kind, item, hasRun: run !== undefined });
+        const next = { ...item, ...changes };
+        host.now("ui.update", { id, kind, item: next, hasRun: run !== undefined });
+        item = next;
       },
       remove: () => void host.now("ui.remove", { id }),
     };
@@ -110,6 +111,10 @@
       addStatusItem: (item) => {
         if (item.run !== undefined) check(item.run, "`run` of a status item");
         return contribute("statusItem", item);
+      },
+      addPanel: (panel) => {
+        if (panel.run !== undefined) check(panel.run, "`run` of a panel");
+        return contribute("panel", panel);
       },
     },
   };

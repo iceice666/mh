@@ -1,6 +1,6 @@
 # UI
 
-GUI 也是插件：`ui-shell` 開視窗並管理 slot，其他 UI 插件把自己的貢獻放進 slot。Agent 端的插件碰不到 `ui-shell`，它們的 Command 和 StatusItem 透過 `UiRegistry` 送過來。UI contract 不含任何 GUI 框架的型別，gpui 的型別只出現在 `ui-native-api` 和名稱以 ui- 開頭的插件裡。
+GUI 也是插件：`ui-shell` 開視窗並管理 slot，其他 UI 插件把自己的貢獻放進 slot。Agent 端的插件碰不到 `ui-shell`，它們的 Command、StatusItem 和 Panel 透過 `UiRegistry` 送過來。UI contract 不含任何 GUI 框架的型別，gpui 的型別只出現在 `ui-native-api` 和名稱以 ui- 開頭的插件裡。
 
 步驟 4 做的是三個 slot 的骨架。[視窗的版面](#視窗的版面)到[步驟 6 到 8 的 UI 插件](#步驟-6-到-8-的-ui-插件)這四節是 [2026-12-30 重新設計](decisions.md#2026-12-30-重新設計-gui-之後)之後的規格。標了步驟 6 的部分做了，跟這裡寫的不一樣的地方列在[步驟 6 的結果](milestones.md#6-視窗和對話)；標了步驟 7 和 8 的還沒實作。
 
@@ -20,7 +20,7 @@ window
 Slot 是一個 enum，第一版只有前六個，步驟 6 加上放設定頁的 `settings`。插件不能宣告新的 slot。
 
 ```rust
-/// 在 contracts/ui。給 client 端的插件加 Command 和 StatusItem。
+/// 在 contracts/ui。給 client 端的插件加 Command、StatusItem 和 Panel。
 pub trait UiShell: Send + Sync {
     /// 註冊者的 scope 結束時自動移除。
     fn contribute(&self, ctx: &Context, item: DataContribution, on_action: OnAction)
@@ -63,26 +63,31 @@ pub trait ViewHost: Send + Sync {
 
 兩個 trait 都由 `ui-shell` 提供。註冊照 [registry 的形狀](contracts.md#registry)：插件卸載時，它的貢獻就從畫面上消失，不用自己登記撤銷。
 
-- Slot 只給 View 用。Command 和 StatusItem 不指定 slot：StatusItem 一律放在 `statusbar`，Command 由 `ui-shell` 列出並綁上快捷鍵。從 `UiFeed` 來的項目也一樣。
+- Panel 固定放在 `panel.bottom` 的分頁。StatusItem 一律放在 `statusbar`，Command 由 `ui-shell` 列出並綁上快捷鍵。從 `UiFeed` 來的項目也一樣。
 - View 工廠不是 `Callback`：它要在 UI 執行緒上同步執行，參數是 gpui 的型別。它的收尾由 `ViewHost` 登記的撤銷負責，見[執行緒](#執行緒)。
 - Action 透過 `on_action` 送回插件。結果由 `ui-shell` 顯示：成功的文字和錯誤都是短暫出現的通知。每個 Action 在自己的 task 裡跑，所以一個很久的登入不會擋住別的 Command。
 - 使用者正在看哪一個 session 由 `ui-shell` 記住。`ui-sessions` 改它，`ui-chat` 和 `ui-status` 跟著它，這三個插件互相不認識。
 - 快捷鍵寫成 `secondary-shift-l` 這種形式，`secondary` 在 macOS 是 Command，其他平台是 Ctrl。`ui-shell` 自己用掉兩個：`secondary-shift-p` 打開 Command 清單，`secondary-q` 結束程式。
 - 兩個 Command 用同一個快捷鍵時，插件名稱的字典序排前面的生效，另一個記一筆警告。這樣結果不看啟動順序。Client 本機的 Command 一律優先於從 `UiFeed` 來的。
 
-## 三種貢獻
+## 四種貢獻
 
 | 種類 | 內容 | 誰能提供 | 從哪裡註冊 |
 | --- | --- | --- | --- |
 | View | 一塊原生畫面 | In-tree 的 Rust 插件 | `ViewHost` |
 | Command | Id、標題、快捷鍵，觸發一個 Action | Rust 和 JS 插件 | Client 端用 `UiShell`，agent 端用 `UiRegistry` |
 | StatusItem | 一段文字，可以附帶一個 Action | Rust 和 JS 插件 | 同上 |
+| Panel | 標題與由上而下排列的元件 | Rust 和 JS 插件 | 同上 |
 
-Action 是可序列化的 id 加 JSON payload，再加上觸發時使用者正在看的 session id（可能沒有）。UI 把 Action 送回註冊它的插件。Command 和 StatusItem 是純資料，所以 JS 插件在沒有描述式 UI 的情況下也能加按鈕和狀態。
+Panel 透過 [ui.addPanel](plugins.md) 或 `DataContribution::Panel` 註冊。插件宣告標題、文字、
+分隔線和按鈕，`ui-shell` 依視窗主題繪製。更新保留原分頁，移除貢獻或卸載插件時關閉分頁。
+按鈕把自己的 Action 送回面板所屬的插件。
+
+Action 是可序列化的 id 加 JSON payload，再加上觸發時使用者正在看的 session id（可能沒有）。UI 把 Action 送回註冊它的插件。
 
 ## Agent 端插件的貢獻
 
-Agent 端的插件，包括所有 JS 插件，可能跑在沒有視窗的 server 上。它們用 `UiRegistry` 註冊 Command 和 StatusItem，client 用 `UiFeed` 拿到內容並顯示。
+Agent 端的插件，包括所有 JS 插件，可能跑在沒有視窗的 server 上。它們用 `UiRegistry` 註冊 Command、StatusItem 和 Panel，client 用 `UiFeed` 拿到內容並顯示。
 
 ```rust
 /// Local。給 agent 端的插件用。
@@ -106,6 +111,7 @@ pub trait UiFeed: Send + Sync {
 pub enum DataContribution {
     Command(Command),
     StatusItem(StatusItem),
+    Panel(Panel),
 }
 ```
 
@@ -168,7 +174,7 @@ pub enum DataContribution {
 
 第一版只用到 `workspace.tabs`、`sidebar.left`、`statusbar` 三個 slot。其餘三個有定義，但沒有插件往裡面放東西。終端機和檔案樹的插件不在第一版，本機和遠端都一樣；它們排在步驟 7。
 
-串流對話、markdown、diff 和終端機一律是原生元件。之後即使有描述式 UI，這四樣也不改。
+串流對話、markdown、diff 和終端機一律是原生元件。
 
 ## 視窗的版面
 
@@ -469,7 +475,6 @@ GUI 用 gpui，從 crates.io 上的 0.3.0 開始。
 
 ## 之後才做
 
-- 描述式 UI：一份固定的元件 catalog，JS 插件只能用 catalog 裡的元件組畫面。
 - TUI 和 Web 前端。
 - 讓插件宣告自己的 slot，例如檔案樹的右鍵選單。
 - 主流有、但[決定先不做](decisions.md#2026-12-30-重新設計-gui-之後)的：內建瀏覽器、分割檢視和多視窗、語音輸入、手機遙控、PR 和 CI 的畫面。

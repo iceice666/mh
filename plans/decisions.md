@@ -111,7 +111,7 @@ Remote 和 UI：
 | 連線狀態 | `rpc-client` 發出通知事件 `remote.link` | 建議 |
 | 沒有匯出的 Service | 握手時回報匯出清單；呼叫回傳 `not_exported` | 建議 |
 | gpui 的主執行緒 | App 迴圈由 `mh-cli` 啟動並活到 process 結束；`ui-shell` 只管視窗 | 建議 |
-| View 的註冊 | `ui-native-api` 裡的 `ViewHost`；`UiShell` 只收 Command 和 StatusItem，不用指定 slot | 建議 |
+| View 的註冊 | `ui-native-api` 裡的 `ViewHost`；`UiShell` 接受 Command、StatusItem 和 Panel，由視窗決定位置 | 已實作 |
 | Slot | 第一版固定六個，插件不能宣告 | 建議 |
 | 快捷鍵衝突 | 插件名稱排前面的生效 | 建議 |
 

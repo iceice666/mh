@@ -37,6 +37,7 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 - 核心只管四件事：插件生命週期、Service、事件、task。
 - 同一個 binary 靠 profile 組成 desktop、headless server、remote client 三種應用。
 - 插件可以用 Rust（靜態連結）或 JavaScript 或 TypeScript（QuickJS）寫。
+- JS 和 TS 插件可以[宣告底部面板](plugins.md)，由視窗繪製並回傳按鈕操作。
 - UI 和 agent 可以跑在不同機器上，斷線重連不掉事件。
 - 每個註冊、task、資源都有明確的擁有者，插件卸載後不留東西。
 - 視窗至少對齊主流的 coding agent 桌面 app。這是步驟 6 到 8 的目標，第一版只有骨架。
@@ -45,7 +46,6 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 
 - Rust 插件的動態載入和熱重載。
 - WASM 插件。
-- 描述式 UI，也就是讓 JS 插件畫介面。
 - TUI、Web、Discord 這些其他前端。
 - 任意 Service 的遠端代理；遠端只開 agent、登入、agent 端插件的 UI 貢獻這三條。步驟 7 再開檔案和終端機兩條。
 - 遠端的檔案瀏覽和終端機。排在步驟 7。

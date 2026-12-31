@@ -5,16 +5,17 @@ use std::sync::{Arc, OnceLock};
 use mh_core::{Plugin, Runtime};
 use mh_profile::{ConfigError, NoSettings, Paths, PluginConfig, Profile};
 
+const DESKTOP: &str = include_str!("../../../profiles/desktop.toml");
+const REMOTE: &str = include_str!("../../../profiles/remote.toml");
+
 /// The profiles in the program.
 pub const BUILT_IN_PROFILES: &[(&str, &str)] = &[
-    ("desktop", include_str!("../../../profiles/desktop.toml")),
-    ("native", include_str!("../../../profiles/native.toml")),
-    (
-        "native-remote",
-        include_str!("../../../profiles/native-remote.toml"),
-    ),
+    ("desktop", DESKTOP),
     ("server", include_str!("../../../profiles/server.toml")),
-    ("remote", include_str!("../../../profiles/remote.toml")),
+    ("remote", REMOTE),
+    // Existing overrides can still extend the old names.
+    ("native", DESKTOP),
+    ("native-remote", REMOTE),
 ];
 
 /// Where mh puts the worktrees that it makes: next to its data directory and not in

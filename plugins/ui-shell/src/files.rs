@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 pub const PREFS: &str = "window.toml";
 pub const STATE: &str = "window.json";
+pub const INBOX_STATE: &str = "native-window.json";
 
 #[derive(Clone, Debug)]
 pub struct Files {
@@ -56,7 +57,16 @@ impl Files {
 
     /// A file that cannot be read is like no file.
     pub fn read_state(&self) -> Map<String, Value> {
-        let text = std::fs::read(&self.state).unwrap_or_default();
+        // On the first launch after the profiles merged, keep the previous desktop's
+        // drafts and layout. Once saved, the inbox window has its own state.
+        let text = match std::fs::read(&self.state) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && self.state.ends_with(INBOX_STATE) =>
+            {
+                std::fs::read(self.state.with_file_name(STATE)).unwrap_or_default()
+            }
+            result => result.unwrap_or_default(),
+        };
         serde_json::from_slice(&text).unwrap_or_default()
     }
 
@@ -124,6 +134,20 @@ mod tests {
             problem.contains("line 2") && problem.contains("restore"),
             "{problem}"
         );
+    }
+
+    #[test]
+    fn the_inbox_inherits_desktop_state_only_until_its_first_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = Files::new(dir.path(), dir.path());
+        let mut inbox = desktop.clone();
+        inbox.state.set_file_name(INBOX_STATE);
+        let state = Map::from_iter([("chat.drafts".into(), json!({"new": "draft"}))]);
+        desktop.write_state(&state).unwrap();
+        assert_eq!(inbox.read_state(), state);
+        inbox.write_state(&Map::new()).unwrap();
+        assert!(inbox.read_state().is_empty());
+        assert_eq!(desktop.read_state(), state);
     }
 
     #[test]

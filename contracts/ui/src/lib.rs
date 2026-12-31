@@ -75,11 +75,49 @@ pub struct StatusItem {
     pub action: Option<Action>,
 }
 
+/// A tab in the bottom panel. Updates replace its contents under the same contribution id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub title: String,
+    pub children: Vec<Component>,
+}
+
+/// The complete catalog available to a plugin, including one on another machine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Component {
+    Heading { text: String },
+    Text { text: String },
+    Divider,
+    Button { label: String, action: Action },
+}
+
+impl Panel {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.title.trim().is_empty() {
+            return Err("a panel needs a title".into());
+        }
+        if self.children.len() > 256 {
+            return Err("a panel can contain at most 256 components".into());
+        }
+        for child in &self.children {
+            if let Component::Button { label, action } = child
+                && (label.trim().is_empty() || action.id.trim().is_empty())
+            {
+                return Err("a button needs a label and an action id".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataContribution {
     Command(Command),
     StatusItem(StatusItem),
+    Panel(Panel),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

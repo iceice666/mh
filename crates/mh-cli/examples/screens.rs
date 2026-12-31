@@ -460,7 +460,14 @@ fn draw(out: &Path, theme: &str, wanted: Vec<String>) -> anyhow::Result<()> {
         dir: paths.config.clone(),
     };
     let native = wanted.iter().any(|s| s.starts_with("native"));
-    let profile = profiles.read(if native { "native" } else { "desktop" })?;
+    let profile = if native {
+        profiles.read("desktop")?
+    } else {
+        profiles.parse(
+            "conversation",
+            "[profile]\nextends = \"desktop\"\nremove = [\"ui-inbox\"]\n[plugin.ui-shell]\nnative = false\n",
+        )?
+    };
     let host = Host::new(paths, mh.clone(), Runtime::new()).with_window(Some(window));
     let is_real = |name: &str| !name.starts_with("llm-");
     let built = build(&Table::built_in(), &profile, &host, is_real);

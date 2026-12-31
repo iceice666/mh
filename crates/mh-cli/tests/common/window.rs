@@ -83,18 +83,42 @@ impl Test {
         self.tokio.block_on(work).unwrap()
     }
 
-    /// The plugins of a profile, with a model that follows a script.
+    /// Conversation tests start directly in chat, with both sides open.
     pub fn plugins(&self, dir: &Path, name: &str, llm: &FakeLlm) -> (Runtime, Plugins) {
+        self.load(dir, name, llm, true)
+    }
+
+    /// The unmodified profile, including its initial workspace.
+    pub fn profile(&self, dir: &Path, name: &str, llm: &FakeLlm) -> (Runtime, Plugins) {
+        self.load(dir, name, llm, false)
+    }
+
+    fn load(&self, dir: &Path, name: &str, llm: &FakeLlm, chat: bool) -> (Runtime, Plugins) {
         let paths = Paths::under(&dir.join("mh"));
         std::fs::create_dir_all(&paths.config).unwrap();
         let profiles = Profiles {
             builtin: BUILT_IN_PROFILES,
             dir: paths.config.clone(),
         };
-        let profile = profiles.read(name).unwrap();
+        let profile = if chat && matches!(name, "desktop" | "remote") {
+            let path = paths.config.join(format!("{name}.toml"));
+            let base = if path.exists() {
+                std::fs::read_to_string(path).unwrap()
+            } else {
+                format!("[profile]\nextends = \"{name}\"\n")
+            };
+            profiles
+                .parse(
+                    name,
+                    &format!("{base}\n[plugin.ui-shell]\nnative = false\n"),
+                )
+                .unwrap()
+        } else {
+            profiles.read(name).unwrap()
+        };
         let host = Host::new(paths, dir.to_path_buf(), Runtime::new());
         let host = host.with_window(Some(self.window.clone()));
-        let wanted = |name: &str| !name.starts_with("llm-");
+        let wanted = |name: &str| !(name.starts_with("llm-") || chat && name == "ui-inbox");
         let mut plugins = build(&Table::built_in(), &profile, &host, wanted).unwrap();
         plugins.push(Arc::new(llm.clone()));
         (host.runtime, plugins)

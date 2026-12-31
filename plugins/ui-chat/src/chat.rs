@@ -732,7 +732,7 @@ impl Chat {
             .iter()
             .filter(|contribution| match &contribution.item {
                 DataContribution::Command(command) => fits(command, query),
-                DataContribution::StatusItem(_) => false,
+                DataContribution::StatusItem(_) | DataContribution::Panel(_) => false,
             })
             .collect()
     }

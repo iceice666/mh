@@ -102,18 +102,31 @@ impl Shell {
                 continue;
             }
             let is_open = self.layout.pane(slot).is_some_and(|pane| pane.open);
-            // The start of a new session has nothing but the title. The shortcut opens
-            // the panel there too, and then there is a way to close it.
-            if !self.has_place(slot) || (self.is_new() && !is_open) {
+            if !self.has_place(slot) {
                 continue;
             }
             let views = self.slot(slot);
             let has_switch = |view: &&Placed| layout::SWITCHES.contains(&view.info.name.as_str());
-            let mut listed: Vec<&Placed> = views.iter().copied().filter(has_switch).collect();
-            if listed.is_empty() {
-                // Without a switch, nobody finds out that there is something.
-                listed.extend(views.first());
-            }
+            let listed = if slot == Slot::PanelBottom && self.is_new() {
+                // Before the first session, open a plugin panel directly. Keep
+                // the same control for closing whichever tab is in front.
+                let selected = if is_open {
+                    self.front(slot)
+                } else {
+                    self.panels.first()
+                };
+                let Some(panel) = selected else {
+                    continue;
+                };
+                vec![panel]
+            } else {
+                let mut listed: Vec<_> = views.iter().copied().filter(has_switch).collect();
+                if listed.is_empty() {
+                    // Without a switch, nobody finds out that there is something.
+                    listed.extend(views.first());
+                }
+                listed
+            };
             let front = self.front(slot).map(|view| &view.id);
             for view in listed {
                 let is_shown = slot == Slot::PanelBottom && is_open && front == Some(&view.id);

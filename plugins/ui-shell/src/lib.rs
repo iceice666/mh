@@ -6,6 +6,7 @@ mod commands;
 mod files;
 mod frame;
 mod layout;
+mod panel;
 mod profile;
 mod settings;
 mod window;
@@ -90,7 +91,7 @@ impl UiShellPlugin {
     pub fn with_settings(mut self, settings: Settings) -> Self {
         self.native = settings.native;
         if self.native {
-            self.files.state.set_file_name("native-window.json");
+            self.files.state.set_file_name(files::INBOX_STATE);
         }
         self
     }

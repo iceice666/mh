@@ -13,7 +13,7 @@ use contract_session::{AgentId, SessionId, ToolCallId, TurnId};
 use contract_tools::{
     CallError, ProgressSink, ToolBefore, ToolCall, ToolCx, ToolFilter, ToolOutput,
 };
-use contract_ui::{Action, DataContribution, UiFeed};
+use contract_ui::{Action, Component, DataContribution, UiError, UiFeed};
 use futures_util::StreamExt as _;
 use mh_cli::{Host, Table, build};
 use mh_core::{CancellationToken, Intercept, Manifest, Plugin, RejectCause, Runtime};
@@ -596,7 +596,31 @@ async fn items_in_the_window() {
           return `in ${session}`;
         } });
         ui.addCommand({ title: 'Fail', run: async () => { throw new Error('no') } });
-        ui.addCommand({ title: 'Hide', run: () => item.remove() });";
+        ui.addCommand({ title: 'Hide', run: () => item.remove() });
+        const button = { type: 'button', label: 'Add', action: { id: 'add', payload: { n: 3 } } };
+        let rejected = false;
+        try {
+          ui.addPanel({ title: 'Missing callback', children: [button] });
+        } catch {
+          rejected = true;
+        }
+        if (!rejected) throw new Error('a button without a handler was accepted');
+        const panel = ui.addPanel({
+          title: 'Counter',
+          children: [button],
+          run: ({ id, payload, session }) => {
+            try {
+              panel.update({ title: '' });
+              return 'empty title accepted';
+            } catch (error) {
+              // A rejected update must leave the title intact for this partial update.
+            }
+            count += payload.n;
+            panel.update({ children: [{ type: 'text', text: `count ${count}` }] });
+            return `${id} in ${session}`;
+          }
+        });
+        ui.addCommand({ title: 'Close counter', run: () => panel.remove() });";
     write(dir, "p/index.ts", &source("p", body));
     let (send, mut feed) = tokio::sync::mpsc::unbounded_channel();
     let probe = plugin(Manifest::new("feed").requires::<dyn UiFeed>(), move |ctx| {
@@ -637,6 +661,47 @@ async fn items_in_the_window() {
     assert_eq!(run("Fail").await.unwrap_err().to_string(), "no");
     assert_eq!(run("Hide").await, Ok(None));
     soon(async { while status(&items.next().await.unwrap()).is_some() {} }).await;
+    let (id, action) = all
+        .iter()
+        .find_map(|item| {
+            let DataContribution::Panel(panel) = &item.item else {
+                return None;
+            };
+            let [Component::Button { action, .. }] = panel.children.as_slice() else {
+                return None;
+            };
+            Some((item.id.clone(), action.clone()))
+        })
+        .unwrap();
+    assert_eq!(action.id, "add");
+    assert_eq!(action.payload, json!({ "n": 3 }));
+    let action = Action {
+        session: Some(SessionId::new("s2")),
+        ..action
+    };
+    assert_eq!(
+        soon(feed.invoke(id.clone(), action)).await,
+        Ok(Some("add in s2".to_string()))
+    );
+    let latest = soon(items.next()).await.unwrap();
+    let updated = latest.iter().find(|item| item.id == id).unwrap();
+    let DataContribution::Panel(panel) = &updated.item else {
+        panic!("expected a panel")
+    };
+    assert_eq!(panel.title, "Counter");
+    assert_eq!(
+        panel.children,
+        [Component::Text {
+            text: "count 4".into()
+        }]
+    );
+    assert_eq!(run("Close counter").await, Ok(None));
+    let latest = soon(items.next()).await.unwrap();
+    assert!(!latest.iter().any(|item| item.id == id));
+    assert_eq!(
+        soon(feed.invoke(id, Action::new("add"))).await,
+        Err(UiError::NotFound)
+    );
     drop((feed, items));
     a.stop().await;
 }

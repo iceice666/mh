@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 載入 | 編進 binary，由 profile 依名稱啟用 | `js-host` 插件在執行期從目錄載入 |
 | 熱重載 | 沒有；改完要重新編譯 | 有；dispose scope 後重新載入檔案 |
-| 能做的事 | 全部 | Tool、事件 handler、agent 定義、命令、狀態列項目 |
+| 能做的事 | 全部 | Tool、事件 handler、agent 定義、命令、狀態列項目、底部面板 |
 | 不能做的事 | — | 畫面 view、提供 local contract |
 | 隔離 | 沒有，跟核心同一個 process | 每個插件一條執行緒和一個 QuickJS runtime，有記憶體上限和執行時限 |
 | 能呼叫的 Service | Manifest 宣告的 | Manifest 宣告的，由 host 在每次呼叫時檢查 |
@@ -53,7 +53,7 @@ JS 插件能用的東西：
 - 隔離是為了穩定，不是安全邊界。JS 插件是使用者自己裝的程式，而且能核准 tool 呼叫，要當成受信任的程式碼。記憶體上限和時限防的是寫壞的插件拖垮 mh。
 
 ```ts
-import { reject, type Context, type Manifest } from "mh";
+import { reject, type Component, type Context, type Manifest } from "mh";
 
 export const manifest: Manifest = {
   name: "word-count",
@@ -66,6 +66,26 @@ export default async function apply(ctx: Context) {
   const status = ui.addStatusItem({ text: "0 words" });
   let total = 0;
 
+  const children = (): Component[] => [
+    { type: "heading", text: `${total} words` },
+    { type: "text", text: "Counted across all sessions since the last reset." },
+    { type: "divider" },
+    { type: "button", label: "Reset count", action: { id: "reset" } },
+  ];
+  const panel = ui.addPanel({
+    title: "Word count",
+    children: children(),
+    run: ({ id }) => {
+      if (id === "reset") setTotal(0);
+    },
+  });
+
+  function setTotal(words: number) {
+    total = words;
+    status.update({ text: `${total} words` });
+    panel.update({ children: children() });
+  }
+
   ctx.require("tools.registry").register({
     name: "word_count",
     description: "Count words in a string",
@@ -77,8 +97,7 @@ export default async function apply(ctx: Context) {
     sideEffect: false,
     run: async ({ text }: { text: string }) => {
       const words = text.split(/\s+/).filter(Boolean).length;
-      total += words;
-      status.update({ text: `${total} words` });
+      setTotal(total + words);
       return words;
     },
   });
@@ -92,15 +111,19 @@ export default async function apply(ctx: Context) {
 
   ui.addCommand({
     title: "Forget the counted words",
-    run: () => {
-      total = 0;
-      status.update({ text: "0 words" });
-    },
+    run: () => setTotal(0),
   });
 }
 ```
 
-這個範例是 `js/examples/word-count`，測試用的也是它。
+這個範例是 [word-count](../js/examples/word-count/index.ts)，本機和遠端 GUI 測試都載入它。
+按 ⌘J（其他平台 Ctrl+J）開啟底部面板，選 Word count。每次工具執行都會更新累計字數，
+按 Reset count 則同時重設面板和狀態列。
+
+`ui.addPanel` 回傳的物件有 `update` 和 `remove`。可以單獨更新 `title` 或 `children`；
+更新 `children` 時要提供完整清單。每個面板最多 256 個元件，依序垂直排列。
+按鈕共用一個 `run({ id, payload, session })`。用 `action.id` 區分操作，`payload` 可帶 JSON，
+省略時收到 `null`。視窗在點擊時填入目前的 session。完整型別見 [JS API](../js/types/index.d.ts)。
 
 攔截事件的 handler 在 JS 這邊有三種結果：
 

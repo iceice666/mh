@@ -7,8 +7,9 @@
 | `desktop` | Agent 全套加 UI 全套 | 單機使用 |
 | `server` | Agent 全套加 `rpc-server` | 跑在遠端機器上，沒有視窗 |
 | `remote` | `rpc-client` 加 UI 全套 | 連到一台 server |
-| `native` | `desktop` 加 `ui-inbox` 和原生風格視窗 | 單機，啟動時顯示 Needs You |
-| `native-remote` | `remote` 加同一組視窗設定 | 在本機處理遠端代理的請求 |
+
+舊名稱 `native` 和 `native-remote` 分別指向內建的 `desktop` 和 `remote`。
+`--profile` 與 `extends` 都可繼續使用舊名稱。指定名稱時，仍優先讀同名的本機 TOML。
 
 ## 在視窗裡修改
 
@@ -78,16 +79,15 @@ General 可切換插件、編輯 provider 清單、預設模型和小模型。TO
 - **Reload failed** 表示設定無效或套用失敗。修正磁碟上的設定即可重試。插件啟動
   失敗時會嘗試恢復原插件，若清理或回復失敗，請修正設定後重新啟動。
 
-### 試用新版視窗
+### 視窗與收件匣
 
-macOS 上執行 `just native` 會建置並打開 `target/mh-native.app`。原本的 `just app` 和
-`target/mh.app` 維持不變。兩個版本共用本機資料、憑證與 `window.toml`，請先退出
-正在使用同一個本機資料庫的視窗，再啟動另一版。新版把版面、草稿、稍後提醒與
-已讀進度存到 `native-window.json`，舊版沿用 `window.json`。
+`desktop` 和 `remote` 預設載入 `ui-inbox`，啟動時顯示 Needs You。
+兩者共用 `window.toml`，版面、草稿、稍後提醒與已讀進度存到 `native-window.json`。
+首次啟動時若沒有這個檔案，會讀取先前的 `window.json`。若要沿用直接開啟對話的版面，
+在自訂 profile 的 `[profile]` 加入 `remove = ["ui-inbox"]`，並在 `[plugin.ui-shell]` 設定 `native = false`。
 
-也可以用 `mh --profile native` 或 `mh --profile native-remote`。自訂 profile 需加入
-`ui-inbox` 並設定 `[plugin.ui-shell]` 的 `native = true`。選單列與浮動視窗需要
-macOS 新版 app 內的 `mh-island`。從選單列的 mh 選擇 Show Agent Island 可開啟浮窗。
+macOS 上執行 `just app` 會建置並打開 `target/mh.app`，其中包含選單列和浮動視窗使用的
+`mh-island`。從選單列的 mh 選擇 Show Agent Island 可開啟浮窗。
 全域快捷鍵 ⌃⌥⌘Space 在可註冊時開啟新對話輸入框。
 
 - ⌘I 顯示 Needs You。J 和 K 切換請求，授權按鈕只處理當次呼叫。Snooze 讓請求
@@ -123,6 +123,7 @@ plugins = [
     "host-admin",
     "js-host",
     "ui-shell",
+    "ui-inbox",
     "ui-chat",
     "ui-sessions",
     "ui-status",
@@ -131,6 +132,9 @@ plugins = [
     "ui-files",    # 步驟 7
     "ui-terminal", # 步驟 7
 ]
+
+[plugin.ui-shell]
+native = true
 
 [plugin.llm-core]
 providers = ["openai", "anthropic", "opencode-zen", "opencode-go"]
@@ -149,9 +153,12 @@ await_timeout_ms = 30000 # 等一個 Promise
 # profiles/remote.toml
 [profile]
 plugins = [
-    "rpc-client", "ui-shell", "ui-chat", "ui-sessions", "ui-status", "ui-auth",
+    "rpc-client", "ui-shell", "ui-inbox", "ui-chat", "ui-sessions", "ui-status", "ui-auth",
     "ui-review", "ui-files", "ui-terminal", # 步驟 7
 ]
+
+[plugin.ui-shell]
+native = true
 
 [plugin.rpc-client]
 url = "ws://127.0.0.1:7400" # 經過 SSH tunnel 連到 server
@@ -227,7 +234,7 @@ allow_remote_credential_import = false
 | 檔案 | 在哪一端 | 位置 | 步驟 |
 | --- | --- | --- | --- |
 | `window.toml`：視窗的設定 | Client | 設定目錄 | 6 |
-| `window.json`：視窗的狀態 | Client | State 目錄 | 6 |
+| `native-window.json`：視窗的狀態 | Client | State 目錄 | 6 |
 | `rules.json`：[記住的核准規則](agent.md#模式和記住的規則) | Agent | 資料目錄 | 6 |
 | `connections.toml`：[存下來的 server](remote.md#切換機器) | Client | 設定目錄 | 7 |
 | `snapshots/`：[每個 turn 的快照](workspace.md#快照) | Agent | 資料目錄 | 7 |

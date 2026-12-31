@@ -24,6 +24,7 @@ plugins = [
     "host-admin",
     "js-host",
     "ui-shell",
+    "ui-inbox",
     "ui-chat",
     "ui-sessions",
     "ui-status",
@@ -36,3 +37,6 @@ plugins = [
 
 [plugin.llm-core]
 providers = ["openai", "anthropic", "opencode-zen", "opencode-go"]
+
+[plugin.ui-shell]
+native = true

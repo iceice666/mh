@@ -1724,6 +1724,8 @@ fn a_plugin_in_typescript_on_both_kinds_of_program() {
                 call("2", "word_count", json!({ "text": "x".repeat(100_001) })),
             ]),
             Step::Reply(vec![text("Counted.")]),
+            Step::Reply(vec![call("3", "word_count", json!({"text": "a b"}))]),
+            Step::Reply(vec![text("Counted again.")]),
         ]);
         let agent = if is_remote { "server" } else { "." };
         let config = Paths::under(&dir.join(agent).join("mh")).config;
@@ -1744,8 +1746,12 @@ fn a_plugin_in_typescript_on_both_kinds_of_program() {
             running.push(test.wait(launch(runtime, plugins)).unwrap());
             test.screen.shows("Connected");
         } else {
-            let (runtime, plugins) = test.plugins(dir, "desktop", &llm);
+            let (runtime, plugins) = test.profile(dir, "desktop", &llm);
             running.push(test.wait(launch(runtime, plugins)).unwrap());
+            test.screen.click("Show Word count");
+            test.screen.shows("Reset count");
+            test.screen.click("Hide the bottom panel");
+            test.screen.click("New conversation");
         }
         test.screen.shows("New session");
         test.screen.write("Count");
@@ -1763,6 +1769,26 @@ fn a_plugin_in_typescript_on_both_kinds_of_program() {
         assert!(results[1].contains("the text is too long"), "{results:?}");
 
         test.screen.shows("3 words");
+        test.screen.press("secondary-j");
+        test.screen.click("Word count");
+        test.screen
+            .shows("Counted across all sessions since the last reset.");
+        test.screen.click("Reset count");
+        test.screen.until("panel and status updated", |screen| {
+            screen
+                .text()
+                .iter()
+                .filter(|line| *line == "0 words")
+                .count()
+                == 2
+        });
+        assert!(!test.screen.has("3 words"));
+        test.screen.press("secondary-j");
+        test.screen.click("Message");
+        test.screen.write("Count again");
+        test.screen.press("enter");
+        test.screen.shows("Answer: Counted again.");
+        test.screen.shows("2 words");
         test.screen.press("secondary-shift-p");
         test.screen
             .until("commands", |screen| screen.has("Run a command"));

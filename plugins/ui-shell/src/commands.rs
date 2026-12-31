@@ -32,7 +32,7 @@ struct Shortcut {
 fn command(contribution: &Contribution) -> Option<&Command> {
     match &contribution.item {
         DataContribution::Command(command) => Some(command),
-        DataContribution::StatusItem(_) => None,
+        DataContribution::StatusItem(_) | DataContribution::Panel(_) => None,
     }
 }
 
@@ -67,7 +67,7 @@ impl Contributions {
     }
 
     /// The commands of the window first, so that they win.
-    fn all(&self) -> impl Iterator<Item = (Side, &Contribution)> {
+    pub fn all(&self) -> impl Iterator<Item = (Side, &Contribution)> {
         let window = self.window.iter().map(|c| (Side::Window, c));
         window.chain(self.agent.iter().map(|c| (Side::Agent, c)))
     }
@@ -89,7 +89,7 @@ impl Contributions {
     pub fn status_items(&self) -> impl Iterator<Item = (Side, &ContributionId, &StatusItem)> {
         self.all().filter_map(|(side, c)| match &c.item {
             DataContribution::StatusItem(item) => Some((side, &c.id, item)),
-            DataContribution::Command(_) => None,
+            DataContribution::Command(_) | DataContribution::Panel(_) => None,
         })
     }
 

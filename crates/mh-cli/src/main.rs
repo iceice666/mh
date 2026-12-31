@@ -18,7 +18,7 @@ const LAST_WAIT: Duration = Duration::from_secs(1);
 #[command(name = "mh", version, args_conflicts_with_subcommands = true)]
 struct Args {
     /// The profile: a file in the config directory, or one that is built in
-    #[arg(long, default_value = window_profile())]
+    #[arg(long, default_value = "desktop")]
     profile: String,
     /// New sessions have to name their directory, instead of using this one
     #[arg(long)]
@@ -108,17 +108,6 @@ impl From<Auth> for cli_auth::Request {
             Auth::HostId => Self::HostId,
             Auth::Push { .. } => Self::Push,
         }
-    }
-}
-
-// Finder does not pass a profile when opening the separate macOS bundle.
-fn window_profile() -> &'static str {
-    if std::env::current_exe()
-        .is_ok_and(|path| path.file_name().is_some_and(|name| name == "mh-native"))
-    {
-        "native"
-    } else {
-        "desktop"
     }
 }
 

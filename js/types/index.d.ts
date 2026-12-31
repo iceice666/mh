@@ -110,6 +110,7 @@ declare module "mh" {
   export interface UiRegistry {
     addCommand(command: Command): Item<Omit<Command, "run">>;
     addStatusItem(item: StatusItem): Item<Omit<StatusItem, "run">>;
+    addPanel(panel: Panel): Item<Omit<Panel, "run">>;
   }
 
   export interface Command {
@@ -131,7 +132,25 @@ declare module "mh" {
     run?(action: Action): MaybePromise<string | void>;
   }
 
+  export interface Panel {
+    title: string;
+    /** Up to 256 components, from top to bottom. An update replaces the whole list. */
+    children: Component[];
+    /** Required when the panel has buttons. */
+    run?(action: Action): MaybePromise<string | void>;
+  }
+
+  export type Component =
+    | { type: "heading"; text: string }
+    | { type: "text"; text: string }
+    | { type: "divider" }
+    | { type: "button"; label: string; action: { id: string; payload?: Json } };
+
   export interface Action {
+    /** The id of the button action, or "run" for a command or a status item. */
+    id: string;
+    /** The data of the button action, or null when omitted. */
+    payload: Json;
     /** The session that the user looks at. */
     session: string | null;
   }
