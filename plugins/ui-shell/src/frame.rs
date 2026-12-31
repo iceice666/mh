@@ -13,9 +13,7 @@ use gpui_component::kbd::Kbd;
 use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_component::{ActiveTheme as _, TitleBar, h_flex, v_flex};
 use ui_native_api::Badge;
-use ui_native_api::look::{
-    self, IconName, colors, counts, field, icon, icon_button, segment, segments, u,
-};
+use ui_native_api::look::{self, IconName, colors, counts, field, icon, icon_button, u};
 
 use crate::commands;
 use crate::layout::{self, MAX, MIN};
@@ -35,10 +33,25 @@ struct Switch {
     badge: Badge,
 }
 
+/// Narrow windows keep the controls and put their titles in tooltips.
+fn view_icon(name: &str) -> IconName {
+    match name {
+        "review" => IconName::FileDiff,
+        "files" => IconName::Folder,
+        "tasks" => IconName::ListChecks,
+        "terminal" => IconName::Terminal,
+        _ => IconName::PanelRight,
+    }
+}
+
 impl Shell {
     fn switches(&self) -> Vec<Switch> {
         let mut all = Vec::new();
         for slot in [Slot::SidebarRight, Slot::PanelBottom] {
+            // When the right side fits, its tabs and close button do the same job.
+            if slot == Slot::SidebarRight && self.shown[1] {
+                continue;
+            }
             let is_open = self.layout.pane(slot).is_some_and(|pane| pane.open);
             // The start of a new session has nothing but the title. The shortcut opens
             // the panel there too, and then there is a way to close it.
@@ -54,7 +67,7 @@ impl Shell {
             }
             let front = self.front(slot).map(|view| &view.id);
             for view in listed {
-                let is_shown = is_open && front == Some(&view.id);
+                let is_shown = slot == Slot::PanelBottom && is_open && front == Some(&view.id);
                 let (name, title) = (view.info.name.clone(), view.info.title.clone());
                 let pane = layout::title(slot);
                 let label = match (is_shown, views.len()) {
@@ -81,7 +94,7 @@ impl Shell {
     fn bar(&self, window: &Window, cx: &App) -> TitleBar {
         let has_buttons = cfg!(target_os = "macos") && !window.is_fullscreen();
         TitleBar::new()
-            .h(u(40.))
+            .h(u(44.))
             .min_h(px(40.))
             .pl(px(if has_buttons { 82. } else { 12. }))
             .pr(u(12.))
@@ -96,7 +109,7 @@ impl Shell {
         let c = colors(cx);
         let left = Slot::SidebarLeft;
         let side = self.has_place(left).then(|| {
-            let verb = if self.layout.left.open {
+            let verb = if self.layout.left.open && !self.reveal_right {
                 "Hide"
             } else {
                 "Show"
@@ -112,14 +125,10 @@ impl Shell {
             let views = views.filter(|placed| placed.info.at_end == at_end);
             views.map(|placed| placed.view.clone()).collect()
         };
+        let compact = window.viewport_size().width < u(780.).to_pixels(cx.theme().font_size);
         let switches = self.switches();
         let switches = (!switches.is_empty()).then(|| {
             let parts = switches.into_iter().map(|switch| {
-                let shown = h_flex()
-                    .gap(u(5.))
-                    .text_size(u(12.))
-                    .child(switch.title)
-                    .children(switch.badge.lines.map(|(new, old)| counts(new, old, cx)));
                 let name = switch.name.clone();
                 let click = cx.listener(move |shell: &mut Self, _, _, cx| match switch.is_shown {
                     true => shell.toggle(switch.slot, cx),
@@ -131,11 +140,30 @@ impl Shell {
                     }
                 });
                 let id = SharedString::from(format!("switch-{}", switch.name));
-                segment(id, switch.label, switch.is_shown, cx)
-                    .child(shown)
-                    .on_click(click)
+                let button = Button::new(id)
+                    .ghost()
+                    .h(u(28.))
+                    .px(u(7.))
+                    .accessibility_label(switch.label.clone());
+                let button = match switch.is_shown {
+                    true => button.bg(c.tab).text_color(c.accent),
+                    false => button.text_color(c.second),
+                };
+                let shown = h_flex()
+                    .gap(u(6.))
+                    .text_size(u(12.))
+                    .child(icon(view_icon(&switch.name), 15.));
+                match compact {
+                    true => button.tooltip(switch.label).child(shown),
+                    false => button.child(
+                        shown
+                            .child(switch.title)
+                            .children(switch.badge.lines.map(|(new, old)| counts(new, old, cx))),
+                    ),
+                }
+                .on_click(click)
             });
-            segments(cx).children(parts)
+            h_flex().gap(u(3.)).children(parts)
         });
         self.bar(window, cx).child(
             h_flex()
@@ -158,6 +186,9 @@ impl Shell {
         }
         let c = colors(cx);
         let front = self.front(slot).map(|view| &view.id);
+        let available = self.layout.right.size() / cx.theme().font_size.as_f32();
+        let compact = can_close && available < 19.;
+        let lines_fit = can_close && available > 25.;
         let tabs = views.iter().map(|view| {
             let is_front = front == Some(&view.id);
             let (name, title) = (view.info.name.clone(), view.info.title.clone());
@@ -165,6 +196,20 @@ impl Shell {
             let text = match badge.count {
                 0 => title.clone(),
                 count => format!("{title} · {count}"),
+            };
+            let hint = match badge.lines {
+                Some((new, old)) => format!("{text}  +{new} −{old}"),
+                None => text.clone(),
+            };
+            let shown = h_flex().gap(u(6.)).text_size(u(12.));
+            let shown = match compact {
+                true => shown.child(icon(view_icon(&name), 15.)),
+                false => shown.child(text).children(
+                    badge
+                        .lines
+                        .filter(|_| lines_fit)
+                        .map(|(new, old)| counts(new, old, cx)),
+                ),
             };
             let id = SharedString::from(format!("tab-{name}"));
             let show = cx.listener(move |shell: &mut Self, _, _, cx| {
@@ -175,11 +220,15 @@ impl Shell {
                 .role(Role::Tab)
                 .aria_selected(is_front)
                 .accessibility_label(title)
+                .tooltip(hint)
                 .h(u(28.))
-                .px(u(10.))
-                .child(div().text_size(u(13.)).child(text));
+                .px(u(7.))
+                .child(shown);
             let tab = match is_front {
-                true => tab.bg(c.tab).font_weight(FontWeight::SEMIBOLD),
+                true => tab
+                    .bg(c.tab)
+                    .text_color(c.accent)
+                    .font_weight(FontWeight::SEMIBOLD),
                 false => tab.text_color(c.second),
             };
             tab.on_click(show)
@@ -194,11 +243,10 @@ impl Shell {
             .role(Role::TabList)
             .w_full()
             .flex_none()
-            .h(u(40.))
+            .h(u(42.))
             .px(u(8.))
             .gap(u(4.))
-            .border_b_1()
-            .border_color(c.line)
+            .bg(c.panel)
             .children(tabs)
             .child(div().flex_1())
             .children(close);
@@ -223,9 +271,19 @@ impl Shell {
         };
         let width = window.viewport_size().width.as_f32();
         let sides = (wants(Slot::SidebarLeft), wants(Slot::SidebarRight));
-        let (left, right) = self.layout.sides(width, sides.0, sides.1);
         let bottom = wants(Slot::PanelBottom);
-        self.shown = [left, right, bottom];
+        let (mut left, mut right) = self.layout.sides(width, sides.0, sides.1);
+        // An explicit request takes priority until dismissed or until both fit.
+        // If even two columns cannot fit, borrow the centre for the requested tab.
+        self.reveal_right &= sides.1 && !right;
+        let mut centre = Slot::WorkspaceTabs;
+        if self.reveal_right {
+            (left, right) = self.layout.sides(width, false, true);
+            if !right {
+                centre = Slot::SidebarRight;
+            }
+        }
+        self.shown = [left, right || self.reveal_right, bottom];
 
         let limits = px(MIN)..px(MAX);
         let left_views = self.slot(Slot::SidebarLeft).into_iter();
@@ -252,7 +310,7 @@ impl Shell {
                     .visible(left)
                     .child(side.children(left_views)),
             )
-            .child(resizable_panel().child(self.tabbed(Slot::WorkspaceTabs, cx)))
+            .child(resizable_panel().child(self.tabbed(centre, cx)))
             .child(
                 resizable_panel()
                     .size(px(self.layout.right.size()))
@@ -265,7 +323,7 @@ impl Shell {
                 if let (true, Some(size)) = (shell.shown[0], sizes.first()) {
                     shell.layout.left.size = size.as_f32();
                 }
-                if let (true, Some(size)) = (shell.shown[1], sizes.get(2)) {
+                if let (true, Some(size)) = (shell.shown[1] && !shell.reveal_right, sizes.get(2)) {
                     shell.layout.right.size = size.as_f32();
                 }
             }));
@@ -289,7 +347,7 @@ impl Shell {
 
     /// The state of the session on the left. On the right: the items of the plugins, what
     /// the session used, and the way to the commands.
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = colors(cx);
         let of = |at_end: bool| -> Vec<AnyView> {
             let views = self.slot(Slot::Statusbar).into_iter();
@@ -322,28 +380,30 @@ impl Shell {
         }
         let open = cx.listener(|shell: &mut Self, _, window, cx| shell.open_palette(window, cx));
         let keys = commands::keys(commands::COMMANDS).map(|keys| Kbd::format(&keys));
-        let commands = small(Button::new("open-commands"))
-            .accessibility_label("Commands")
-            .child(
-                h_flex()
-                    .gap(u(4.))
-                    .text_size(u(12.))
-                    .child("Commands")
-                    .children(keys),
-            )
-            .on_click(open);
+        let commands = match window.viewport_size().width < u(720.).to_pixels(cx.theme().font_size)
+        {
+            true => icon_button("open-commands", icon(IconName::Command, 14.), "Commands"),
+            false => small(Button::new("open-commands"))
+                .accessibility_label("Commands")
+                .child(
+                    h_flex()
+                        .gap(u(6.))
+                        .text_size(u(12.))
+                        .child("Commands")
+                        .children(keys),
+                ),
+        };
+        let commands = commands.text_color(c.second).on_click(open);
         h_flex()
             .w_full()
             .flex_none()
-            .min_h(u(26.))
-            .px(u(12.))
-            .gap(u(16.))
+            .min_h(u(28.))
+            .px(u(14.))
+            .gap(u(12.))
             .bg(c.panel)
-            .border_t_1()
-            .border_color(c.line)
             .text_size(u(12.))
-            .text_color(c.second)
-            .child(h_flex().flex_1().min_w_0().gap(u(16.)).children(of(false)))
+            .text_color(c.muted)
+            .child(h_flex().flex_1().min_w_0().gap(u(12.)).children(of(false)))
             .children(items)
             .children(of(true))
             .child(commands)
@@ -565,18 +625,16 @@ impl Render for Shell {
         let palette = palette.map(|state| self.palette(&state, cx));
         let content = match &self.settings {
             Some(open) => self.settings(open, window, cx),
-            None => v_flex()
-                .size_full()
-                .child(self.title_bar(window, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(self.body(window, cx)),
-                )
-                .child(self.status_bar(cx))
-                .into_any_element(),
+            None => {
+                // The title bar needs the panes which actually fit in this frame.
+                let body = self.body(window, cx);
+                v_flex()
+                    .size_full()
+                    .child(self.title_bar(window, cx))
+                    .child(div().flex_1().min_h_0().w_full().child(body))
+                    .child(self.status_bar(window, cx))
+                    .into_any_element()
+            }
         };
         let c = colors(cx);
         div()

@@ -6,7 +6,7 @@ use contract_agent::{AgentError, SessionId, SessionListItem, SessionState};
 use contract_ui::UiShell;
 use contract_workspace::{RepoStatus, WorkspaceService};
 use gpui::{Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window, div};
-use gpui_component::button::Button;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::h_flex;
 use tokio::sync::mpsc;
 use ui_native_api::look::{IconName, colors, icon, u};
@@ -118,10 +118,10 @@ impl Render for Branch {
             .children(kind);
         let to = self.shell.clone();
         Button::new("branch")
+            .ghost()
             .h(u(26.))
             .px(u(8.))
-            .bg(c.ground)
-            .border_color(c.line)
+            .text_color(c.soft)
             .accessibility_label(name)
             .child(content)
             .on_click(move |_, _, _| to.reveal(VIEW))

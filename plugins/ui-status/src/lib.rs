@@ -10,14 +10,17 @@ use contract_agent::{AgentError, AgentService, ModelInfo, SessionId, SessionItem
 use contract_remote::{ConnectionsWatch, LinkChanged, LinkState, LinkWatch};
 use contract_ui::{ModelChoice, Slot, UiShell};
 use gpui::{
-    AsyncApp, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, div,
+    Anchor, AppContext as _, AsyncApp, Context, Div, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, WeakEntity, Window, div,
 };
-use gpui_component::h_flex;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::popover::Popover;
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{h_flex, v_flex};
 use mh_core::{Manifest, Plugin, async_trait};
 use tokio::sync::{mpsc, oneshot, watch};
-use ui_native_api::look::{colors, dot, u};
+use ui_native_api::look::{IconName, colors, dot, icon, u};
 use ui_native_api::{Followed, ViewFactory, ViewHost, ViewInfo, follow, on_runtime};
 
 use crate::servers::Servers;
@@ -168,8 +171,7 @@ impl StatusBar {
         }
     }
 
-    /// The model and what the session has used, from left to right. A new session has
-    /// only the model.
+    /// A new session has only the model.
     fn used(&self) -> Vec<String> {
         match self.is_new {
             true => self.next.iter().cloned().collect(),
@@ -238,16 +240,26 @@ impl Render for StatusBar {
                 Some((status::link(link), color))
             }
             None if self.is_remote => None,
-            None => Some(("Connected \u{b7} local agent".to_string(), c.green)),
+            None => Some(("Connected".to_string(), c.green)),
         };
         let link = link.map(|(text, color)| {
             // The reason of a lost connection can be long.
-            let text = part("link", text).min_w_0().truncate();
+            let text = part("link", text.clone())
+                .min_w_0()
+                .truncate()
+                .tooltip(move |_, cx| cx.new(|_| Tooltip::new(text.clone())).into());
             let dot = dot(7., color);
             h_flex().min_w_0().gap(u(6.)).child(dot).child(text)
         });
         let doing = self.status.doing(now());
-        let doing = doing.map(|text| part("doing", text).flex_none());
+        let doing = doing.map(|text| {
+            let color = if self.status.waits() {
+                c.amber_text
+            } else {
+                c.accent
+            };
+            part("doing", text).text_color(color).flex_none()
+        });
         h_flex()
             .min_w_0()
             .gap(u(16.))
@@ -256,8 +268,7 @@ impl Render for StatusBar {
     }
 }
 
-/// The right end of the bar: the model, and what the session has used. It stands behind
-/// the items of the other plugins.
+/// The session total and a way to see all the numbers, even without the conversation.
 struct Used {
     /// Weak, so that each of the two views can go away before the other one.
     of: Option<WeakEntity<StatusBar>>,
@@ -278,10 +289,46 @@ impl Used {
 
 impl Render for Used {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bar = self.of.as_ref().and_then(WeakEntity::upgrade);
-        let parts = bar.map(|bar| bar.read(cx).used());
-        let parts = parts.unwrap_or_default().into_iter().enumerate();
-        let parts = parts.map(|(at, text)| part(format!("used-{at}"), text));
-        h_flex().flex_none().gap(u(16.)).children(parts)
+        let Some(bar) = self.of.as_ref().and_then(WeakEntity::upgrade) else {
+            return div().into_any_element();
+        };
+        let bar = bar.read(cx);
+        let parts = bar.used();
+        if parts.is_empty() {
+            return div().into_any_element();
+        }
+        let (symbol, label) = match bar.is_new {
+            true => (IconName::Bot, "Model".to_string()),
+            false => (
+                IconName::ChartNoAxesColumn,
+                bar.status.cost().unwrap_or_else(|| "Usage".into()),
+            ),
+        };
+        let summary = format!("Session usage, {}", parts.join(", "));
+        let trigger = Button::new("session-usage")
+            .ghost()
+            .h(u(22.))
+            .px(u(4.))
+            .text_color(colors(cx).second)
+            .accessibility_label(summary.clone())
+            .tooltip(summary)
+            .child(
+                h_flex()
+                    .gap(u(5.))
+                    .text_size(u(12.))
+                    .child(icon(symbol, 14.))
+                    .child(label),
+            );
+        Popover::new("usage")
+            .anchor(Anchor::BottomRight)
+            .trigger(trigger)
+            .content(move |_, _, _| {
+                let lines = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(at, text)| part(format!("used-{at}"), text.clone()));
+                v_flex().gap(u(5.)).text_size(u(13.)).children(lines)
+            })
+            .into_any_element()
     }
 }

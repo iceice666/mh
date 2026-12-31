@@ -67,11 +67,11 @@ impl Conversation {
                     }
                 }
                 Change::Work(group) => {
-                    let seconds = self.transcript.works()[group].seconds;
+                    let summary = self.transcript.summary(group);
                     if let Some(row) = self.summaries.get(group) {
-                        row.update(cx, |row, cx| row.set(Entry::Work(seconds), cx));
+                        row.update(cx, |row, cx| row.set(Entry::Work(summary), cx));
                     } else {
-                        let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
+                        let row = cx.new(|cx| Row::new(Entry::Work(summary), None, cx));
                         self.summaries.push(row);
                     }
                     let items = self.transcript.layout(|_| false);

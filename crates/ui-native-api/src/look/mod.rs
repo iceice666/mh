@@ -1,5 +1,5 @@
 //! How the window looks: the colours, the sizes and the small parts that the views
-//! share. The pictures in `plans/mockups/` are the source.
+//! share.
 //!
 //! A view takes its colours from [`colors`] and its lengths from [`u`], so that the
 //! theme and the text size of the user reach all of it.
@@ -8,7 +8,7 @@ mod colors;
 mod parts;
 pub mod settings;
 
-use gpui::{App, Rems, px, rems};
+use gpui::{App, Div, FontWeight, Global, Rems, Styled as _, div, px, rems};
 use gpui_component::{Theme, ThemeRegistry};
 pub use gpui_kit_assets::IconName;
 
@@ -31,10 +31,28 @@ pub fn u(px: f32) -> Rems {
     rems(px / TEXT_SIZE)
 }
 
+struct HeadingFont(Option<&'static str>);
+impl Global for HeadingFont {}
+
+/// Conversation titles use an installed serif face. If the machine has none of
+/// these, keep the UI font and distinguish the title by weight instead.
+pub fn headline(size: f32, cx: &App) -> Div {
+    let title = div().text_size(u(size)).line_height(u(size * 1.3));
+    match cx.global::<HeadingFont>().0 {
+        Some(name) => title.font_family(name).font_weight(FontWeight::NORMAL),
+        None => title.font_weight(FontWeight::SEMIBOLD),
+    }
+}
+
 /// Prepares the component library, with the themes of mh. The application calls this
 /// once, before its first window.
 pub(crate) fn install(cx: &mut App) {
     gpui_component::init(cx);
+    let fonts = cx.text_system().all_font_names();
+    let heading = ["Georgia", "Noto Serif", "Liberation Serif", "DejaVu Serif"]
+        .into_iter()
+        .find(|face| fonts.iter().any(|name| name == face));
+    cx.set_global(HeadingFont(heading));
     let registry = ThemeRegistry::global_mut(cx);
     let read = registry.load_themes_from_str(THEMES);
     read.expect("themes.json has themes");
@@ -60,7 +78,7 @@ pub fn set_text_size(size: Option<f32>, cx: &mut App) {
 
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
-    use gpui::{Hsla, TestAppContext};
+    use gpui::TestAppContext;
     use gpui_component::{ActiveTheme as _, ThemeMode};
 
     use super::*;
@@ -74,7 +92,9 @@ mod tests {
                 let (c, theme) = (colors(cx), cx.theme());
                 assert_eq!(theme.font_size.as_f32(), TEXT_SIZE);
                 assert_eq!(theme.mono_font_size.as_f32(), CODE_SIZE);
-                let same: [(&str, Hsla, Hsla); 9] = [
+                let same = [
+                    ("primary", theme.primary, c.accent),
+                    ("primary foreground", theme.primary_foreground, c.ground),
                     ("background", theme.background, c.ground),
                     ("foreground", theme.foreground, c.text),
                     ("muted_foreground", theme.muted_foreground, c.muted),

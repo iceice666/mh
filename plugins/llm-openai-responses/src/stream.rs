@@ -164,8 +164,7 @@ impl Reader {
         if previous.is_some_and(|(last, text)| *last == status && *text == query) {
             return;
         }
-        self.searches
-            .insert(id.clone(), (status.clone(), query.clone()));
+        self.searches.insert(id.clone(), (status, query.clone()));
         sink.send(LlmEvent::WebSearch { id, status, query });
     }
 }

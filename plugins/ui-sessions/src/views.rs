@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use contract_agent::{
-    AgentError, AgentService, MAX_HITS, SearchCursor, SearchHit, SessionId, SessionInfo,
+    AgentError, AgentService, MAX_HITS, Outcome, SearchCursor, SearchHit, SessionId, SessionInfo,
     SessionListItem, Speaker, Timestamp,
 };
 use contract_remote::{ConnectionName, Connections};
@@ -25,7 +25,7 @@ use gpui_component::{Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_vi
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use ui_native_api::look::{
-    self, Busy, IconName, button, colors, dot, field, icon, icon_button, pill, settings,
+    self, Busy, IconName, button, colors, dot, field, icon, icon_button, segment, settings,
     short_path, shortcut, u,
 };
 use ui_native_api::{Followed, on_runtime};
@@ -41,11 +41,11 @@ const STATE: &str = "sessions";
 /// The heights of the rows, in the pixels of the pictures. The list needs them before
 /// it draws a row.
 const GROUP: f32 = 27.0;
-const SESSION: f32 = 33.0;
+const SESSION: f32 = 48.0;
 /// A session below another one.
 const CHILD: f32 = 29.0;
 /// Above a directory, and above the way to the archived sessions.
-const GAP: f32 = 14.0;
+const GAP: f32 = 16.0;
 
 /// What the list keeps between two starts of the window.
 #[derive(Default, Serialize, Deserialize)]
@@ -675,9 +675,10 @@ impl Sessions {
             .child(icon(arrow, 12.))
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
                     .max_w(u(140.))
                     .truncate()
+                    .text_color(c.second)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.clone()),
             )
@@ -689,6 +690,7 @@ impl Sessions {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis_start()
+                    .text_size(u(11.))
                     .text_right()
                     .child(about),
             );
@@ -787,71 +789,104 @@ impl Sessions {
             Some(mark) => format!("{name}, {mark}"),
             None => name,
         };
-        let sign = match mark {
-            Mark::NeedsYou => dot(8., c.amber).into_any_element(),
-            Mark::Unread => dot(8., c.blue).into_any_element(),
-            Mark::Running => Busy::new(("running", at), 10.).into_any_element(),
-            Mark::Failed => icon(IconName::X, 10.).text_color(c.red).into_any_element(),
-            Mark::None => div().into_any_element(),
-        };
+        let is_picked = self.current.as_ref() == Some(&info.id);
         let weight = match mark {
-            Mark::NeedsYou => FontWeight::MEDIUM,
             Mark::Unread => FontWeight::SEMIBOLD,
+            _ if is_picked || mark == Mark::NeedsYou => FontWeight::MEDIUM,
             _ => FontWeight::NORMAL,
         };
-        let small = |text: String| div().flex_none().text_size(u(11.)).child(text);
         let is_child = depth > 0;
-        let end = match mark {
-            Mark::NeedsYou => small(self.list.wants(info).to_string())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c.amber_text),
-            Mark::Failed => small("Failed".to_string()).text_color(c.red),
-            // The session above says how old it is.
-            _ if is_child => div(),
-            _ => small(list::ago(info.active_at, now())).text_color(c.muted),
-        };
         // Which agent works there is not clear from the task.
         let shown = match is_child {
             true => format!("{} \u{b7} {title}", info.agent),
             false => title.clone(),
         };
-        let group = SharedString::from(format!("session-{at}"));
-        let content = h_flex()
+        let heading = div()
             .w_full()
             .min_w_0()
-            .gap(u(7.))
+            .truncate()
+            .text_color(if is_picked {
+                c.accent
+            } else if is_child {
+                c.soft
+            } else {
+                c.text
+            })
             .text_size(u(if is_child { 12. } else { 13. }))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .ml(u(-1.))
-                    .size(u(10.))
-                    .justify_center()
-                    .child(sign),
-            )
-            .child(
-                div()
-                    .flex_1()
+            .line_height(u(18.))
+            .font_weight(weight)
+            .child(shown);
+        let status = h_flex().flex_none().gap(u(5.)).text_size(u(11.));
+        let status = match mark {
+            Mark::NeedsYou => status
+                .text_color(c.amber_text)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(dot(6., c.amber))
+                .child(self.list.wants(info)),
+            Mark::Running => status
+                .text_color(c.accent)
+                .child(Busy::new(("running", at), 10.).color(c.accent))
+                .child("Running"),
+            Mark::Failed => status
+                .text_color(c.red)
+                .child(icon(IconName::X, 11.))
+                .child("Failed"),
+            Mark::Unread => status
+                .text_color(c.blue_text)
+                .child(dot(6., c.blue))
+                .child("Unread"),
+            Mark::None if is_child => status,
+            Mark::None => status.child(match info.outcome {
+                Some(Outcome::Completed) => "Completed",
+                Some(Outcome::Cancelled) => "Cancelled",
+                Some(Outcome::Failed) => "Failed",
+                None => "Idle",
+            }),
+        };
+        let content = match is_child {
+            true => h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(u(6.))
+                .child(heading.flex_1())
+                .children(tree.map(|_| icon(IconName::GitBranch, 11.).text_color(c.muted)))
+                .child(status),
+            false => {
+                let details = h_flex()
+                    .w_full()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(weight)
-                    .child(shown),
-            )
-            .children(tree.map(|_| icon(IconName::GitBranch, 11.).text_color(c.muted)))
-            // The button for the menu takes the place of it.
-            .child(end.group_hover(group.clone(), |style| style.opacity(0.)));
+                    .gap(u(6.))
+                    .text_size(u(11.))
+                    .line_height(u(15.))
+                    .text_color(c.second)
+                    .child(status)
+                    .child(format!("\u{b7} {}", list::ago(info.active_at, now())))
+                    .children(tree.map(|tree| {
+                        h_flex()
+                            .min_w_0()
+                            .gap(u(3.))
+                            .child(icon(IconName::GitBranch, 11.))
+                            .child(div().min_w_0().truncate().child(tree))
+                    }));
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(u(1.))
+                    .child(heading)
+                    .child(details)
+            }
+        };
+        let group = SharedString::from(format!("session-{at}"));
+        // Make room for the menu without covering a status or a long title.
+        let content = content.group_hover(group.clone(), |style| style.pr(u(20.)));
         let id = info.id.clone();
         let show = cx.listener(move |this: &mut Self, _, _, _| {
             this.calls.shell.show_session(Some(id.clone()));
         });
-        let is_picked = self.current.as_ref() == Some(&info.id);
         let row = look::row(("session", at), name, is_picked, content);
         let row = match is_child {
-            true => row
-                .h(u(28.))
-                .pl(u(12. + 14. * depth as f32))
-                .text_color(c.soft),
-            false => row.h(u(32.)),
+            true => row.h(u(CHILD - 1.)).pl(u(12. + 14. * depth as f32)),
+            false => row.h(u(SESSION - 2.)).px(u(11.)),
         };
         let more = icon_button(
             ("more", at),
@@ -1017,14 +1052,17 @@ impl Sessions {
                 this.refresh(cx);
             });
             let text = match self.list.count(filter) {
-                count if count > 0 && filter != Filter::All => format!("{text} \u{b7} {count}"),
+                count if count > 0 && filter != Filter::All => format!("{text}  {count}"),
                 _ => text.to_string(),
             };
             let is_chosen = self.filter == filter;
-            pill(("filter", at), label, text, is_chosen, cx).on_click(choose)
+            segment(("filter", at), label, is_chosen, cx)
+                .px(u(7.))
+                .child(div().text_size(u(12.)).child(text))
+                .on_click(choose)
         });
         let buttons: Vec<_> = buttons.collect();
-        h_flex().flex_wrap().gap(u(4.)).children(buttons)
+        h_flex().flex_wrap().gap(u(2.)).children(buttons)
     }
 
     /// The button for a new session, the search and the filters.
@@ -1036,28 +1074,20 @@ impl Sessions {
             let hint = div().flex_none().text_size(u(11.)).text_color(c.muted);
             Some(hint.font_weight(FontWeight::NORMAL).child(keys))
         };
-        // The screen shows a new session.
         let is_new = self.current.is_none();
-        let (edge, weight) = match is_new {
-            true => (c.text, FontWeight::SEMIBOLD),
-            false => (c.edge, FontWeight::MEDIUM),
-        };
         let content = h_flex()
             .w_full()
+            .min_w_0()
             .gap(u(8.))
-            .text_size(u(13.))
-            .font_weight(weight)
-            .child(icon(IconName::Plus, 14.))
-            .child(div().flex_1().child("New session"))
+            .text_size(u(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(icon(IconName::Plus, 15.).text_color(c.accent))
+            .child(div().flex_1().min_w_0().truncate().child("New session"))
             .children(hint(NEW.0, NEW.1));
         let new = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.show_session(None));
-        let new = Button::new("new")
-            .w_full()
-            .h(u(32.))
+        let new = look::row("new", "New session", is_new, content)
+            .h(u(34.))
             .px(u(10.))
-            .border_color(edge)
-            .accessibility_label("New session")
-            .child(content)
             .on_click(new);
         let is_empty = self.search.read(cx).value().is_empty();
         let search = Input::new(&self.search)
@@ -1067,18 +1097,18 @@ impl Sessions {
             .aria_label("Search the sessions");
         let search = h_flex()
             .w_full()
-            .h(u(30.))
+            .h(u(32.))
             .px(u(10.))
             .gap(u(8.))
             .rounded(u(6.))
-            .bg(c.field)
+            .bg(c.ground)
             .child(icon(IconName::Search, 14.).text_color(c.muted))
             .child(div().flex_1().min_w_0().mx(u(-8.)).child(search))
             .children(hint(SEARCH.0, SEARCH.1).filter(|_| is_empty));
         v_flex()
             .flex_none()
-            .p(u(12.))
-            .gap(u(8.))
+            .p(u(10.))
+            .gap(u(7.))
             .child(new)
             .child(search)
             .child(self.filters(cx))

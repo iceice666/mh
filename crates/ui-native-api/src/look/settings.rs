@@ -22,12 +22,9 @@ pub fn page(
 ) -> Stateful<Div> {
     let c = colors(cx);
     let (title, about) = (title.into(), about.into());
-    let heading = div()
+    let heading = super::headline(28., cx)
         .flex_1()
         .min_w_0()
-        .text_size(u(22.))
-        .line_height(u(29.))
-        .font_weight(FontWeight::SEMIBOLD)
         .child(title.clone());
     let machine = (!machine.is_empty()).then(|| {
         let text = SharedString::from(format!("On {machine}"));

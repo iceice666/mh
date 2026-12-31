@@ -437,10 +437,10 @@ impl Chat {
         self.load_models(cx);
         self.load_home(cx);
         let (lines, hint) = match session.is_some() {
-            true => (2, "Reply \u{2014} @ adds a file, / runs a command"),
+            true => (1, "Reply…   @ files   / commands"),
             false => (
                 4,
-                "Describe the task \u{2014} @ adds a file, / runs a command, drop pictures anywhere",
+                "Describe the task or drop pictures here…   @ files   / commands",
             ),
         };
         self.input.update(cx, |input, cx| {
@@ -1060,11 +1060,11 @@ impl Chat {
                 at
             }
             Change::Work(group) => {
-                let seconds = self.transcript.works()[group].seconds;
+                let summary = self.transcript.summary(group);
                 if let Some(row) = self.summaries.get(group) {
-                    row.update(cx, |row, cx| row.set(Entry::Work(seconds), cx));
+                    row.update(cx, |row, cx| row.set(Entry::Work(summary), cx));
                 } else {
-                    let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
+                    let row = cx.new(|cx| Row::new(Entry::Work(summary), None, cx));
                     cx.subscribe_in(&row, window, Self::on_row).detach();
                     self.summaries.push(row);
                 }
@@ -1572,8 +1572,8 @@ impl Chat {
         let is_running = self.transcript.turn.is_some();
         let hint = match (is_running, self.prefs.general.enter_while_busy) {
             (false, _) => "Enter sends",
-            (true, WhileBusy::Queue) => "Enter queues while the agent works",
-            (true, WhileBusy::Steer) => "Enter steers while the agent works",
+            (true, WhileBusy::Queue) => "Enter queues",
+            (true, WhileBusy::Steer) => "Enter steers",
         };
         h_flex()
             .w_full()
@@ -1584,8 +1584,9 @@ impl Chat {
             .child(h_flex().flex_1().min_w_0().children(place))
             .child(
                 div()
-                    .flex_none()
-                    .child(format!("{hint} \u{b7} Shift+Enter for a new line")),
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{hint}  ·  Shift+Enter for a new line")),
             )
             .into_any_element()
     }
@@ -1848,7 +1849,7 @@ impl Chat {
         let part = window.filter(|window| *window > 0);
         let part = part.map(|window| (used as f32 / window as f32 * 100.0).min(100.0));
         let ring = part.map(|part| {
-            let ring = ProgressCircle::new("ring").value(part).color(c.text);
+            let ring = ProgressCircle::new("ring").value(part).color(c.accent);
             ring.with_size(u(16.).to_pixels(cx.theme().font_size))
         });
         let shown = part.map_or(tokens(used), |part| format!("{part:.0}%"));
@@ -1918,12 +1919,10 @@ impl Chat {
                 .px(u(10.))
                 .py(u(6.))
                 .gap(u(8.))
-                .border_1()
-                .border_dashed()
-                .border_color(c.heavy_edge)
+                .bg(c.bubble)
                 .rounded(u(8.))
                 .text_size(u(12.))
-                .child(div().flex_none().text_color(c.muted).child(kind))
+                .child(div().flex_none().text_color(c.accent).child(kind))
                 .child(line.flex_1().min_w_0().truncate().child(text.clone()))
                 .child(switch.on_click(act(|other| Some(After::Resend(other)))))
                 .child(edit.on_click(act(|_| Some(After::Edit))))
@@ -1997,7 +1996,7 @@ impl Chat {
         });
         let text = Textarea::new(&self.input)
             .appearance(false)
-            .text_size(u(14.))
+            .text_size(u(15.))
             .aria_label("Message")
             .on_paste(on_paste);
         // The input passes Enter on after it told about it, and then it would also
@@ -2042,9 +2041,8 @@ impl Chat {
             .gap(u(6.))
             .rounded(u(12.))
             .border_1()
-            .border_color(if has_keys { c.faint } else { c.heavy_edge })
+            .border_color(if has_keys { c.accent } else { c.heavy_edge })
             .bg(c.ground)
-            .shadow_xs()
             .children(self.picture_chips(cx))
             .child(text)
             .child(settings)
@@ -2080,13 +2078,11 @@ impl Chat {
     /// session works.
     fn start_screen(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let question = "What should the agent work on?";
-        let title = div()
+        let title = look::headline(32., cx)
             .id("question")
             .role(Role::Heading)
             .aria_label(question)
-            .text_size(u(22.))
-            .line_height(u(29.))
-            .font_weight(FontWeight::SEMIBOLD)
+            .mb(u(6.))
             .child(question);
         let chips = h_flex()
             .flex_wrap()
@@ -2264,7 +2260,7 @@ impl Render for Chat {
         let none = px(0.);
         let list = list
             .with_row_style(StyleRefinement::default().px(none).pb(none))
-            .with_list_style(StyleRefinement::default().pt(u(20.)).pb(none));
+            .with_list_style(StyleRefinement::default().pt(u(30.)).pb(none));
         let below = v_flex()
             .w_full()
             .max_w(u(776.))

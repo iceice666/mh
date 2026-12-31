@@ -99,7 +99,7 @@ impl Status {
     }
 
     /// A request or a question waits for the user.
-    fn waits(&self) -> bool {
+    pub fn waits(&self) -> bool {
         !self.asking.is_empty() || !self.asked.is_empty()
     }
 
@@ -119,7 +119,7 @@ impl Status {
         })
     }
 
-    /// The model and what the session has used so far, from left to right.
+    /// The full model name, context and price in the usage details.
     pub fn used(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(model) = &self.model {
@@ -136,16 +136,22 @@ impl Status {
                 _ => format!("Context {used}"),
             });
         }
-        // Without a price there is nothing true to say.
-        if self.has_turns
-            && let Some(cost) = self.total.cost
-        {
-            parts.push(match cost.usd < 0.01 {
-                true => format!("${:.3} this session", cost.usd),
-                false => format!("${:.2} this session", cost.usd),
-            });
+        if let Some(price) = self.cost() {
+            parts.push(format!("{price} this session"));
         }
         parts
+    }
+
+    /// The session total is known only when every turn has a price.
+    pub fn cost(&self) -> Option<String> {
+        if !self.has_turns {
+            return None;
+        }
+        let cost = self.total.cost?;
+        Some(match cost.usd < 0.01 {
+            true => format!("${:.3}", cost.usd),
+            false => format!("${:.2}", cost.usd),
+        })
     }
 }
 

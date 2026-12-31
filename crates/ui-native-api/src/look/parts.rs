@@ -34,7 +34,7 @@ pub fn icon_button(
         .child(icon)
 }
 
-/// A button with a text and a border. `primary()` makes it black, and `ghost()` takes
+/// A button with a text and a border. `primary()` uses the accent, and `ghost()` takes
 /// the border away.
 pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Button {
     Button::new(id).label(text).small().h(u(28.)).px(u(10.))
@@ -105,7 +105,7 @@ pub fn segment(
     match is_chosen {
         true => button
             .bg(c.knob)
-            .text_color(c.text)
+            .text_color(c.accent)
             .font_weight(FontWeight::MEDIUM),
         false => button.text_color(c.second),
     }
@@ -163,8 +163,8 @@ pub fn tick(is_on: bool, cx: &App) -> Div {
         .border_1();
     match is_on {
         true => place
-            .border_color(c.text)
-            .bg(c.text)
+            .border_color(c.accent)
+            .bg(c.accent)
             .child(icon(IconName::Check, 10.).text_color(c.ground)),
         false => place.border_color(c.muted).bg(c.ground),
     }
@@ -181,7 +181,7 @@ pub fn radio(is_on: bool, cx: &App) -> Div {
         .border_1()
         .bg(c.ground);
     match is_on {
-        true => place.border_color(c.text).child(dot(7., c.text)),
+        true => place.border_color(c.accent).child(dot(7., c.accent)),
         false => place.border_color(c.muted),
     }
 }

@@ -20,19 +20,17 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::text::{TextView, TextViewState};
 use gpui_component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use ui_native_api::look::{
-    Busy, IconName, button, card, card_head, colors, counts, field, icon, icon_button, radio, tick,
+    Busy, IconName, button, card, colors, counts, field, headline, icon, icon_button, radio, tick,
     u,
 };
 
 use crate::transcript::{
-    self, Entry, Footer, Kind, Sign, StepState, Tool, ToolState, clock, diff_lines, duration,
-    last_lines, looked_title, thought_title, tokens, took, worked_title,
+    self, Entry, Footer, Kind, Sign, StepState, Tool, ToolState, WorkSummary, clock, diff_lines,
+    duration, last_lines, looked_title, thought_title, tokens, took,
 };
 
 /// The most lines of a change that a row shows.
 const MAX_DIFF: usize = 400;
-/// A change with more lines than this is closed until the user opens it.
-const SHORT_DIFF: usize = 14;
 /// How many lines of its output a command shows while it runs, and after it failed.
 const TAIL: usize = 8;
 
@@ -155,7 +153,27 @@ fn search_label(status: SearchStatus, query: Option<&str>) -> String {
     }
 }
 
-/// The icon at the start of a card: whether the call runs, or how it ended.
+/// Each tool or thought puts its icon on the line that joins the steps of the work.
+fn marker(content: impl IntoElement, cx: &App) -> Div {
+    h_flex()
+        .flex_none()
+        .w(u(14.))
+        .h(u(20.))
+        .justify_center()
+        .bg(colors(cx).ground)
+        .child(content)
+}
+
+fn tool_head() -> Div {
+    h_flex().w_full().min_w_0().min_h(u(26.)).gap(u(8.))
+}
+
+/// A tool has one line on the timeline, with room below it for the details.
+fn activity() -> Div {
+    v_flex().w_full().min_w_0().gap(u(3.))
+}
+
+/// Whether the call runs, or how it ended.
 fn sign(state: &ToolState, cx: &App) -> AnyElement {
     let c = colors(cx);
     match state {
@@ -200,13 +218,7 @@ fn block(id: &'static str, text: &str, cx: &App) -> Stateful<Div> {
 /// The box around what a request wants to do.
 fn inner_box(cx: &App) -> Div {
     let c = colors(cx);
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .rounded(u(6.))
-        .border_1()
-        .border_color(c.line)
-        .bg(c.ground)
+    v_flex().w_full().min_w_0().rounded(u(6.)).bg(c.ground)
 }
 
 impl Row {
@@ -440,7 +452,7 @@ impl Row {
             .child(SharedString::from(ask.text.clone()));
         // The reply is there, or on its way: nothing is left to choose.
         if let Some(reply) = reply {
-            return card(cx)
+            return activity()
                 .px(u(12.))
                 .py(u(10.))
                 .gap(u(2.))
@@ -554,10 +566,10 @@ impl Row {
                     .disabled(is_sent)
                     .on_click(skip),
             );
-        card(cx)
-            .p(u(12.))
+        activity()
+            .rounded(u(10.))
+            .p(u(14.))
             .gap(u(8.))
-            .border_color(c.blue)
             .bg(c.blue_ground)
             .child(text)
             .children(options)
@@ -596,7 +608,7 @@ impl Row {
             text.inline_code_style(inline_code(cx))
         });
         if let Some(reply) = reply {
-            return card(cx)
+            return activity()
                 .p(u(12.))
                 .gap(u(8.))
                 .child(head)
@@ -618,10 +630,10 @@ impl Row {
         let buttons: Vec<_> = buttons.collect();
         let own = self.words("Or say what to change", window, cx);
         let about = "Plan mode \u{b7} nothing was changed";
-        card(cx)
-            .p(u(12.))
+        activity()
+            .rounded(u(10.))
+            .p(u(14.))
             .gap(u(10.))
-            .border_color(c.blue)
             .bg(c.blue_ground)
             .child(head.child(end(about, cx).text_color(c.blue_text)))
             .children(plan)
@@ -864,10 +876,10 @@ impl Row {
         let note = field(&note, 30.)
             .bg(c.ground)
             .aria_label("What to do in place of this");
-        card(cx)
-            .p(u(12.))
-            .gap(u(10.))
-            .border_color(c.amber)
+        activity()
+            .rounded(u(10.))
+            .p(u(14.))
+            .gap(u(12.))
             .bg(c.amber_ground)
             .child(head)
             .children(from)
@@ -941,11 +953,11 @@ impl Row {
         let shows_all = self.shows_all(false);
         // A command that runs or failed shows the end of what it printed.
         let is_open = is_running || shows_all || (is_failed && !output.is_empty());
-        let head = card_head(is_open, cx)
+        let head = tool_head()
             .id("head")
             .cursor_pointer()
             .on_click(self.toggle(shows_all, cx))
-            .child(sign(&tool.state, cx))
+            .child(marker(sign(&tool.state, cx), cx))
             .child(name(tool.name.clone()));
         let head = match is_running {
             true => {
@@ -968,21 +980,21 @@ impl Row {
             }
         };
         if !is_open {
-            return card(cx).child(head).into_any_element();
+            return head.into_any_element();
         }
         let (tail, lines) = last_lines(output, TAIL);
         let shown = if shows_all { output } else { &tail };
         // The first line is in the head already when the command has ended.
         let has_more = is_running || command.lines().count() > 1;
         let whole = (has_more && (is_running || shows_all)).then(|| {
-            let whole = block("command", &command, cx);
+            let whole = block("command", &command, cx).pl(u(22.));
             match shown.is_empty() {
                 true => whole,
                 false => whole.border_b_1().border_color(c.line),
             }
         });
         let printed = (!shown.is_empty()).then(|| {
-            let printed = block("output", shown, cx).text_color(c.soft);
+            let printed = block("output", shown, cx).pl(u(22.)).text_color(c.soft);
             match is_running {
                 true => printed.bg(c.panel).rounded_b(u(7.)),
                 false => printed,
@@ -1009,7 +1021,7 @@ impl Row {
                 .on_click(self.toggle(shows_all, cx))
                 .child(text)
         });
-        card(cx)
+        activity()
             .child(head)
             .children(whole)
             .children(printed)
@@ -1017,12 +1029,11 @@ impl Row {
             .into_any_element()
     }
 
-    /// A change of a file. A short one is open.
+    /// A change of a file. Only an approval shows it before the user opens it.
     fn edit(&self, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let is_failed = tool.state == ToolState::Failed;
-        let is_short = !self.diff.is_empty() && self.diff.len() <= SHORT_DIFF;
-        let is_open = !self.diff.is_empty() && self.shows_all(is_short && !is_failed);
+        let is_open = !self.diff.is_empty() && self.shows_all(false);
         let (verb, about) = match (tool.name.as_str(), &tool.state) {
             ("write_file", ToolState::Running) => ("Writes", IconName::FilePlus),
             (_, ToolState::Running) => ("Edits", IconName::Pencil),
@@ -1036,11 +1047,11 @@ impl Row {
         let of = |sign: Sign| self.diff.iter().filter(|(of, _)| *of == sign).count();
         let (added, removed) = (of(Sign::Added), of(Sign::Removed));
         let path = tool.text("path").unwrap_or_default();
-        let head = card_head(is_open, cx)
+        let head = tool_head()
             .id("head")
             .cursor_pointer()
             .on_click(self.toggle(is_open, cx))
-            .child(start)
+            .child(marker(start, cx))
             .child(name(if is_failed { "Not changed" } else { verb }))
             .child(code(cx).flex_1().min_w_0().truncate().child(path))
             .child(counts(added, removed, cx).text_size(u(12.)).gap(u(8.)))
@@ -1050,9 +1061,9 @@ impl Row {
             let line = div().w_full().px(u(12.)).pb(u(8.)).text_size(u(12.));
             line.text_color(c.red).child(first)
         });
-        card(cx)
+        activity()
             .child(head)
-            .children(is_open.then(|| self.diff(cx).rounded_b(u(7.))))
+            .children(is_open.then(|| self.diff(cx).rounded(u(6.))))
             .children(why)
             .into_any_element()
     }
@@ -1071,8 +1082,8 @@ impl Row {
         };
         let query = query.unwrap_or_default();
         let is_open = !query.is_empty() && self.shows_all(false);
-        let head = card_head(is_open, cx)
-            .child(sign(&state, cx))
+        let head = tool_head()
+            .child(marker(sign(&state, cx), cx))
             .child(name("web_search"))
             .child(
                 code(cx)
@@ -1090,15 +1101,15 @@ impl Row {
                 }
             }));
         if query.is_empty() {
-            return card(cx).child(head).into_any_element();
+            return head.into_any_element();
         }
         let head = head
             .id("head")
             .cursor_pointer()
             .on_click(self.toggle(is_open, cx));
-        card(cx)
+        activity()
             .child(head)
-            .children(is_open.then(|| block("query", query, cx)))
+            .children(is_open.then(|| block("query", query, cx).pl(u(22.))))
             .into_any_element()
     }
 
@@ -1117,11 +1128,11 @@ impl Row {
             _ => tool.state_text().to_string(),
         };
         let time = end(time, cx).text_color(if is_failed { c.red } else { c.second });
-        let head = card_head(is_open, cx)
+        let head = tool_head()
             .id("head")
             .cursor_pointer()
             .on_click(self.toggle(is_open, cx))
-            .child(sign(&tool.state, cx))
+            .child(marker(sign(&tool.state, cx), cx))
             .child(name(tool.name.clone()))
             .child(
                 code(cx)
@@ -1139,19 +1150,21 @@ impl Row {
                 let line = div().w_full().px(u(12.)).pb(u(8.)).truncate();
                 line.text_size(u(12.)).text_color(c.red).child(first)
             });
-            return card(cx).child(head).children(why).into_any_element();
+            return activity().child(head).children(why).into_any_element();
         }
         let asked = match tool.kind() {
             Kind::Script => tool.text("code").unwrap_or_default(),
             _ => tool.arguments.clone(),
         };
         let result = (!tool.output.is_empty()).then(|| {
-            let result = block("output", &tool.output, cx).text_color(c.soft);
+            let result = block("output", &tool.output, cx)
+                .pl(u(22.))
+                .text_color(c.soft);
             result.border_t_1().border_color(c.line)
         });
-        card(cx)
+        activity()
             .child(head)
-            .child(block("arguments", &asked, cx))
+            .child(block("arguments", &asked, cx).pl(u(22.)))
             .children(result)
             .into_any_element()
     }
@@ -1170,47 +1183,66 @@ impl Row {
             (false, true) => icon(IconName::ChevronDown, 13.).into_any_element(),
             (false, false) => icon(IconName::ChevronRight, 13.).into_any_element(),
         };
-        h_flex()
+        tool_head()
             .id("head")
-            .w_full()
-            .min_w_0()
-            .min_h(u(20.))
-            .gap(u(6.))
             .text_color(c.muted)
             .cursor_pointer()
             .hover(|style| style.text_color(c.text))
             .on_click(self.toggle(is_open, cx))
-            .child(start)
+            .child(marker(start, cx))
             .child(div().min_w_0().truncate().child(title))
     }
 
     /// The line that opens and closes the work of a finished turn.
-    fn work(&self, seconds: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn work(&self, summary: WorkSummary, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let is_open = self.shows_all(false);
-        let title = worked_title(seconds);
+        let title = summary.title();
         let start = match is_open {
             true => icon(IconName::ChevronDown, 13.).into_any_element(),
             false => icon(IconName::ChevronRight, 13.).into_any_element(),
         };
-        Button::new("work")
+        let toggle = Button::new("work")
             .ghost()
-            .w_full()
             .min_w_0()
-            .h(u(20.))
+            .h(u(26.))
             .px(u(0.))
             .justify_start()
-            .text_color(c.muted)
+            .text_color(if summary.failed > 0 { c.red } else { c.second })
             .aria_expanded(is_open)
             .accessibility_label(title.clone())
             .on_click(self.toggle_work(is_open, cx))
             .child(
                 h_flex()
                     .min_w_0()
-                    .gap(u(6.))
+                    .gap(u(8.))
                     .child(start)
                     .child(div().min_w_0().truncate().child(title)),
-            )
+            );
+        let review = (summary.files > 0).then(|| {
+            let edits = match summary.files {
+                1 => "1 file edited".to_owned(),
+                n => format!("{n} files edited"),
+            };
+            let show = cx.listener(|_, _, _, cx| cx.emit(RowEvent::Review));
+            Button::new("review-work")
+                .ghost()
+                .h(u(26.))
+                .px(u(4.))
+                .text_color(c.accent)
+                .accessibility_label(format!("Review edits in workspace, {edits}"))
+                .tooltip("Open Review")
+                .child(div().text_size(u(13.)).child(edits))
+                .child(icon(IconName::ChevronRight, 12.))
+                .on_click(show)
+        });
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap_x(u(8.))
+            .child(toggle)
+            .children(review)
             .into_any_element()
     }
 
@@ -1268,10 +1300,7 @@ impl Row {
                 )
                 .child(found)
         });
-        card(cx)
-            .px(u(10.))
-            .py(u(8.))
-            .gap(u(2.))
+        activity()
             .child(head)
             .children(thought)
             .children(lines)
@@ -1358,8 +1387,7 @@ impl Row {
         }
     }
 
-    /// The end of a turn. After a turn that changed files it is a card, because there is
-    /// something to look at.
+    /// The end of a turn, with the changes first when there are files to review.
     fn footer(&self, footer: &Footer, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let changed = self.changed.filter(|changed| changed.files > 0);
@@ -1402,86 +1430,53 @@ impl Row {
             format!("Fork the conversation after: {which}"),
         );
 
-        let about = div().text_size(u(12.)).child(footer_line(footer));
-        let line = match changed {
-            Some(changed) => {
-                let title = format!("Done in {}", duration(footer.seconds));
-                let files = match changed.files {
-                    1 => "1 file".to_string(),
-                    n => format!("{n} files"),
-                };
-                let label = match changed.files {
-                    1 => "1 file changed".to_string(),
-                    n => format!("{n} files changed"),
-                };
-                let facts = h_flex()
-                    .flex_wrap()
-                    .gap_x(u(12.))
-                    .text_color(c.second)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text)
-                            .child(title),
-                    )
-                    .child(h_flex().gap(u(5.)).child(files).child(counts(
-                        changed.added,
-                        changed.removed,
-                        cx,
-                    )))
-                    .child(spent(footer));
-                let show = cx.listener(|_, _, _, cx| cx.emit(RowEvent::Review));
-                let review = button("review", "Review changes")
-                    .primary()
-                    .accessibility_label(format!("Review changes, {label}"))
-                    .on_click(show);
-                let restore = button("restore", "Undo this turn")
-                    .accessibility_label(restore_name)
-                    .on_click(restore);
-                let copy = has_reply.then(|| {
-                    let copy_it = button("copy", "Copy answer").accessibility_label(copy_name);
-                    copy_it.on_click(copy)
-                });
-                let fork = can_fork.then(|| {
-                    let fork_it = button("fork", "Fork").accessibility_label(fork_name);
-                    fork_it.on_click(fork)
-                });
-                card(cx)
-                    .px(u(12.))
-                    .py(u(10.))
-                    .gap(u(8.))
-                    .child(facts)
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap(u(8.))
-                            .child(review)
-                            .child(restore)
-                            .children(copy)
-                            .children(fork),
-                    )
-            }
-            None => {
-                let small = |id: &'static str, name: IconName, tooltip: String| {
-                    icon_button(id, icon(name, 13.), tooltip)
-                        .size(u(24.))
-                        .text_color(c.muted)
-                };
-                let copy = has_reply
-                    .then(|| small("copy", IconName::Copy, copy_name.to_string()).on_click(copy));
-                let fork =
-                    can_fork.then(|| small("fork", IconName::GitFork, fork_name).on_click(fork));
-                let restore = small("restore", IconName::Undo2, restore_name).on_click(restore);
-                h_flex()
-                    .w_full()
-                    .gap(u(2.))
-                    .text_color(c.muted)
-                    .child(about.mr(u(6.)))
-                    .children(copy)
-                    .children(fork)
-                    .child(restore)
-            }
+        // The summary counts successful editing calls by path. The change totals
+        // here are from the workspace snapshot and can include shell edits too.
+        let review = changed.map(|changed| {
+            let files = match changed.files {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
+            };
+            let show = cx.listener(|_, _, _, cx| cx.emit(RowEvent::Review));
+            Button::new("review")
+                .ghost()
+                .h(u(26.))
+                .px(u(6.))
+                .text_color(c.accent)
+                .bg(c.tab)
+                .accessibility_label(format!("Review changes, {files} changed"))
+                .child(
+                    h_flex()
+                        .gap(u(6.))
+                        .text_size(u(12.))
+                        .child("Review")
+                        .child(counts(changed.added, changed.removed, cx)),
+                )
+                .on_click(show)
+        });
+        let small = |id: &'static str, name: IconName, tooltip: String| {
+            icon_button(id, icon(name, 13.), tooltip)
+                .size(u(26.))
+                .text_color(c.muted)
         };
+        let copy =
+            has_reply.then(|| small("copy", IconName::Copy, copy_name.to_string()).on_click(copy));
+        let fork = can_fork.then(|| small("fork", IconName::GitFork, fork_name).on_click(fork));
+        let restore = small("restore", IconName::Undo2, restore_name).on_click(restore);
+        let actions = h_flex()
+            .gap(u(2.))
+            .children(review)
+            .children(copy)
+            .children(fork)
+            .child(restore);
+        let line = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(u(8.))
+            .text_size(u(12.))
+            .text_color(c.muted)
+            .child(actions)
+            .child(footer_line(footer));
         v_flex()
             .w_full()
             .gap(u(8.))
@@ -1502,27 +1497,33 @@ impl Row {
             .size(u(24.))
             .text_color(c.muted)
             .on_click(copy);
-        div()
+        let prompt = if !text.contains('\n') && text.chars().count() <= 100 {
+            headline(22., cx)
+        } else {
+            div().text_size(u(15.)).line_height(u(23.))
+        };
+        v_flex()
             .group("message")
             .relative()
             .w_full()
+            .gap(u(6.))
             .child(
-                div()
-                    .w_full()
-                    .px(u(14.))
-                    .py(u(10.))
-                    .rounded(u(10.))
-                    .bg(c.bubble)
-                    .text_size(u(14.))
-                    .child(SharedString::from(text.to_string())),
+                h_flex()
+                    .gap(u(7.))
+                    .text_color(c.accent)
+                    .text_size(u(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(div().w(u(14.)).h(u(2.)).bg(c.accent))
+                    .child("You"),
             )
+            .child(prompt.w_full().child(SharedString::from(text.to_string())))
             .child(
                 div()
                     .absolute()
-                    .top(u(6.))
-                    .right(u(6.))
+                    .top_0()
+                    .right_0()
                     .rounded(u(6.))
-                    .bg(c.bubble)
+                    .bg(c.ground)
                     .opacity(0.)
                     .group_hover("message", |style| style.opacity(1.))
                     .child(copy),
@@ -1599,7 +1600,7 @@ impl Row {
             Entry::Assistant(_) => {
                 let text = TextView::new(self.markdown.as_ref()?);
                 text.selectable(true)
-                    .text_size(u(14.))
+                    .text_size(u(15.))
                     .inline_code_style(inline_code(cx))
                     .into_any_element()
             }
@@ -1638,7 +1639,7 @@ impl Row {
                     .into_any_element()
             }
             Entry::Footer(footer) => self.footer(footer, cx),
-            Entry::Work(seconds) => self.work(*seconds, cx),
+            Entry::Work(summary) => self.work(*summary, cx),
             Entry::Asked {
                 question,
                 ask,
@@ -1688,7 +1689,10 @@ fn plan(steps: &[transcript::Step], is_over: bool, cx: &App) -> AnyElement {
     let head = h_flex()
         .w_full()
         .gap(u(8.))
-        .child(icon(IconName::ListChecks, 14.))
+        .child(marker(
+            icon(IconName::ListChecks, 14.).text_color(c.accent),
+            cx,
+        ))
         .child(
             div()
                 .flex_1()
@@ -1734,12 +1738,10 @@ fn plan(steps: &[transcript::Step], is_over: bool, cx: &App) -> AnyElement {
             .child(place.child(sign))
             .child(text)
     });
-    card(cx)
-        .px(u(12.))
-        .py(u(10.))
+    activity()
         .gap(u(6.))
         .child(head)
-        .children(lines)
+        .child(v_flex().w_full().pl(u(22.)).gap(u(5.)).children(lines))
         .into_any_element()
 }
 
@@ -1758,16 +1760,6 @@ fn plan_text(entry: &Entry) -> String {
     };
     let text = ask.text.split_once("\n\n").map(|(_, plan)| plan);
     text.unwrap_or(&ask.text).to_string()
-}
-
-/// What a turn used: `41.2k tokens · $0.18`.
-fn spent(footer: &Footer) -> String {
-    let usage = &footer.usage;
-    let text = format!("{} tokens", tokens(usage.input + usage.output));
-    match usage.cost {
-        Some(cost) => format!("{text} \u{b7} ${:.2}", cost.usd),
-        None => text,
-    }
 }
 
 /// What a turn took: the time, the tokens, and the cost when it is known.
@@ -1855,10 +1847,15 @@ impl Render for Row {
         let entry = std::mem::replace(&mut self.entry, Entry::Gone);
         let content = self.draw(&entry, window, cx);
         // The next turn is something new, so there is more room before it.
-        let below = if matches!(entry, Entry::Footer(_)) {
-            28.
-        } else {
-            14.
+        let on_line = matches!(
+            entry,
+            Entry::Tool(_) | Entry::Reads { .. } | Entry::Thought { .. } | Entry::WebSearch { .. }
+        ) && is_asking(&entry).is_none();
+        let below = match entry {
+            Entry::Footer(_) => 34.,
+            Entry::User(_) => 20.,
+            _ if on_line => 6.,
+            _ => 14.,
         };
         self.entry = entry;
         let row = div().id("row");
@@ -1866,12 +1863,30 @@ impl Render for Row {
             return row;
         };
         let (role, label) = self.label.clone();
+        let mut line = div()
+            .relative()
+            .w_full()
+            .max_w(u(720.))
+            .mx_auto()
+            .pb(u(below));
+        if on_line {
+            // A conversation scrolls one entry at a time. Every row draws its own
+            // part of the line, including the space before the next one.
+            line = line.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(u(7.))
+                    .w(gpui::px(1.))
+                    .bg(colors(cx).edge),
+            );
+        }
         row.role(role)
             .aria_label(label)
             .w_full()
             .px(u(28.))
-            .pb(u(below))
             .text_size(u(13.))
-            .child(div().w_full().max_w(u(720.)).mx_auto().child(content))
+            .child(line.child(content))
     }
 }

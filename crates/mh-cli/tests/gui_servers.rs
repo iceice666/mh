@@ -182,7 +182,7 @@ fn a_window_for_a_server_on_another_machine() {
     test.screen.shows("Branch main");
 
     // The files of the server.
-    test.screen.click("Show Files");
+    test.screen.click("Files");
     test.screen.click("File a.txt");
     test.screen.shows("gamma");
     // A shell there says what kind of system it is, and changes the file.

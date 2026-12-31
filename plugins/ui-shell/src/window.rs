@@ -179,6 +179,9 @@ pub struct Shell {
     /// Which of left, right and bottom the last frame showed. Only these have a size
     /// that the user chose.
     pub shown: [bool; 3],
+    /// A request to see a right tab that the window hid for lack of space.
+    /// This never changes the saved width or visibility of the left sidebar.
+    pub reveal_right: bool,
     pub settings: Option<SettingsOpen>,
     /// The command that gets the next keys as its shortcut.
     pub recording: Option<String>,
@@ -251,6 +254,7 @@ impl Shell {
             columns: cx.new(|_| ResizableState::default()),
             rows: cx.new(|_| ResizableState::default()),
             shown: [false; 3],
+            reveal_right: false,
             settings: None,
             recording: None,
             prefs: Prefs::default(),
@@ -360,8 +364,18 @@ impl Shell {
         if !self.has_place(slot) {
             return;
         }
+        // Dismiss a temporary view without closing the pane on a larger screen.
+        if self.reveal_right && matches!(slot, Slot::SidebarLeft | Slot::SidebarRight) {
+            self.reveal_right = false;
+            if slot == Slot::SidebarRight || self.layout.left.open {
+                return cx.notify();
+            }
+        }
+        if slot == Slot::SidebarRight && !self.shown[1] {
+            self.reveal_right = true;
+        }
         if let Some(pane) = self.layout.pane_mut(slot) {
-            pane.open = !pane.open;
+            pane.open = !pane.open || slot == Slot::SidebarRight && self.reveal_right;
             self.save_layout();
             cx.notify();
         }
@@ -388,6 +402,9 @@ impl Shell {
 
     /// Brings a view of a slot to the front.
     pub fn show_tab(&mut self, slot: Slot, name: &str, cx: &mut Context<Self>) {
+        if slot == Slot::SidebarRight && !self.shown[1] {
+            self.reveal_right = true;
+        }
         let tabs = &mut self.layout.tabs;
         tabs.insert(layout::name(slot).to_string(), name.to_string());
         self.save_layout();

@@ -1,6 +1,6 @@
 //! What a conversation looks like, made from the events of its session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -79,9 +79,8 @@ pub enum Entry {
     Divider(String),
     /// The end of a turn.
     Footer(Footer),
-    /// The row that opens and closes the work of a finished turn, with the seconds
-    /// that the turn took. It is made by the view, not by the events.
-    Work(u64),
+    /// The row that opens and closes the work of a finished turn.
+    Work(WorkSummary),
     /// A row that is not needed any more. It takes no room.
     Gone,
 }
@@ -93,6 +92,18 @@ pub struct WorkGroup {
     entries: Vec<usize>,
     /// How long the turn took, in seconds.
     pub seconds: u64,
+}
+
+/// Counts of the calls in the folded rows. The footer has the actual change to the
+/// workspace, which can also include edits made by a command or by the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkSummary {
+    pub seconds: u64,
+    pub files: usize,
+    pub commands: usize,
+    pub reads: usize,
+    pub searches: usize,
+    pub failed: usize,
 }
 
 /// One row of what the view shows, when the work of finished turns can be folded.
@@ -687,9 +698,23 @@ pub fn thought_title(seconds: Option<u64>) -> String {
     }
 }
 
-/// What the summary of a finished turn's work says: `Worked for 2m 05s`.
-pub fn worked_title(seconds: u64) -> String {
-    format!("Worked for {}", duration(seconds))
+impl WorkSummary {
+    /// The file count is a separate button that opens Review.
+    pub fn title(&self) -> String {
+        let mut title = format!("Worked for {}", duration(self.seconds));
+        for (n, one, many) in [
+            (self.failed, "failed", "failed"),
+            (self.commands, "command", "commands"),
+            (self.reads, "read", "reads"),
+            (self.searches, "search", "searches"),
+        ] {
+            if n > 0 {
+                let what = if n == 1 { one } else { many };
+                title.push_str(&format!(" \u{b7} {n} {what}"));
+            }
+        }
+        title
+    }
 }
 
 /// The same for a thought and the calls after it: `Thought for 6s · read 5 files`.
@@ -712,6 +737,54 @@ impl Transcript {
     /// The work of the turns that have ended.
     pub fn works(&self) -> &[WorkGroup] {
         &self.works
+    }
+
+    /// Summarise just the entries that will open with this row. This runs when the
+    /// work folds or changes, not when the view scrolls.
+    pub fn summary(&self, group: usize) -> WorkSummary {
+        let work = &self.works()[group];
+        let mut summary = WorkSummary {
+            seconds: work.seconds,
+            ..WorkSummary::default()
+        };
+        let mut files = HashSet::new();
+        for &at in &work.entries {
+            let tools = match &self.entries[at] {
+                Entry::Tool(tool) => std::slice::from_ref(tool),
+                Entry::Reads { tools, .. } => tools.as_slice(),
+                Entry::WebSearch { status, .. } => {
+                    summary.searches += usize::from(*status == SearchStatus::Completed);
+                    summary.failed += usize::from(*status == SearchStatus::Failed);
+                    continue;
+                }
+                _ => continue,
+            };
+            for tool in tools {
+                if tool.state == ToolState::Failed {
+                    summary.failed += 1;
+                    continue;
+                }
+                if tool.state != ToolState::Done {
+                    continue;
+                }
+                match tool.kind() {
+                    Kind::Edit => {
+                        if let Some(path) = tool.input["path"].as_str() {
+                            files.insert(path);
+                        }
+                    }
+                    Kind::Shell => summary.commands += 1,
+                    _ if matches!(tool.name.as_str(), "glob" | "grep" | "web_search") => {
+                        summary.searches += 1;
+                    }
+                    _ if tool.name == "web_fetch" => summary.reads += 1,
+                    Kind::Read => summary.reads += 1,
+                    _ => {}
+                }
+            }
+        }
+        summary.files = files.len();
+        summary
     }
 
     /// The work group that the entry at this place belongs to.
@@ -2237,6 +2310,40 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_counts_grouped_reads_and_only_files_with_successful_edits() {
+        let mut all = Transcript::default();
+        all.apply(at(10, started()));
+        all.apply(at(
+            11,
+            message(vec![
+                call("1", "read_file", json!({"path":"a"})),
+                call("2", "read_file", json!({"path":"b"})),
+                call("3", "grep", json!({"pattern":"old"})),
+                call("4", "edit_file", json!({"path":"a"})),
+                call("5", "edit_file", json!({"path":"a"})),
+                call("6", "write_file", json!({"path":"b"})),
+                call("7", "shell", json!({"command":"false"})),
+                call("8", "web_search", json!({"query":"examples"})),
+                call("9", "web_fetch", json!({"url":"https://example.org"})),
+            ]),
+        ));
+        for id in ["1", "2", "3", "4", "5", "8", "9"] {
+            all.apply(at(12, result(id, ToolOutput::ok(""))));
+        }
+        for id in ["6", "7"] {
+            all.apply(at(13, result(id, ToolOutput::error("failed"))));
+        }
+        all.apply(at(14, message(vec![text("Check the output.")])));
+        all.apply(completed());
+        let summary = all.summary(0);
+        assert_eq!(summary.files, 1);
+        assert_eq!(
+            summary.title(),
+            "Worked for 7s \u{b7} 2 failed \u{b7} 3 reads \u{b7} 2 searches"
+        );
+    }
+
+    #[test]
     fn the_work_of_a_finished_turn_folds() {
         let mut all = Transcript::default();
         all.apply(at(10, user("go", None)));
@@ -2270,7 +2377,7 @@ mod tests {
         let work = &all.works()[0];
         assert_eq!(work.entries, [1, 2, 3]);
         assert_eq!(work.seconds, 7);
-        assert_eq!(worked_title(work.seconds), "Worked for 7s");
+        assert_eq!(all.summary(0).title(), "Worked for 7s \u{b7} 1 command");
 
         let folded: Vec<LayoutItem> = all.layout(|_| false);
         assert_eq!(

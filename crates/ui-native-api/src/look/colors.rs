@@ -25,61 +25,63 @@ macro_rules! colors {
 
 colors! {
     /// Behind the conversation and behind a control.
-    ground: 0xffffff, 0x121212;
+    ground: 0xfffefa, 0x192427;
     /// Behind a sidebar, the status bar and the head of a card.
-    panel: 0xfafafa, 0x171717;
+    panel: 0xf3f5f0, 0x202d30;
 
-    text: 0x0a0a0a, 0xededed;
+    text: 0x202f31, 0xe4ede9;
     /// The text of a filter that is not chosen, and the output of a command.
-    soft: 0x404040, 0xcfcfcf;
+    soft: 0x364b49, 0xc8d7d3;
     /// Text of second rank: a description, a tab that is not in front.
-    second: 0x525252, 0xb5b5b5;
+    second: 0x4e605e, 0xb2c5c1;
     /// Text of third rank: a time, a path next to a name.
-    muted: 0x666666, 0x9a9a9a;
+    muted: 0x526561, 0xa2b7b3;
     /// Not for text that the user has to read: a separator, an arrow.
-    faint: 0xa3a3a3, 0x6b6b6b;
+    faint: 0x889d96, 0x708582;
 
     /// Between two parts of the window, and around a card.
-    line: 0xe5e5e5, 0x2a2a2a;
+    line: 0xe1e7df, 0x304042;
     /// Around a control.
-    edge: 0xd4d4d4, 0x3a3a3a;
+    edge: 0xcdd8d1, 0x415356;
     /// Around the input of the conversation.
-    heavy_edge: 0xc4c4c4, 0x4a4a4a;
+    heavy_edge: 0xb5c6bd, 0x52696b;
 
     /// A row of a sidebar under the pointer.
-    hover: 0xf0f0f0, 0x212121;
+    hover: 0xe8eee7, 0x28393c;
     /// The row of a sidebar that the window shows.
-    picked: 0xe5e5e5, 0x2b2b2b;
+    picked: 0xd9eee6, 0x314946;
     /// The tab in front.
-    tab: 0xf0f0f0, 0x262626;
+    tab: 0xe4efe9, 0x304441;
     /// Behind a switch with several parts.
-    track: 0xededed, 0x232323;
+    track: 0xeaeee8, 0x263538;
     /// The part of it that is chosen.
-    knob: 0xffffff, 0x3d3d3d;
+    knob: 0xfffefa, 0x3b5150;
     /// A text field without a border.
-    field: 0xefefef, 0x212121;
+    field: 0xe8eee8, 0x28393c;
     /// A message of the user.
-    bubble: 0xf5f5f5, 0x212121;
+    bubble: 0xeef4ef, 0x223436;
     /// Code inside of a sentence.
-    code: 0xf0f0f0, 0x282828;
+    code: 0xedf1eb, 0x2a3b3d;
 
-    green: 0x166534, 0x4ade80;
-    red: 0xb91c1c, 0xf87171;
-    red_edge: 0xf0b4b4, 0x6b2626;
-    red_ground: 0xfef5f5, 0x241313;
+    /// Primary controls and navigation.
+    accent: 0x105747, 0x99e6c7;
+    green: 0x146340, 0x92dfb6;
+    red: 0xa53436, 0xff9892;
+    red_edge: 0xf0b8af, 0x79494a;
+    red_ground: 0xfff2ed, 0x3a272b;
     /// Something waits for the user.
-    amber: 0xd97706, 0xd98a0b;
-    amber_text: 0x92400e, 0xfbbf24;
-    amber_ground: 0xfffbeb, 0x221a0a;
+    amber: 0xbf7521, 0xf2be71;
+    amber_text: 0x874912, 0xffd294;
+    amber_ground: 0xfff3db, 0x382f22;
     /// The agent works, or it asks something.
-    blue: 0x2563eb, 0x3b82f6;
-    blue_text: 0x1d4ed8, 0x93c5fd;
-    blue_ground: 0xf5f8ff, 0x111a2b;
+    blue: 0x27679e, 0x81bbe9;
+    blue_text: 0x205780, 0xa5d3f5;
+    blue_ground: 0xeef6fd, 0x203345;
 
     /// Behind a line that was added.
-    added: 0xe8f7ed, 0x13291b;
+    added: 0xe2f5e8, 0x193f34;
     /// Behind a line that was removed.
-    removed: 0xfdecec, 0x321a1a;
+    removed: 0xfce9e6, 0x442f34;
 }
 
 /// The colours of the theme that the window has now.
@@ -135,6 +137,9 @@ mod tests {
                 }
             }
             let pairs = [
+                ("primary", c.accent, c.ground),
+                ("primary on selected row", c.accent, c.picked),
+                ("primary on a switch", c.accent, c.knob),
                 ("green", c.green, c.ground),
                 ("green on a picked row", c.green, c.picked),
                 ("red", c.red, c.ground),

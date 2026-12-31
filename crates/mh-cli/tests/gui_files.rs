@@ -31,7 +31,7 @@ const CUT: [&str; 2] = ["lost the connection to the server", "cannot connect to 
 fn show_files(screen: &mut Screen) {
     screen.shows("the right sidebar");
     if !screen.has(PANEL) {
-        screen.click("Show Files");
+        screen.click("Files");
     }
     screen.shows(PANEL);
 }

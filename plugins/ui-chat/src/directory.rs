@@ -300,8 +300,8 @@ impl Directory {
         });
         let button = match of.is_open {
             true => button
-                .border_color(c.text)
-                .bg(c.bubble)
+                .text_color(c.accent)
+                .bg(c.picked)
                 .font_weight(FontWeight::MEDIUM),
             false => button,
         };
@@ -480,9 +480,11 @@ pub fn chip(
         .child(text)
         .children(arrow.map(|arrow| icon(arrow, 12.).text_color(c.muted)));
     Button::new(id)
+        .ghost()
         .h(u(28.))
         .px(u(10.))
-        .bg(c.ground)
+        .text_color(c.soft)
+        .bg(c.panel)
         .child(content)
 }
 
@@ -493,9 +495,6 @@ pub fn fact(sign: IconName, text: impl Into<SharedString>, cx: &gpui::App) -> Di
         .h(u(28.))
         .px(u(10.))
         .gap(u(6.))
-        .rounded(u(6.))
-        .border_1()
-        .border_color(c.line)
         .text_size(u(12.))
         .text_color(c.second)
         .child(icon(sign, 13.))

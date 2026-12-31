@@ -60,7 +60,11 @@ fn a_conversation_on_the_desktop() {
     test.screen.shows("echo it-ran");
     test.screen.click("Approve");
     test.screen.shows("Answer: All **done**.");
-    assert!(test.screen.has("Tool shell, done"));
+    test.screen.shows("Worked for ");
+    let work = row(&mut test.screen, "Worked for ");
+    assert!(work.contains("1 command"), "{work}");
+    test.screen.click(&work);
+    test.screen.shows("Tool shell, done");
     test.screen.shows("fake/default");
     test.screen.shows("Context 11");
     // The list has it, and the input is empty again.
@@ -480,14 +484,37 @@ fn the_rows_of_a_conversation() {
     // A command says what it is, and Escape rejects it.
     test.screen.shows("Tool shell, waits for you");
     test.screen.press("escape");
-    test.screen.shows("Tool shell, failed echo it-ran");
     test.screen.shows("Answer: All done.");
+    // The edit shortcut opens Review without expanding the tool log.
+    test.screen.click("Files");
+    test.screen
+        .click("Review edits in workspace, 1 file edited");
+    test.screen.shows("Last turn");
+    // The same shortcut works after the automatic layout hid the right panel.
+    for width in [920., 760.] {
+        test.screen.resize(width, 800.);
+        test.screen.shows("Show Review");
+        test.screen
+            .click("Review edits in workspace, 1 file edited");
+        test.screen.shows("Last turn");
+        test.screen.click("Hide the right sidebar");
+        test.screen.shows("Search the sessions");
+        test.screen.shows("Message");
+    }
+    test.screen.resize(1200., 800.);
+    test.screen.shows("Last turn");
+    let work = row(&mut test.screen, "Worked for ");
+    assert!(work.contains("1 failed"), "{work}");
+    test.screen.click(&work);
+    test.screen.shows("Tool shell, failed echo it-ran");
+    test.screen.click(&work);
     // The end of the turn: the time and the tokens of its four model calls.
     test.screen.shows("s \u{b7} 40 in \u{b7} 4 out");
     assert!(test.screen.has("Copy the reply"));
     assert!(test.screen.has("Context in the input 11"));
 
     // A model with a price says what the turn cost.
+    test.screen.click("Message");
     test.screen.write("What did it cost");
     test.screen.press("enter");
     test.screen
@@ -539,6 +566,7 @@ fn the_work_of_a_turn_folds() {
     // The turn is over: its work is folded, and only the answer and the turn's end
     // stay out.
     let summary = row(&mut test.screen, "Worked for ");
+    assert!(summary.contains("3 reads"), "{summary}");
     test.screen.shows(&summary);
     assert!(!test.screen.has("Let me look."));
     assert!(!test.screen.has("Answer: I look."));
@@ -1115,11 +1143,13 @@ fn the_keys_and_the_models_in_the_settings() {
     test.screen.click("High reasoning effort");
     test.screen.click("Close the settings");
     test.screen.shows("Effort high");
-    // The bar at the bottom says the model too.
-    test.screen.until("the model in both places", |screen| {
-        let said = screen.text();
-        said.iter().filter(|said| *said == "fake/default").count() == 2
-    });
+    // The composer shows the model. The status bar keeps the full name in Usage.
+    test.screen.shows("Session usage, fake/default");
+    let said = test.screen.text();
+    assert_eq!(
+        said.iter().filter(|said| *said == "fake/default").count(),
+        1
+    );
     test.screen.click("fake/default");
     test.screen.click("Default model");
     test.screen

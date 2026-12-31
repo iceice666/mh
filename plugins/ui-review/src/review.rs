@@ -524,7 +524,7 @@ impl Review {
             cx.notify();
         });
         let revert = has_changes.then(|| {
-            let revert = small_button("all-back", "Revert all");
+            let revert = small_button("all-back", "Revert all").ghost();
             revert.disabled(self.is_busy).on_click(ask)
         });
         // Only what is not committed yet can go into a commit.
@@ -568,10 +568,9 @@ impl Review {
             .flex_none()
             .flex_wrap()
             .px(u(12.))
-            .py(u(8.))
+            .pt(u(12.))
+            .pb(u(6.))
             .gap(u(6.))
-            .border_b_1()
-            .border_color(colors(cx).line)
             .child(segments(cx).children(parts))
             .child(buttons)
     }
@@ -662,10 +661,10 @@ impl Review {
             .children(tag.map(small))
             .child(end.group_hover(group.clone(), |style| style.opacity(0.)));
         let label = format!("{kind} {path}, {numbers}");
-        let open = look::row(("file", at), label, is_open, content).h(u(28.));
+        let open = look::row(("file", at), label, is_open, content).h(u(30.));
         let open = match is_open {
-            true => open.bg(c.tab),
-            false => open,
+            true => open.bg(c.picked).text_color(c.accent),
+            false => open.text_color(c.soft),
         };
 
         // Only what is not committed yet can go into a commit.
