@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use contract_ui::{Action, Command, Contribution, ContributionId, DataContribution, StatusItem};
-use gpui::{Keystroke, OperatingSystem};
+use gpui::Keystroke;
+pub use ui_native_api::look::keys;
 
 /// Where the plugin of a contribution runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,14 +164,6 @@ impl Contributions {
 /// Opens the list of the commands.
 pub const COMMANDS: &str = "secondary-shift-p";
 pub const QUIT: &str = "secondary-q";
-
-pub fn keys(text: &str) -> Option<Keystroke> {
-    let os = match cfg!(target_os = "macos") {
-        true => OperatingSystem::Mac,
-        false => OperatingSystem::Linux,
-    };
-    Keystroke::parse_with_os(text, os).ok()
-}
 
 /// The keys as the settings file has them, like `secondary-shift-l`.
 pub fn text(keys: &Keystroke) -> String {

@@ -20,6 +20,12 @@ const ARCHIVED: &str = "settings.archived";
 /// The settings page with the servers, which `ui-status` has.
 const SERVERS: &str = "settings.connections";
 
+/// The names of the commands, and the shortcuts that they come with.
+const NEW: (&str, &str) = ("sessions.new", "secondary-n");
+const SEARCH: (&str, &str) = ("sessions.search", "secondary-k");
+/// The command of `ui-shell` for the settings, and their first page.
+const SETTINGS: (&str, &str, &str) = ("shell.settings", "secondary-,", "settings.general");
+
 pub struct UiSessions;
 
 #[async_trait]
@@ -77,7 +83,7 @@ impl Plugin for UiSessions {
         let (plugin, for_view, to) = (ctx.clone(), agent, shell.clone());
         let archived =
             ViewFactory::new(move |_, cx| Archived::new(plugin, for_view, to, items, cx));
-        let info = ViewInfo::new(ARCHIVED, "Archived sessions").in_group("Sessions");
+        let info = ViewInfo::new(ARCHIVED, "Archived sessions").in_group("The agent");
         views.add_view(&ctx, Slot::Settings, info, archived)?;
 
         let command = |name: &str, title: &str, keys: &str| {
@@ -93,11 +99,7 @@ impl Plugin for UiSessions {
             to.show_session(None);
             async { Ok(None) }
         });
-        shell.contribute(
-            &ctx,
-            command("sessions.new", "New session", "secondary-n"),
-            new,
-        )?;
+        shell.contribute(&ctx, command(NEW.0, "New session", NEW.1), new)?;
         let to = shell.clone();
         let find = ctx.callback(move |_: Action| {
             // The list can be closed.
@@ -105,7 +107,7 @@ impl Plugin for UiSessions {
             let _ = search.send(());
             async { Ok(None) }
         });
-        let search = command("sessions.search", "Search the sessions", "secondary-k");
+        let search = command(SEARCH.0, "Search the sessions", SEARCH.1);
         shell.contribute(&ctx, search, find)?;
         Ok(())
     }

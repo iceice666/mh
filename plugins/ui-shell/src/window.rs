@@ -1,30 +1,24 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use contract_session::SessionId;
 use contract_ui::{Action, Alert, Contribution, ContributionId, Prefs, Slot, ThemeChoice};
 use gpui::{
-    AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Subscription, Task, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowOptions, div, point, px, size,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::command::{Command, CommandItem, CommandState};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::kbd::Kbd;
+use gpui_component::command::CommandState;
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::notification::Notification;
-use gpui_component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
-use gpui_component::status_bar::StatusBar;
-use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{
-    ActiveTheme as _, Root, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt as _,
-    h_flex, v_flex,
-};
+use gpui_component::resizable::ResizableState;
+use gpui_component::{Root, Theme, ThemeMode, WindowExt as _};
 use tokio::sync::{mpsc, oneshot, watch};
-use ui_native_api::ViewInfo;
+use ui_native_api::{Badge, ViewInfo, look};
 
 use crate::commands::{self, Contributions, Side};
-use crate::layout::{self, Layout, MAX, MIN};
+use crate::layout::{self, Layout};
 use crate::{Invoked, Shared};
 
 /// The window of the plugin, while there is one.
@@ -36,12 +30,6 @@ struct Open {
 
 impl Global for Open {}
 
-/// The size of the text before a window changed it. The theme outlives the window, so
-/// this is taken once.
-struct DefaultTextSize(Pixels);
-
-impl Global for DefaultTextSize {}
-
 /// Opens the window. `released` gets a message when its content is gone.
 pub fn open(
     invoke: mpsc::UnboundedSender<Invoked>,
@@ -50,13 +38,17 @@ pub fn open(
     released: oneshot::Sender<()>,
     cx: &mut App,
 ) -> Task<anyhow::Result<()>> {
-    let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+    // On a smaller display it is as large as there is room.
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The window draws its own title bar, with the buttons of macOS in it.
         titlebar: Some(TitlebarOptions {
             title: Some("mh".into()),
-            ..TitlebarOptions::default()
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(13.))),
         }),
+        app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(480.), px(320.))),
         app_id: Some("mh".into()),
         ..WindowOptions::default()
@@ -156,42 +148,42 @@ pub fn notify(text: String, is_error: bool, window: &mut Window, cx: &mut App) {
     window.push_notification(note.autohide(!is_error), cx);
 }
 
-struct Placed {
+pub struct Placed {
     slot: Slot,
     plugin: String,
-    id: ContributionId,
-    info: ViewInfo,
-    view: AnyView,
+    pub id: ContributionId,
+    pub info: ViewInfo,
+    pub view: AnyView,
 }
 
 /// The settings, while they cover the window.
-struct SettingsOpen {
+pub struct SettingsOpen {
     /// The name of the page in front. `None` is the first one.
-    page: Option<String>,
-    search: Entity<InputState>,
+    pub page: Option<String>,
+    pub search: Entity<InputState>,
     _search: Subscription,
 }
 
-/// The content of the window.
+/// The content of the window. `frame.rs` draws it.
 pub struct Shell {
-    /// Sorted by the plugin.
+    /// In the order of their tabs.
     views: Vec<Placed>,
-    pub(crate) contributions: Contributions,
-    layout: Layout,
+    /// What stands next to the title of a view, by its name.
+    pub badges: HashMap<String, Badge>,
+    pub contributions: Contributions,
+    pub layout: Layout,
     /// The two sides and the conversation between them.
-    columns: Entity<ResizableState>,
+    pub columns: Entity<ResizableState>,
     /// The columns, and the panel below them.
-    rows: Entity<ResizableState>,
+    pub rows: Entity<ResizableState>,
     /// Which of left, right and bottom the last frame showed. Only these have a size
     /// that the user chose.
-    shown: [bool; 3],
-    settings: Option<SettingsOpen>,
+    pub shown: [bool; 3],
+    pub settings: Option<SettingsOpen>,
     /// The command that gets the next keys as its shortcut.
-    pub(crate) recording: Option<String>,
-    prefs: Prefs,
-    /// The size of the text before the user chose one.
-    font_size: Pixels,
-    palette: Option<Entity<CommandState>>,
+    pub recording: Option<String>,
+    pub prefs: Prefs,
+    pub palette: Option<Entity<CommandState>>,
     shared: Arc<Shared>,
     session: watch::Receiver<Option<SessionId>>,
     invoke: mpsc::UnboundedSender<Invoked>,
@@ -199,10 +191,8 @@ pub struct Shell {
     _keys: Subscription,
     _appearance: Subscription,
     _prefs: Task<()>,
+    _session: Task<()>,
 }
-
-/// The groups of the settings pages, in their order. Other groups come after them.
-const GROUPS: [&str; 3] = ["Window", "Agent", "Sessions"];
 
 impl Shell {
     fn new(
@@ -223,7 +213,7 @@ impl Shell {
         });
         let appearance = cx.observe_window_appearance(window, |shell, window, cx| {
             if shell.prefs.appearance.theme == ThemeChoice::System {
-                Theme::sync_system_appearance(Some(window), cx);
+                shell.set_theme(window, cx);
             }
         });
         let mut changes = shared.prefs.subscribe();
@@ -238,6 +228,15 @@ impl Shell {
                 }
             }
         });
+        // A new session has another layout than one that exists.
+        let mut shown = shared.session.subscribe();
+        let session = cx.spawn(async move |shell, cx| {
+            while shown.changed().await.is_ok() {
+                if shell.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
         let layout = shared.state(layout::KEY);
         let layout = layout.and_then(|layout| serde_json::from_value(layout).ok());
         if let Some(problem) = shared.problem.clone() {
@@ -246,6 +245,7 @@ impl Shell {
         }
         Self {
             views: Vec::new(),
+            badges: HashMap::new(),
             contributions: Contributions::default(),
             layout: layout.unwrap_or_default(),
             columns: cx.new(|_| ResizableState::default()),
@@ -254,13 +254,6 @@ impl Shell {
             settings: None,
             recording: None,
             prefs: Prefs::default(),
-            font_size: {
-                if !cx.has_global::<DefaultTextSize>() {
-                    let size = cx.theme().font_size;
-                    cx.set_global(DefaultTextSize(size));
-                }
-                cx.global::<DefaultTextSize>().0
-            },
             palette: None,
             session: shared.session.subscribe(),
             shared,
@@ -269,26 +262,30 @@ impl Shell {
             _keys: keys,
             _appearance: appearance,
             _prefs: follow,
+            _session: session,
         }
     }
 
     /// Takes over the settings of the window.
     fn set_prefs(&mut self, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) {
-        match prefs.appearance.theme {
-            ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
-            ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-            ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
-        }
-        let size = prefs.appearance.font_size.filter(|size| size.is_finite());
-        let size = size.map(|size| px(size.clamp(10.0, 28.0)));
-        Theme::global_mut(cx).font_size = size.unwrap_or(self.font_size);
         self.contributions.set_keys(prefs.shortcuts.clone());
         self.prefs = prefs;
+        self.set_theme(window, cx);
         window.refresh();
         cx.notify();
     }
 
-    fn save_layout(&self) {
+    fn set_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let appearance = &self.prefs.appearance;
+        match appearance.theme {
+            ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
+            ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+            ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+        }
+        look::set_text_size(appearance.font_size, cx);
+    }
+
+    pub fn save_layout(&self) {
         if let Ok(layout) = serde_json::to_value(&self.layout) {
             self.shared.set_state(layout::KEY, layout);
         }
@@ -310,13 +307,51 @@ impl Shell {
             info,
             view,
         });
+        let place = |view: &Placed| {
+            let known = layout::TABS.iter().position(|name| view.info.name == *name);
+            known.unwrap_or(layout::TABS.len())
+        };
         self.views
-            .sort_by(|a, b| (&a.plugin, &a.id).cmp(&(&b.plugin, &b.id)));
+            .sort_by(|a, b| (place(a), &a.plugin, &a.id).cmp(&(place(b), &b.plugin, &b.id)));
         cx.notify();
     }
 
-    /// Opens or closes a side or the panel.
+    pub fn slot(&self, slot: Slot) -> Vec<&Placed> {
+        self.views.iter().filter(|p| p.slot == slot).collect()
+    }
+
+    /// The view of a slot that is in front of the others.
+    pub fn front(&self, slot: Slot) -> Option<&Placed> {
+        let views = self.slot(slot);
+        let wanted = self.layout.tabs.get(layout::name(slot));
+        let front = views.iter().find(|v| Some(&v.info.name) == wanted);
+        front.or(views.first()).copied()
+    }
+
+    pub fn set_badge(&mut self, name: String, badge: Badge, cx: &mut Context<Self>) {
+        if self.badges.insert(name, badge) != Some(badge) {
+            cx.notify();
+        }
+    }
+
+    /// The window shows the start of a new session.
+    pub fn is_new(&self) -> bool {
+        self.session.borrow().is_none()
+    }
+
+    /// Whether the window has a place for this slot now. The right side is about a
+    /// session, so a new one has none.
+    pub fn has_place(&self, slot: Slot) -> bool {
+        let is_hidden = slot == Slot::SidebarRight && self.is_new();
+        !is_hidden && !self.slot(slot).is_empty()
+    }
+
+    /// Opens or closes a side or the panel. One that is not in the window now stays as it
+    /// is: nobody would see what happened.
     pub fn toggle(&mut self, slot: Slot, cx: &mut Context<Self>) {
+        if !self.has_place(slot) {
+            return;
+        }
         if let Some(pane) = self.layout.pane_mut(slot) {
             pane.open = !pane.open;
             self.save_layout();
@@ -340,6 +375,11 @@ impl Shell {
         if let Some(pane) = self.layout.pane_mut(slot) {
             pane.open = true;
         }
+        self.show_tab(slot, name, cx);
+    }
+
+    /// Brings a view of a slot to the front.
+    pub fn show_tab(&mut self, slot: Slot, name: &str, cx: &mut Context<Self>) {
         let tabs = &mut self.layout.tabs;
         tabs.insert(layout::name(slot).to_string(), name.to_string());
         self.save_layout();
@@ -356,7 +396,7 @@ impl Shell {
             open.page = page.or(open.page.take());
             return cx.notify();
         }
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search the settings"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
         let on_search = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -420,7 +460,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn invoke(&self, side: Side, id: ContributionId, mut action: Action) {
+    pub fn invoke(&self, side: Side, id: ContributionId, mut action: Action) {
         action.session = self.session.borrow().clone();
         let _ = self.invoke.send(Invoked { side, id, action });
     }
@@ -462,367 +502,15 @@ impl Shell {
         true
     }
 
-    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = cx.new(|cx| CommandState::new(window, cx));
         state.update(cx, |state, cx| state.focus(window, cx));
         self.palette = Some(state);
         cx.notify();
     }
 
-    fn close_palette(&mut self, cx: &mut Context<Self>) {
+    pub fn close_palette(&mut self, cx: &mut Context<Self>) {
         self.palette = None;
         cx.notify();
-    }
-
-    fn palette(&self, state: &Entity<CommandState>, cx: &mut Context<Self>) -> AnyElement {
-        let mut items = Vec::new();
-        let mut targets = Vec::new();
-        for (side, id, command) in self.contributions.commands() {
-            let keys = self.contributions.keys_of(command);
-            let title = command.title.clone();
-            let item = CommandItem::new().label(title.clone());
-            items.push(match keys {
-                None => item,
-                Some(keys) => item.child(move |_, _| {
-                    let row = h_flex().w_full().justify_between();
-                    row.child(title.clone()).child(Kbd::new(keys.clone()))
-                }),
-            });
-            targets.push((side, id.clone(), command.action.clone()));
-        }
-        let this = cx.weak_entity();
-        let list = Command::new(state)
-            .items(items)
-            .placeholder("Run a command")
-            .on_confirm(move |at, _, cx| {
-                let Some((side, id, action)) = targets.get(at.row).cloned() else {
-                    return;
-                };
-                let _ = this.update(cx, |shell, cx| {
-                    shell.invoke(side, id, action);
-                    shell.close_palette(cx);
-                });
-            });
-        let backdrop = div().id("commands").absolute().inset_0().occlude();
-        let close = cx.listener(|shell: &mut Self, _, _, cx| shell.close_palette(cx));
-        backdrop
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(80.))
-            .bg(cx.theme().overlay)
-            .on_any_mouse_down(close)
-            .child(
-                div()
-                    .id("commands-list")
-                    .occlude()
-                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                    .w(px(560.))
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().popover)
-                    .child(list),
-            )
-            .into_any_element()
-    }
-
-    fn slot(&self, slot: Slot) -> Vec<&Placed> {
-        self.views.iter().filter(|p| p.slot == slot).collect()
-    }
-
-    /// The views of a slot, with tabs when there are several.
-    fn tabbed(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let views = self.slot(slot);
-        let wanted = self.layout.tabs.get(layout::name(slot));
-        let front = views.iter().position(|v| Some(&v.info.name) == wanted);
-        let front = front.unwrap_or(0);
-        let bar = (views.len() > 1).then(|| {
-            let names: Vec<String> = views.iter().map(|v| v.info.name.clone()).collect();
-            let choose = cx.listener(move |shell: &mut Self, at: &usize, _, cx| {
-                if let Some(name) = names.get(*at) {
-                    let tabs = &mut shell.layout.tabs;
-                    tabs.insert(layout::name(slot).to_string(), name.clone());
-                    shell.save_layout();
-                    cx.notify();
-                }
-            });
-            let tabs = views.iter().map(|v| Tab::new().label(v.info.title.clone()));
-            TabBar::new(layout::name(slot))
-                .underline()
-                .small()
-                .selected_index(front)
-                .on_click(choose)
-                .children(tabs)
-        });
-        let view = views.get(front).map(|placed| placed.view.clone());
-        v_flex()
-            .size_full()
-            .min_w_0()
-            .children(bar)
-            .child(div().flex_1().min_h_0().children(view))
-    }
-
-    /// The sides, the conversation and the panel, with borders that the user can drag.
-    fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let wants = |slot: Slot| {
-            let is_open = self.layout.pane(slot).is_some_and(|pane| pane.open);
-            is_open && !self.slot(slot).is_empty()
-        };
-        let width = window.viewport_size().width.as_f32();
-        let sides = (wants(Slot::SidebarLeft), wants(Slot::SidebarRight));
-        let (left, right) = self.layout.sides(width, sides.0, sides.1);
-        let bottom = wants(Slot::PanelBottom);
-        self.shown = [left, right, bottom];
-
-        let limits = px(MIN)..px(MAX);
-        let left_views = self.slot(Slot::SidebarLeft).into_iter();
-        let left_views: Vec<AnyView> = left_views.map(|placed| placed.view.clone()).collect();
-        let this = cx.weak_entity();
-        let resized = move |which: fn(&mut Shell, &[Pixels])| {
-            let this = this.clone();
-            move |state: &Entity<ResizableState>, _: &mut Window, cx: &mut App| {
-                let sizes = state.read(cx).sizes().clone();
-                let _ = this.update(cx, |shell, _| {
-                    which(shell, &sizes);
-                    shell.save_layout();
-                });
-            }
-        };
-        let columns = h_resizable("columns")
-            .with_state(&self.columns)
-            .child(
-                resizable_panel()
-                    .size(px(self.layout.left.size()))
-                    .size_range(limits.clone())
-                    .fixed()
-                    .visible(left)
-                    .child(v_flex().size_full().children(left_views)),
-            )
-            .child(resizable_panel().child(self.tabbed(Slot::WorkspaceTabs, cx)))
-            .child(
-                resizable_panel()
-                    .size(px(self.layout.right.size()))
-                    .size_range(limits.clone())
-                    .fixed()
-                    .visible(right)
-                    .child(self.tabbed(Slot::SidebarRight, cx)),
-            )
-            .on_resize(resized(|shell, sizes| {
-                if let (true, Some(size)) = (shell.shown[0], sizes.first()) {
-                    shell.layout.left.size = size.as_f32();
-                }
-                if let (true, Some(size)) = (shell.shown[1], sizes.get(2)) {
-                    shell.layout.right.size = size.as_f32();
-                }
-            }));
-        v_resizable("rows")
-            .with_state(&self.rows)
-            .child(resizable_panel().child(columns))
-            .child(
-                resizable_panel()
-                    .size(px(self.layout.bottom.size()))
-                    .size_range(limits)
-                    .fixed()
-                    .visible(bottom)
-                    .child(self.tabbed(Slot::PanelBottom, cx)),
-            )
-            .on_resize(resized(|shell, sizes| {
-                if let (true, Some(size)) = (shell.shown[2], sizes.get(1)) {
-                    shell.layout.bottom.size = size.as_f32();
-                }
-            }))
-    }
-
-    /// The switches of the sides and of the panel, and the views of the title bar.
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let switches = layout::PANES.into_iter().filter_map(|slot| {
-            // A slot without a view has no switch.
-            if self.slot(slot).is_empty() {
-                return None;
-            }
-            let pane = self.layout.pane(slot)?;
-            let (verb, title) = (if pane.open { "Hide" } else { "Show" }, layout::title(slot));
-            let toggle = cx.listener(move |shell: &mut Self, _, _, cx| shell.toggle(slot, cx));
-            let short = match slot {
-                Slot::SidebarLeft => "Sessions",
-                Slot::SidebarRight => "Side",
-                _ => "Panel",
-            };
-            let button = Button::new(layout::name(slot))
-                .label(short)
-                .ghost()
-                .xsmall();
-            let button = button.accessibility_label(format!("{verb} the {title}"));
-            Some(button.selected(pane.open).on_click(toggle))
-        });
-        let views = self.slot(Slot::Titlebar).into_iter();
-        let views: Vec<AnyView> = views.map(|placed| placed.view.clone()).collect();
-        let settings = cx.listener(|shell: &mut Self, _, window, cx| {
-            shell.open_settings(None, window, cx);
-        });
-        let has_pages = !self.slot(Slot::Settings).is_empty();
-        let settings = has_pages.then(|| {
-            let button = Button::new("open-settings")
-                .label("Settings")
-                .ghost()
-                .xsmall();
-            button.on_click(settings)
-        });
-        h_flex()
-            .w_full()
-            .flex_none()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .children(switches)
-            .child(h_flex().flex_1().min_w_0().justify_center().children(views))
-            .children(settings)
-    }
-
-    /// The pages of the settings in their order: the group, then the plugin.
-    fn pages(&self) -> Vec<&Placed> {
-        let mut pages = self.slot(Slot::Settings);
-        let place = |page: &&Placed| {
-            let group = page.info.group.as_deref().unwrap_or_default();
-            let known = GROUPS.iter().position(|known| *known == group);
-            (known.unwrap_or(GROUPS.len()), group.to_string())
-        };
-        pages.sort_by_key(place);
-        pages
-    }
-
-    /// The settings: the list of the pages, and the page in front.
-    fn settings(&self, open: &SettingsOpen, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
-        let query = open.search.read(cx).value().trim().to_lowercase();
-        let pages = self.pages();
-        let listed: Vec<&&Placed> = pages
-            .iter()
-            .filter(|page| page.info.title.to_lowercase().contains(&query))
-            .collect();
-        let front = listed
-            .iter()
-            .find(|page| Some(&page.info.name) == open.page.as_ref());
-        let front = front.or(listed.first()).copied();
-        let mut list = v_flex().gap_1();
-        let mut group = None;
-        for (at, page) in listed.iter().enumerate() {
-            if page.info.group != group {
-                group = page.info.group.clone();
-                let heading = div().pt_2().text_xs().text_color(muted);
-                list = list.children(group.clone().map(|group| heading.child(group)));
-            }
-            let name = page.info.name.clone();
-            let show = cx.listener(move |shell: &mut Self, _, _, cx| {
-                if let Some(open) = &mut shell.settings {
-                    open.page = Some(name.clone());
-                }
-                shell.recording = None;
-                cx.notify();
-            });
-            let is_front = front.is_some_and(|front| front.id == page.id);
-            let button = Button::new(("page", at)).label(page.info.title.clone());
-            let button = button.ghost().small().w_full().justify_start();
-            list = list.child(button.selected(is_front).on_click(show));
-        }
-        let close = cx.listener(|shell: &mut Self, _, _, cx| shell.close_settings(cx));
-        let back = Button::new("close-settings").label("Back").ghost().small();
-        let back = back.accessibility_label("Close the settings");
-        let nothing = listed.is_empty().then(|| {
-            let text = "No page has this in its title.";
-            let line = div().id("no-page").role(Role::Status).aria_label(text);
-            line.text_sm().text_color(muted).child(text)
-        });
-        h_flex()
-            .id("settings")
-            .role(Role::Group)
-            .aria_label("Settings")
-            .size_full()
-            .items_start()
-            .child(
-                v_flex()
-                    .w(px(240.))
-                    .flex_none()
-                    .h_full()
-                    .gap_2()
-                    .p_2()
-                    .border_r_1()
-                    .border_color(border)
-                    .child(h_flex().child(back.on_click(close)))
-                    .child(
-                        Input::new(&open.search)
-                            .small()
-                            .aria_label("Search the settings"),
-                    )
-                    .child(list)
-                    .children(nothing),
-            )
-            .child(
-                div()
-                    .id("settings-page")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_y_scroll()
-                    .children(front.map(|page| page.view.clone())),
-            )
-            .into_any_element()
-    }
-
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = StatusBar::new();
-        for placed in self.slot(Slot::Statusbar) {
-            bar = bar.left(placed.view.clone());
-        }
-        for (i, (side, id, item)) in self.contributions.status_items().enumerate() {
-            bar = match item.action.clone() {
-                None => {
-                    let text = div().id(("status", i)).role(Role::Status);
-                    bar.right(text.aria_label(item.text.clone()).child(item.text.clone()))
-                }
-                Some(action) => {
-                    let id = id.clone();
-                    let click = cx.listener(move |shell: &mut Self, _, _, _| {
-                        shell.invoke(side, id.clone(), action.clone());
-                    });
-                    let button = Button::new(("status", i)).label(item.text.clone());
-                    bar.right(button.ghost().xsmall().on_click(click))
-                }
-            };
-        }
-        let open = cx.listener(|shell: &mut Self, _, window, cx| shell.open_palette(window, cx));
-        let button = Button::new("open-commands").label("Commands");
-        bar.right(button.ghost().xsmall().on_click(open))
-    }
-}
-
-impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette.clone();
-        let palette = palette.map(|state| self.palette(&state, cx));
-        let content = match &self.settings {
-            Some(open) => self.settings(open, cx),
-            None => v_flex()
-                .size_full()
-                .child(self.title_bar(cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(self.body(window, cx)),
-                )
-                .into_any_element(),
-        };
-        v_flex()
-            .size_full()
-            .relative()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(div().flex_1().min_h_0().w_full().child(content))
-            .child(self.status_bar(cx))
-            .children(palette)
     }
 }

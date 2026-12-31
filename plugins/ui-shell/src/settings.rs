@@ -5,14 +5,19 @@ use std::sync::Arc;
 use contract_ui::{Prefs, ThemeChoice, WhileBusy};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div,
+    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, div,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::kbd::Kbd;
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
+use ui_native_api::look::{
+    self, IconName, button, colors, field, icon, icon_button, segment, segments, settings, u,
+};
 use ui_native_api::{ViewFactory, ViewInfo};
 
 use crate::{Shared, commands, window};
@@ -31,7 +36,7 @@ enum Kind {
 pub fn pages(shared: &Arc<Shared>) -> Vec<(ViewInfo, ViewFactory)> {
     let page = |name: &str, title: &str, kind: Kind| {
         let shared = shared.clone();
-        let info = ViewInfo::new(name, title).in_group("Window");
+        let info = ViewInfo::new(name, title).in_group("This window");
         let view = ViewFactory::new(move |window, cx| Page::new(shared, kind, window, cx));
         (info, view)
     };
@@ -99,35 +104,6 @@ impl Page {
         self.shared.set_prefs(prefs);
     }
 
-    /// One setting: what it is on the left, and the control on the right.
-    fn row(
-        &self,
-        label: &str,
-        about: &str,
-        control: impl IntoElement,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        h_flex()
-            .w_full()
-            .gap_4()
-            .justify_between()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(SharedString::from(label.to_string()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(SharedString::from(about.to_string())),
-                    ),
-            )
-            .child(div().flex_none().child(control))
-            .into_any_element()
-    }
-
     /// A switch for one yes or no.
     fn switch(
         &self,
@@ -139,6 +115,7 @@ impl Page {
     ) -> Switch {
         let this = cx.weak_entity();
         Switch::new(id)
+            .small()
             .checked(is_on)
             .accessibility_label(label.to_string())
             .on_click(move |on, _, cx| {
@@ -147,7 +124,7 @@ impl Page {
             })
     }
 
-    /// Buttons of which one is chosen.
+    /// A switch with several parts, of which one is chosen.
     fn choice<T: Copy + PartialEq + 'static>(
         &self,
         id: &'static str,
@@ -161,10 +138,12 @@ impl Page {
             let choose = cx.listener(move |page: &mut Self, _, _, _| {
                 page.change(|prefs| set(prefs, value));
             });
-            let button = Button::new((id, at)).label(*label).outline().small();
-            button.selected(value == current).on_click(choose)
+            let part = segment((id, at), *label, value == current, cx).px(u(10.));
+            part.child(div().text_size(u(12.)).child(*label))
+                .on_click(choose)
         });
-        h_flex().gap_1().children(buttons).into_any_element()
+        let buttons: Vec<_> = buttons.collect();
+        segments(cx).children(buttons).into_any_element()
     }
 
     fn general(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -184,13 +163,13 @@ impl Page {
             cx,
         );
         vec![
-            self.row(
+            line(
                 "Open the last session at the start",
                 "Otherwise the window starts with a new session.",
                 restore,
                 cx,
             ),
-            self.row(
+            line(
                 "Enter while a turn runs",
                 "Queue waits for the end of the turn. Steer puts the message into the turn, \
                  before the next call of the model. The other one is on Cmd or Ctrl with Enter.",
@@ -228,39 +207,35 @@ impl Page {
             .id("text-size")
             .role(Role::Status)
             .aria_label(format!("Text size {now}"))
+            .w(u(48.))
+            .text_center()
             .child(format!("{now} px"));
+        let by = |id: &'static str, name: IconName, tooltip: &'static str| {
+            Button::new(id)
+                .size(u(28.))
+                .p_0()
+                .tooltip(tooltip)
+                .child(icon(name, 13.))
+        };
         let sizes = h_flex()
-            .gap_1()
-            .child(size)
+            .gap(u(4.))
             .child(
-                Button::new("smaller")
-                    .label("Smaller")
-                    .outline()
-                    .small()
-                    .on_click(step(-1.0)),
-            )
-            .child(
-                Button::new("larger")
-                    .label("Larger")
-                    .outline()
-                    .small()
-                    .on_click(step(1.0)),
-            )
-            .child(
-                Button::new("default-size")
-                    .label("Default")
+                button("default-size", "Default")
                     .ghost()
-                    .small()
+                    .disabled(appearance.font_size.is_none())
                     .on_click(reset),
-            );
+            )
+            .child(by("smaller", IconName::Minus, "Smaller").on_click(step(-1.0)))
+            .child(size)
+            .child(by("larger", IconName::Plus, "Larger").on_click(step(1.0)));
         vec![
-            self.row(
+            line(
                 "Theme",
                 "System follows the appearance of the system.",
                 theme,
                 cx,
             ),
-            self.row(
+            line(
                 "Text size",
                 "The size of the text in the whole window.",
                 sizes,
@@ -273,9 +248,9 @@ impl Page {
         let about = "A notification of the system, when the window is not in front.";
         let wanted = &self.prefs.notifications;
         let mut rows = Vec::new();
-        let mut add = |id, label: &str, is_on, set: fn(&mut Prefs, bool)| {
+        let mut add = |id, label: &'static str, is_on, set: fn(&mut Prefs, bool)| {
             let switch = self.switch(id, label, is_on, set, cx);
-            rows.push(self.row(label, about, switch, cx));
+            rows.push(line(label, about, switch, cx));
         };
         let needs_you = "A session waits for your answer";
         add("needs-you", needs_you, wanted.needs_you, |prefs, on| {
@@ -288,10 +263,10 @@ impl Page {
             prefs.notifications.failed = on;
         });
         let send = cx.listener(|page: &mut Self, _, window, cx| page.try_out(window, cx));
-        let button = Button::new("try-out").label("Send a test").outline();
         let about = "Sends one now. When nothing shows, allow mh in the notification settings \
                      of the system, and turn off its focus mode.";
-        rows.push(self.row("Try it out", about, button.small().on_click(send), cx));
+        let button = button("try-out", "Send a test").on_click(send);
+        rows.push(line("Try it out", about, button, cx));
         rows
     }
 
@@ -317,8 +292,7 @@ impl Page {
 
     /// Every command with a name, and the keys for it.
     fn shortcuts(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let c = colors(cx);
         let query = self.search.read(cx).value().trim().to_lowercase();
         let Some(shell) = window::shell(cx).and_then(|shell| shell.upgrade()) else {
             return Vec::new();
@@ -355,10 +329,7 @@ impl Page {
             }
             (lines, shell.recording.clone())
         };
-        let search = Input::new(&self.search)
-            .small()
-            .aria_label("Search the commands");
-        let mut rows = vec![search.into_any_element()];
+        let mut rows = Vec::new();
         for (at, line) in lines.into_iter().enumerate() {
             let is_recording = recording.as_ref() == Some(&line.name);
             let record = {
@@ -391,49 +362,53 @@ impl Page {
                 .aria_label(format!("{}: {label}", line.title));
             let shown = match (line.keys.clone(), is_recording) {
                 (Some(keys), false) => shown.child(Kbd::new(keys)),
-                _ => shown.text_sm().text_color(muted).child(label),
+                _ => shown.text_size(u(12.)).text_color(c.muted).child(label),
             };
-            let change = Button::new(("change", at))
-                .label("Change")
-                .outline()
-                .xsmall();
+            let change = button(("change", at), "Change").selected(is_recording);
             let change =
                 change.accessibility_label(format!("Change the shortcut of {}", line.title));
-            let remove = Button::new(("remove", at)).label("Remove").ghost().xsmall();
-            let remove =
-                remove.accessibility_label(format!("Remove the shortcut of {}", line.title));
+            let remove = icon_button(
+                ("remove", at),
+                icon(IconName::X, 13.),
+                format!("Remove the shortcut of {}", line.title),
+            );
             let reset = line.is_chosen.then(|| {
-                let reset = Button::new(("reset", at)).label("Reset").ghost().xsmall();
-                let reset =
-                    reset.accessibility_label(format!("Reset the shortcut of {}", line.title));
+                let name = format!("Reset the shortcut of {}", line.title);
+                let reset = icon_button(("reset", at), icon(IconName::Undo2, 13.), name);
                 reset.on_click(set(None))
             });
+            // Without keys there is nothing to remove.
+            let remove = line.keys.is_some().then(|| remove.on_click(set(Some(""))));
             let controls = h_flex()
-                .gap_1()
-                .child(shown)
-                .child(change.selected(is_recording).on_click(record))
-                .child(remove.on_click(set(Some(""))))
-                .children(reset);
+                .flex_none()
+                .gap(u(4.))
+                .child(shown.mr(u(8.)))
+                .children(reset)
+                .children(remove)
+                .child(change.on_click(record));
             let conflict = line.taken_by.map(|other| {
                 let text = format!("These keys already belong to \u{201c}{other}\u{201d}.");
                 let line = div().id(("conflict", at)).role(Role::Alert);
                 line.aria_label(text.clone())
-                    .text_sm()
-                    .text_color(danger)
+                    .text_size(u(12.))
+                    .text_color(c.red)
                     .child(text)
             });
             rows.push(
-                v_flex()
+                h_flex()
                     .w_full()
+                    .min_h(u(46.))
+                    .px(u(16.))
+                    .py(u(6.))
+                    .gap(u(16.))
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .justify_between()
-                            .child(div().flex_1().min_w_0().truncate().child(line.title))
-                            .child(controls),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(line.title))
+                            .children(conflict),
                     )
-                    .children(conflict)
+                    .child(controls)
                     .into_any_element(),
             );
         }
@@ -441,23 +416,42 @@ impl Page {
     }
 }
 
+/// One setting of a page.
+fn line(
+    title: &'static str,
+    about: &'static str,
+    control: impl IntoElement,
+    cx: &Context<Page>,
+) -> AnyElement {
+    look::settings::row(title, about, control, cx).into_any_element()
+}
+
 impl Render for Page {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, rows) = match self.kind {
-            Kind::General => ("General", self.general(cx)),
-            Kind::Appearance => ("Appearance", self.appearance(cx)),
-            Kind::Shortcuts => ("Keyboard shortcuts", self.shortcuts(cx)),
-            Kind::Notifications => ("Notifications", self.notifications(cx)),
+        let (title, about, rows) = match self.kind {
+            Kind::General => ("General", "", self.general(cx)),
+            Kind::Appearance => ("Appearance", "", self.appearance(cx)),
+            Kind::Shortcuts => (
+                "Keyboard shortcuts",
+                "The keys that you choose win over the keys that a command comes with.",
+                self.shortcuts(cx),
+            ),
+            Kind::Notifications => (
+                "Notifications",
+                "They say what happened, and nothing of the conversation: a locked screen can \
+                 show them.",
+                self.notifications(cx),
+            ),
         };
-        v_flex()
-            .id("settings-page")
-            .role(Role::Group)
-            .aria_label(title)
-            .w_full()
-            .max_w(gpui::px(720.))
-            .gap_4()
-            .p_6()
-            .child(div().text_xl().child(title))
-            .children(rows)
+        let search = (self.kind == Kind::Shortcuts).then(|| {
+            field(&self.search, 30.)
+                .prefix(icon(IconName::Search, 14.).text_color(colors(cx).muted))
+                .aria_label("Search the commands")
+        });
+        let nothing = rows.is_empty();
+        let nothing = nothing.then(|| settings::empty_row("No command has this in its title.", cx));
+        settings::page(title, about, "", cx)
+            .children(search)
+            .child(settings::rows(rows.into_iter().chain(nothing), cx))
     }
 }

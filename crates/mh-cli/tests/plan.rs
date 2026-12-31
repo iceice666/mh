@@ -95,7 +95,7 @@ async fn a_plan_that_the_user_accepts() {
         .map(|option| option.label.as_str())
         .collect();
     assert_eq!(labels.len(), 3);
-    assert!(labels[1].contains("do not ask for changes of files"));
+    assert_eq!(labels[1], "Start, allow edits");
 
     // The user starts the work without questions about files. The same turn goes on,
     // and the change runs.

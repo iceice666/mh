@@ -83,7 +83,9 @@ fn the_files_go_back_and_forth() {
     let read = |name: &str| std::fs::read_to_string(work.join(name)).ok();
     assert_eq!(read("a.txt").as_deref(), Some("new\n"));
 
-    // The user sees first which files would change, and nothing has changed yet.
+    // The user sees first which files would change, and nothing has changed yet. The
+    // button moves when the window has heard what the turn did.
+    test.screen.shows("Review changes, 2 files changed");
     test.screen.click("Put the files back to before: Done.");
     test.screen
         .shows("These files go back to how they were before this turn: a.txt, made.txt.");

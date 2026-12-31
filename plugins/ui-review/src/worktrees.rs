@@ -6,13 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use contract_agent::AgentService;
+use contract_ui::UiShell;
 use contract_workspace::{WorkspaceError, WorkspaceService, Worktree};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::button::ButtonVariants as _;
+use gpui_component::h_flex;
+use ui_native_api::look::{button, colors, settings, u};
 use ui_native_api::on_runtime;
 
 /// How old the page can be when it is drawn. It is not told when the user opens it.
@@ -29,6 +31,7 @@ pub struct Worktrees {
     plugin: mh_core::Context,
     agent: Arc<dyn AgentService>,
     files: Arc<dyn WorkspaceService>,
+    shell: Arc<dyn UiShell>,
     rows: Option<Result<Vec<Row>, String>>,
     error: Option<String>,
     /// The worktree that the user is asked about once more, and whether it has changes
@@ -43,12 +46,14 @@ impl Worktrees {
         plugin: mh_core::Context,
         agent: Arc<dyn AgentService>,
         files: Arc<dyn WorkspaceService>,
+        shell: Arc<dyn UiShell>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut page = Self {
             plugin,
             agent,
             files,
+            shell,
             rows: None,
             error: None,
             removing: None,
@@ -122,7 +127,6 @@ impl Worktrees {
     }
 
     fn row(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
         let path = row.tree.path.clone();
         let name = path.display().to_string();
         let usage = match row.is_used {
@@ -130,52 +134,57 @@ impl Worktrees {
             false => "no session works in it",
         };
         let about = format!(
-            "Branch {} from {} of {}, {usage}",
-            row.tree.branch,
+            "From {} of {} \u{b7} {usage}",
             row.tree.base,
             row.tree.repo.display()
         );
-        let line = h_flex()
+        let asked = self.removing.as_ref().filter(|(asked, _)| *asked == path);
+        let buttons = h_flex().gap(u(8.));
+        let buttons = match asked {
+            Some((_, force)) => {
+                let (force, gone) = (*force, path.clone());
+                let remove = cx.listener(move |this: &mut Self, _, _, cx| {
+                    this.remove(gone.clone(), force, cx);
+                });
+                let keep = cx.listener(|this: &mut Self, _, _, cx| {
+                    this.removing = None;
+                    cx.notify();
+                });
+                let label = match force {
+                    true => "Remove with its changes",
+                    false => "Remove",
+                };
+                let yes = button(("gone", at), label).danger();
+                let yes = yes.accessibility_label(format!("{label}: {name}"));
+                buttons
+                    .child(yes.on_click(remove))
+                    .child(button(("keep", at), "Keep").on_click(keep))
+            }
+            None => {
+                let ask = cx.listener(move |this: &mut Self, _, _, cx| {
+                    this.removing = Some((path.clone(), false));
+                    cx.notify();
+                });
+                let remove = button(("remove", at), "Remove");
+                let remove = remove.accessibility_label(format!("Remove the worktree {name}"));
+                buttons.child(remove.on_click(ask))
+            }
+        };
+        // The end of the path says more than its start.
+        let place = div()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis_start()
+            .child(name.clone());
+        let title = div().truncate().child(row.tree.branch.clone());
+        let about = gpui_component::v_flex()
+            .child(place)
+            .child(div().truncate().child(about));
+        settings::row(title, about, buttons, cx)
             .id(("tree", at))
             .role(Role::Group)
             .aria_label(format!("Worktree {name}, {usage}"))
-            .w_full()
-            .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(name.clone()))
-                    .child(div().truncate().text_sm().text_color(muted).child(about)),
-            );
-        if let Some((_, force)) = self.removing.as_ref().filter(|(asked, _)| *asked == path) {
-            let (force, gone) = (*force, path.clone());
-            let remove = cx.listener(move |this: &mut Self, _, _, cx| {
-                this.remove(gone.clone(), force, cx);
-            });
-            let keep = cx.listener(|this: &mut Self, _, _, cx| {
-                this.removing = None;
-                cx.notify();
-            });
-            let label = match force {
-                true => "Remove with its changes",
-                false => "Remove",
-            };
-            let yes = Button::new(("gone", at)).label(label).danger().small();
-            let yes = yes.accessibility_label(format!("{label}: {name}"));
-            let no = Button::new(("keep", at)).label("Keep").ghost().small();
-            return line
-                .child(yes.on_click(remove))
-                .child(no.on_click(keep))
-                .into_any_element();
-        }
-        let ask = cx.listener(move |this: &mut Self, _, _, cx| {
-            this.removing = Some((path.clone(), false));
-            cx.notify();
-        });
-        let remove = Button::new(("remove", at)).label("Remove").ghost().small();
-        let remove = remove.accessibility_label(format!("Remove the worktree {name}"));
-        line.child(remove.on_click(ask)).into_any_element()
+            .into_any_element()
     }
 }
 
@@ -184,20 +193,11 @@ impl Render for Worktrees {
         if self.asked_at.elapsed() > FRESH {
             self.load(cx);
         }
-        let muted = cx.theme().muted_foreground;
-        // A screen reader gets these lines too.
-        let about = |text: String| {
-            let line = div()
-                .id(gpui::SharedString::from(text.clone()))
-                .role(Role::Status)
-                .aria_label(text.clone());
-            line.text_sm().text_color(muted).child(text)
-        };
         let rows: Vec<AnyElement> = match &self.rows {
-            None => vec![about("Loading the worktrees".to_string()).into_any_element()],
-            Some(Err(error)) => vec![about(error.clone()).into_any_element()],
+            None => vec![settings::empty_row("Loading the worktrees", cx)],
+            Some(Err(error)) => vec![settings::empty_row(error.clone(), cx)],
             Some(Ok(rows)) if rows.is_empty() => {
-                vec![about("mh made no worktree.".to_string()).into_any_element()]
+                vec![settings::empty_row("mh made no worktree.", cx)]
             }
             Some(Ok(rows)) => {
                 let rows = rows.iter().enumerate();
@@ -209,24 +209,16 @@ impl Render for Worktrees {
                 .id("error")
                 .role(Role::Alert)
                 .aria_label(error.clone());
-            line.text_color(cx.theme().danger).child(error)
+            line.text_color(colors(cx).red).child(error)
         });
-        v_flex()
-            .id("worktrees")
-            .role(Role::Group)
-            .aria_label("Worktrees")
-            .w_full()
-            .max_w(px(720.))
-            .gap_3()
-            .p_6()
-            .child(div().text_xl().child("Worktrees"))
-            .child(about(
-                "A new session can work in its own worktree, with a new branch. The worktree \
-                 stays when the session is archived or deleted. Removing it here keeps its \
-                 branch."
-                    .to_string(),
-            ))
-            .children(error)
-            .children(rows)
+        settings::page(
+            "Worktrees",
+            "A new session can work in its own worktree, with a new branch. The worktree stays \
+             when the session is archived or deleted. Removing it here keeps its branch.",
+            &self.shell.machine(),
+            cx,
+        )
+        .children(error)
+        .child(settings::rows(rows, cx))
     }
 }

@@ -29,15 +29,15 @@ const IN_PLAN_MODE: &str = "The session is in plan mode. You cannot change anyth
 /// The three things that the user can do with a plan, in this order.
 const CHOICES: [(&str, &str); 3] = [
     (
-        "Start, and ask before each change",
+        "Start, ask before edits",
         "The agent asks before it changes a file or runs a command.",
     ),
     (
-        "Start, and do not ask for changes of files",
+        "Start, allow edits",
         "The agent asks only before it runs a command.",
     ),
     (
-        "Go on with the plan",
+        "Keep planning",
         "Nothing is changed. Write what the plan should have.",
     ),
 ];

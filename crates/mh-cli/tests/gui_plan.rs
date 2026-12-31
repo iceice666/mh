@@ -38,10 +38,6 @@ fn a_plan_in_the_window() {
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1300.0, 1000.0);
-    test.screen.click("Tasks");
-    test.screen
-        .shows("The plan of the agent shows here when the session has started.");
-
     // The user chooses plan mode for the new session.
     test.screen.click("Ask before changes");
     test.screen.click("Plan");
@@ -51,8 +47,10 @@ fn a_plan_in_the_window() {
     // The plan of the model is a question, with what the user can do with it.
     test.screen
         .shows("Question: The agent proposes this plan:\n\nRaise the limit to 20.");
+    test.screen.click("Tasks");
     test.screen
-        .click("Start, and do not ask for changes of files");
+        .shows("The agent has made no plan in this session.");
+    test.screen.click("Start, allow edits");
     // The mode of the session changed, and the same turn goes on.
     test.screen.shows("Accept edits");
     test.screen.shows("In progress: Read the code");
@@ -74,10 +72,10 @@ fn a_plan_in_the_window() {
     assert!(!test.screen.has("Approve"));
     test.screen.shows("No task was given to another agent.");
 
-    // A new session has no plan.
+    // A new session has no plan, and no place for one.
     test.screen.click("New session");
     test.screen
-        .shows("The plan of the agent shows here when the session has started.");
+        .until("no plan", |screen| !screen.has("Plan and tasks"));
     test.wait(async move { runtime.shutdown().await });
 }
 

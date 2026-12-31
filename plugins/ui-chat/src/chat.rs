@@ -4,17 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use contract_agent::{
-    AgentError, AgentService, Answer, Effort, Image, MAX_INPUT_BYTES, Mode, ModelId, ModelInfo,
-    QueueKind, RequestKey, Seq, SessionEvent, SessionId, SessionItem, TurnId, UnqueueReason,
-    WhenBusy,
+    AgentError, AgentId, AgentInfo, AgentService, Answer, Effort, Image, MAX_INPUT_BYTES, Mode,
+    ModelId, ModelInfo, QueueKind, RequestKey, Seq, SessionEvent, SessionId, SessionItem, TurnId,
+    UnqueueReason, WhenBusy,
 };
+use contract_remote::Connections;
 use contract_ui::{Insert, Prefs, UiShell, WhileBusy};
 use contract_workspace::{RestorePoint, Scope, WorkspaceService};
 use gpui::{
-    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Div, Entity,
+    ExternalPaths, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, Role, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
+    px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{
@@ -22,16 +24,19 @@ use gpui_component::input::{
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_component::progress::ProgressCircle;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use mh_core::Context as Plugin;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
+use ui_native_api::look::{self, IconName, colors, icon, icon_button, short_path, u};
 use ui_native_api::{Followed, follow, on_runtime};
 
 use crate::choice::{Choice, Choices};
 use crate::directory::{Directory, Done};
-use crate::row::{Row, RowEvent};
-use crate::send::{Prompt, Start, answer, respond};
+use crate::machine::Machine;
+use crate::row::{Changed, Row, RowEvent};
+use crate::send::{self, Prompt, Start, answer, respond};
 use crate::transcript::{Change, Returned, Transcript, Waiting, readable, tokens};
 use crate::tree::Tree;
 
@@ -62,6 +67,16 @@ enum After {
     Resend(WhenBusy),
 }
 
+/// What the view needs from the other plugins.
+pub struct Services {
+    pub plugin: Plugin,
+    pub agent: Arc<dyn AgentService>,
+    pub files: Arc<dyn WorkspaceService>,
+    pub shell: Arc<dyn UiShell>,
+    /// The servers that the client knows. `None` when the agent is in this process.
+    pub servers: Option<Arc<dyn Connections>>,
+}
+
 pub struct Chat {
     plugin: Plugin,
     agent: Arc<dyn AgentService>,
@@ -84,6 +99,8 @@ pub struct Chat {
     /// Why something did not work.
     error: Option<String>,
     models: Vec<ModelInfo>,
+    agents: Vec<AgentInfo>,
+    machine: Machine,
     /// What a new session starts with.
     choices: Choices,
     choice: Choice,
@@ -107,6 +124,8 @@ pub struct Chat {
     ended: Option<TurnId>,
     /// The message that the user wants to see, until its session is all there.
     wanted: Option<(SessionId, Seq)>,
+    /// The home directory on the machine of the agent, for short paths.
+    home: Option<PathBuf>,
     /// Reads the events of the session. It ends when it is replaced.
     _follow: Option<Task<()>>,
     /// The place that the drafts belong to.
@@ -133,23 +152,30 @@ fn draft_name(session: &Option<SessionId>) -> String {
 
 impl Chat {
     pub fn new(
-        plugin: Plugin,
-        agent: Arc<dyn AgentService>,
-        files: Arc<dyn WorkspaceService>,
-        shell: Arc<dyn UiShell>,
+        services: Services,
         choices: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Services {
+            plugin,
+            agent,
+            files,
+            shell,
+            servers,
+        } = services;
+        let machine = Machine {
+            plugin: plugin.clone(),
+            shell: shell.clone(),
+            servers,
+        };
         let tree = {
             let (plugin, agent, files) = (plugin.clone(), agent.clone(), files.clone());
             cx.new(|_| Tree::new(plugin, agent, files))
         };
         let input = cx.new(|cx| {
-            let mut input = TextareaState::new(window, cx)
-                .placeholder("Ask for something")
-                .submit_on_enter(true);
-            input.set_auto_grow(3, 12, cx);
+            let mut input = TextareaState::new(window, cx).submit_on_enter(true);
+            input.set_auto_grow(2, 12, cx);
             input
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -282,6 +308,8 @@ impl Chat {
             is_sending: false,
             error: None,
             models: Vec::new(),
+            agents: Vec::new(),
+            machine,
             choice: choices.get(),
             choices,
             mine: HashSet::new(),
@@ -293,6 +321,7 @@ impl Chat {
             search: 0,
             ended: None,
             wanted: None,
+            home: None,
             _follow: None,
             _tasks: [
                 switch,
@@ -316,6 +345,7 @@ impl Chat {
             return;
         }
         self.place = place;
+        self.home = None;
         self.choices.load_again();
         self.drafts = drafts(&self.shell);
         let new = self.drafts.remove(&None).unwrap_or_default();
@@ -357,6 +387,15 @@ impl Chat {
     fn show(&mut self, session: Option<SessionId>, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_place(window, cx);
         self.load_models(cx);
+        self.load_home(cx);
+        let (lines, hint) = match session.is_some() {
+            true => (2, "Reply \u{2014} @ adds a file"),
+            false => (4, "Describe the task \u{2014} drop pictures anywhere"),
+        };
+        self.input.update(cx, |input, cx| {
+            input.set_auto_grow(lines, 12, cx);
+            input.set_placeholder(hint, window, cx);
+        });
         if session.is_none() {
             self.directory
                 .update(cx, |directory, cx| directory.start(window, cx));
@@ -446,6 +485,25 @@ impl Chat {
         has_any
     }
 
+    /// Lets the user choose pictures from the files of this machine.
+    fn attach(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn(async move |chat, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let read = cx.background_spawn(async move { pictures_in(&paths) });
+            let pictures = read.await;
+            let _ = chat.update(cx, |chat: &mut Self, cx| chat.add_pictures(pictures, cx));
+        })
+        .detach();
+    }
+
     /// The pictures that wait for the next message, and why the model would not take
     /// them, before the user sends them.
     fn picture_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -453,6 +511,7 @@ impl Chat {
         if pictures.is_empty() {
             return None;
         }
+        let c = colors(cx);
         let mut chips = Vec::new();
         for (at, picture) in pictures.iter().enumerate() {
             let n = at + 1;
@@ -470,15 +529,28 @@ impl Chat {
                 }
                 cx.notify();
             });
-            let button = Button::new(("no-picture", at))
-                .label("\u{d7}")
-                .ghost()
-                .xsmall();
-            let button = button.accessibility_label(format!("Remove picture {n}"));
-            let label = format!("Picture {n}: {kind}, {size} KB");
-            let chip = h_flex().id(("picture", at)).role(Role::Note);
-            let chip = chip.aria_label(label.clone()).gap_1().text_sm();
-            chips.push(chip.child(label).child(button.on_click(remove)));
+            let button = icon_button(
+                ("no-picture", at),
+                icon(IconName::X, 11.),
+                format!("Remove picture {n}"),
+            );
+            let about = format!("{kind}, {size} KB");
+            let chip = h_flex()
+                .id(("picture", at))
+                .role(Role::Note)
+                .aria_label(format!("Picture {n}: {about}"))
+                .h(u(26.))
+                .pl(u(8.))
+                .pr(u(3.))
+                .gap(u(5.))
+                .rounded(u(6.))
+                .border_1()
+                .border_color(c.edge)
+                .text_size(u(12.))
+                .child(icon(IconName::Image, 12.))
+                .child(about)
+                .child(button.size(u(20.)).on_click(remove));
+            chips.push(chip);
         }
         let (model, _, _) = self.settings();
         let taken = self.info(&model).map(|info| info.images.as_slice());
@@ -489,11 +561,11 @@ impl Chat {
             let text = "The model of this session does not take these pictures. Choose \
                         another model, or take them out.";
             let line = div().id("no-pictures").role(Role::Alert).aria_label(text);
-            line.text_sm().text_color(cx.theme().danger).child(text)
+            line.text_size(u(12.)).text_color(c.red).child(text)
         });
-        let all = v_flex().gap_1();
-        let all = all.child(h_flex().flex_wrap().gap_2().children(chips));
-        Some(all.children(problem).into_any_element())
+        let chips = h_flex().flex_wrap().gap(u(6.)).children(chips);
+        let all = v_flex().gap(u(6.)).child(chips).children(problem);
+        Some(all.into_any_element())
     }
 
     /// Asks whether the directory of the new session is a repository, where the
@@ -556,27 +628,46 @@ impl Chat {
         if self.found.is_empty() {
             return None;
         }
-        let mut buttons = Vec::new();
+        let c = colors(cx);
+        let mut rows = Vec::new();
         for (at, path) in self.found.iter().enumerate() {
             let name = path.display().to_string();
             let of = path.clone();
             let pick = cx.listener(move |chat: &mut Self, _, window, cx| {
                 chat.pick(&of, window, cx);
             });
-            let button = Button::new(("found", at)).label(name.clone());
-            let button = button.ghost().xsmall().justify_start();
-            buttons.push(
-                button
-                    .accessibility_label(format!("File {name}"))
-                    .on_click(pick),
-            );
+            let content = h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(u(8.))
+                .child(icon(IconName::File, 13.).text_color(c.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(u(12.))
+                        .child(name.clone()),
+                );
+            let row = look::row(("found", at), format!("File {name}"), false, content);
+            rows.push(row.h(u(28.)).on_click(pick));
         }
-        let list = v_flex().id("files-found").role(Role::Group);
-        let list = list.aria_label("Files that fit").w_full();
-        Some(list.children(buttons).into_any_element())
+        let list = v_flex()
+            .id("files-found")
+            .role(Role::Group)
+            .aria_label("Files that fit")
+            .w_full()
+            .p(u(4.))
+            .rounded(u(8.))
+            .border_1()
+            .border_color(c.edge)
+            .bg(cx.theme().popover)
+            .children(rows);
+        Some(list.into_any_element())
     }
 
-    /// Asks how many files a turn changed, for the row at its end.
+    /// Asks what a turn changed, for the row at its end.
     fn count_changes(&mut self, turn: TurnId, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -592,7 +683,12 @@ impl Chat {
         cx.spawn(async move |_, cx| {
             // Without an answer the row says nothing about files.
             if let Ok(Ok(changes)) = changes.await {
-                row.update(cx, |row, cx| row.set_changed(changes.len(), cx));
+                let changed = Changed {
+                    files: changes.len(),
+                    added: changes.iter().map(|change| change.added as usize).sum(),
+                    removed: changes.iter().map(|change| change.removed as usize).sum(),
+                };
+                row.update(cx, |row, cx| row.set_changed(changed, cx));
             }
         })
         .detach();
@@ -688,7 +784,8 @@ impl Chat {
             Change::New => {
                 // Several changes of one event: the entry can be complete by now.
                 let entry = entries[self.rows.len()].clone();
-                let row = cx.new(|cx| Row::new(entry, cx));
+                let place = self.cwd();
+                let row = cx.new(|cx| Row::new(entry, place, cx));
                 cx.subscribe_in(&row, window, Self::on_row).detach();
                 self.rows.push(row);
                 self.scroller.update(cx, |state, cx| state.append(1, cx));
@@ -894,6 +991,11 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let text = match item {
+            Insert::Directory(path) => {
+                self.directory
+                    .update(cx, |directory, cx| directory.go(&path, window, cx));
+                return self.look_for_branches(cx);
+            }
             Insert::Text(text) => text,
             Insert::File(path) => path.to_string_lossy().into_owned(),
             Insert::Comment { path, lines, text } => {
@@ -938,6 +1040,7 @@ impl Chat {
             return;
         }
         let start = Start {
+            agent: Some(self.agent_of_now()),
             model: self.choice.model.clone(),
             effort: self.choice.effort.clone(),
             mode: self.choice.mode,
@@ -1097,31 +1200,102 @@ impl Chat {
 
     fn load_models(&mut self, cx: &mut Context<Self>) {
         let agent = self.agent.clone();
-        let models = on_runtime(&self.plugin, async move { agent.list_models().await });
+        let asked = on_runtime(&self.plugin, async move {
+            (agent.list_models().await, agent.list_agents().await)
+        });
         self._models = cx.spawn(async move |chat, cx| {
-            if let Ok(Ok(models)) = models.await {
-                let _ = chat.update(cx, |chat, cx| {
-                    chat.models = models;
-                    cx.notify();
-                });
-            }
+            let Ok((models, agents)) = asked.await else {
+                return;
+            };
+            let _ = chat.update(cx, |chat, cx| {
+                // Without an answer, what is known stays.
+                chat.models = models.unwrap_or(std::mem::take(&mut chat.models));
+                chat.agents = agents.unwrap_or(std::mem::take(&mut chat.agents));
+                cx.notify();
+            });
         });
     }
 
-    /// Where the agent works: a choice for a new session, a fact for the others.
-    fn directory(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if self.session.is_none() {
-            return Some(self.directory.clone().into_any_element());
+    /// Asks where the home directory is on the machine of the agent.
+    fn load_home(&mut self, cx: &mut Context<Self>) {
+        if self.home.is_some() {
+            return;
         }
+        let agent = self.agent.clone();
+        let listing = on_runtime(&self.plugin, async move {
+            agent.list_directories(Some(PathBuf::from("~"))).await
+        });
+        let place = self.place.clone();
+        cx.spawn(async move |chat, cx| {
+            // Without an answer the paths are only longer.
+            let Ok(Ok(listing)) = listing.await else {
+                return;
+            };
+            let _ = chat.update(cx, |chat: &mut Self, cx| {
+                if chat.place != place {
+                    return;
+                }
+                chat.home = Some(listing.path.clone());
+                chat.directory.update(cx, |directory, cx| {
+                    directory.set_home(listing.path, cx);
+                });
+                let place = chat.cwd();
+                for row in &chat.rows {
+                    row.update(cx, |row, cx| row.set_place(place.clone(), cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Where the agent works in the session on the screen, as a short path.
+    fn cwd(&self) -> Option<SharedString> {
         let cwd = self.transcript.cwd.as_ref()?;
-        let cwd = readable(&cwd.to_string_lossy());
-        let line = div()
-            .id("directory")
-            .role(Role::Label)
-            .aria_label(format!("Directory {cwd}"));
-        let color = cx.theme().muted_foreground;
-        let line = line.min_w_0().truncate().text_sm().text_color(color);
-        Some(line.child(cwd).into_any_element())
+        let short = short_path(cwd, self.home.as_deref());
+        Some(readable(&short).into())
+    }
+
+    /// Below the input: where the agent works, and what the keys do.
+    fn below(&self, cx: &Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let cwd = self.transcript.cwd.as_ref();
+        let whole = cwd.map(|cwd| readable(&cwd.to_string_lossy()));
+        let place = self.cwd().map(|short| {
+            let line = h_flex()
+                .id("directory")
+                .role(Role::Label)
+                .aria_label(format!("Directory {}", whole.unwrap_or_default()))
+                .min_w_0()
+                .gap(u(5.));
+            line.child(icon(IconName::Folder, 12.)).child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .child(short),
+            )
+        });
+        let is_running = self.transcript.turn.is_some();
+        let hint = match (is_running, self.prefs.general.enter_while_busy) {
+            (false, _) => "Enter sends",
+            (true, WhileBusy::Queue) => "Enter queues while the agent works",
+            (true, WhileBusy::Steer) => "Enter steers while the agent works",
+        };
+        h_flex()
+            .w_full()
+            .px(u(4.))
+            .gap(u(12.))
+            .text_size(u(12.))
+            .text_color(c.muted)
+            .child(h_flex().flex_1().min_w_0().children(place))
+            .child(
+                div()
+                    .flex_none()
+                    .child(format!("{hint} \u{b7} Shift+Enter for a new line")),
+            )
+            .into_any_element()
     }
 
     /// The model, the effort and the mode of the session on the screen, or of the next
@@ -1138,6 +1312,54 @@ impl Chat {
                 (of.model.clone(), of.effort.clone(), of.mode)
             }
         }
+    }
+
+    /// The agent of the session on the screen, or of the next new one. One that is gone
+    /// since the last time cannot start a session.
+    fn agent_of_now(&self) -> AgentId {
+        let all = &self.agents;
+        let is_there = |id: &AgentId| all.is_empty() || all.iter().any(|agent| agent.id == *id);
+        let chosen = match self.session {
+            Some(_) => self.transcript.agent.clone(),
+            None => self.choice.agent.clone().filter(is_there),
+        };
+        chosen.unwrap_or_else(|| AgentId::new(send::DEFAULT))
+    }
+
+    /// Which agent works. Only a new session can have another one.
+    fn agent_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let now = self.agent_of_now();
+        let label = format!("Agent {now}");
+        let shown = div().child(now.to_string());
+        if self.session.is_some() {
+            let shown = shown.id("agent").role(Role::Label).aria_label(label);
+            return shown.px(u(7.)).into_any_element();
+        }
+        let (chat, agents) = (cx.weak_entity(), self.agents.clone());
+        let button = chooser("agent", label, shown, cx);
+        let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+            for agent in &agents {
+                let (chat, id) = (chat.clone(), agent.id.clone());
+                let (name, about) = (agent.id.to_string(), agent.description.clone());
+                let label = format!("Agent {name}: {about}");
+                let item = PopupMenuItem::element(move |_, cx| {
+                    let about = div()
+                        .text_size(u(12.))
+                        .text_color(colors(cx).muted)
+                        .child(about.clone());
+                    v_flex().py(u(2.)).child(name.clone()).child(about)
+                });
+                let item = item.accessibility_label(label).checked(agent.id == now);
+                menu = menu.item(item.on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    let _ = chat.update(cx, |chat, _| {
+                        chat.choices.change(|choice| choice.agent = Some(id));
+                    });
+                }));
+            }
+            menu
+        });
+        menu.into_any_element()
     }
 
     /// What the list of the models says about a model. `None` is the default one, which
@@ -1208,8 +1430,16 @@ impl Chat {
             }
         }
         let chat = cx.weak_entity();
-        let button = Button::new("model").label(label(&current)).ghost().small();
-        let menu = button.dropdown_menu(move |menu, _, _| {
+        // The name of the provider is in the menu.
+        let short = current.as_ref().map(|model| model.model.clone());
+        let shown = div().max_w(u(220.)).truncate();
+        let shown = shown.child(short.unwrap_or_else(|| label(&None)));
+        // The effort stands right behind it, and has the arrow for both.
+        let button = match self.efforts().is_empty() {
+            true => chooser("model", label(&current), shown, cx),
+            false => chooser_without_arrow("model", label(&current), shown, cx).pr(u(2.)),
+        };
+        let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
             let item = |model: Option<ModelId>| {
                 let (chat, new, effort) = (chat.clone(), model.clone(), effort.clone());
                 let item = PopupMenuItem::new(label(&model)).checked(model == current);
@@ -1236,10 +1466,16 @@ impl Chat {
         menu.into_any_element()
     }
 
+    /// The levels of the reasoning effort that the model of now has.
+    fn efforts(&self) -> &[Effort] {
+        let (model, _, _) = self.settings();
+        self.info(&model).map_or(&[], |info| &info.efforts)
+    }
+
     /// The reasoning effort, for a model that has levels.
     fn effort_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (model, current, _) = self.settings();
-        let efforts = self.info(&model)?.efforts.clone();
+        let efforts = self.efforts().to_vec();
         if efforts.is_empty() {
             return None;
         }
@@ -1248,8 +1484,12 @@ impl Chat {
             None => "Default effort".to_string(),
         };
         let chat = cx.weak_entity();
-        let button = Button::new("effort").label(label(&current)).ghost().small();
-        let menu = button.dropdown_menu(move |mut menu, _, _| {
+        let short = current.as_ref().map(|effort| effort.to_string());
+        let short = short.unwrap_or_else(|| "default effort".to_string());
+        let shown = div().text_color(colors(cx).muted);
+        let shown = shown.child(format!("\u{b7} {short}"));
+        let button = chooser("effort", label(&current), shown, cx).pl(u(2.));
+        let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
             let all = std::iter::once(None).chain(efforts.iter().cloned().map(Some));
             for effort in all {
                 let (chat, model, new) = (chat.clone(), model.clone(), effort.clone());
@@ -1267,11 +1507,15 @@ impl Chat {
     fn mode_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let (_, _, current) = self.settings();
         let chat = cx.weak_entity();
-        let button = Button::new("mode")
-            .label(mode_label(current))
-            .ghost()
-            .small();
-        let menu = button.dropdown_menu(move |mut menu, _, _| {
+        let shown = h_flex()
+            .gap(u(5.))
+            .child(icon(IconName::Shield, 13.))
+            .child(match current {
+                Mode::Ask => "Ask first",
+                other => mode_label(other),
+            });
+        let button = chooser("mode", mode_label(current).to_string(), shown, cx);
+        let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
             for mode in [Mode::Ask, Mode::AcceptEdits, Mode::Full, Mode::Plan] {
                 let chat = chat.clone();
                 let item = PopupMenuItem::new(mode_label(mode)).checked(mode == current);
@@ -1284,101 +1528,306 @@ impl Chat {
         menu.into_any_element()
     }
 
-    /// How full the context of the model is.
+    /// How full the context of the model is: a ring, when the size is known.
     fn context(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let used = self.transcript.context;
         if used == 0 {
             return None;
         }
-        let (model, _, _) = self.settings();
+        let c = colors(cx);
+        // The window does not know which model is the default one, but the last reply
+        // says who wrote it.
+        let model = self.settings().0.or(self.transcript.answered_by.clone());
         let window = self.info(&model).and_then(|info| info.context_window);
         let text = match window {
             Some(window) => format!("{} of {}", tokens(used), tokens(window)),
             None => tokens(used),
         };
-        let line = div().id("context").role(Role::Status);
-        let line = line.aria_label(format!("Context in the input {text}"));
-        let color = cx.theme().muted_foreground;
-        Some(
-            line.text_xs()
-                .text_color(color)
-                .child(text)
-                .into_any_element(),
-        )
+        let part = window.filter(|window| *window > 0);
+        let part = part.map(|window| (used as f32 / window as f32 * 100.0).min(100.0));
+        let ring = part.map(|part| {
+            let ring = ProgressCircle::new("ring").value(part).color(c.text);
+            ring.with_size(u(16.).to_pixels(cx.theme().font_size))
+        });
+        let shown = part.map_or(tokens(used), |part| format!("{part:.0}%"));
+        let line = h_flex()
+            .id("context")
+            .role(Role::Status)
+            .aria_label(format!("Context in the input {text}"))
+            .flex_none()
+            .gap(u(6.))
+            .mr(u(6.))
+            .text_color(c.muted)
+            .children(ring)
+            .child(shown);
+        Some(line.into_any_element())
     }
 
     /// The inputs that wait for the turn, each with what the user can do with it.
-    fn queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.transcript.queue.is_empty() {
-            return None;
-        }
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
-        let rows = self
-            .transcript
-            .queue
-            .iter()
-            .enumerate()
-            .map(|(at, waiting)| {
-                let (kind, other, switch) = match waiting.how {
-                    QueueKind::Queue => ("Queued", WhenBusy::Steer, "Steer"),
-                    QueueKind::Steer => ("Steers", WhenBusy::Queue, "Queue"),
-                };
-                let text: String = readable(&waiting.text).chars().take(200).collect();
-                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let text = match waiting.images.len() {
-                    0 => text,
-                    1 => format!("{text} (1 picture)").trim().to_string(),
-                    n => format!("{text} ({n} pictures)").trim().to_string(),
-                };
-                let act = |after: fn(WhenBusy) -> Option<After>| {
-                    let waiting = waiting.clone();
-                    cx.listener(move |chat: &mut Self, _, _, _| {
-                        chat.unqueue(&waiting, after(other))
-                    })
-                };
-                let button = |id: &'static str, label: &str, what: String| {
-                    let button = Button::new((id, at))
-                        .label(label.to_string())
-                        .ghost()
-                        .xsmall();
-                    button.accessibility_label(what)
-                };
-                let line = div().id(("waiting", at)).role(Role::Status);
-                let line = line.aria_label(format!("{kind}: {text}"));
-                h_flex()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_md()
-                    .text_sm()
-                    .child(div().flex_none().text_color(muted).child(kind))
-                    .child(line.flex_1().min_w_0().truncate().child(text.clone()))
-                    .child(
-                        button("edit", "Edit", format!("Edit the waiting message {text}"))
-                            .on_click(act(|_| Some(After::Edit))),
-                    )
-                    .child(
-                        button(
-                            "switch",
-                            switch,
-                            format!("{switch} the waiting message {text}"),
-                        )
-                        .on_click(act(|other| Some(After::Resend(other)))),
-                    )
-                    .child(
-                        button(
-                            "remove",
-                            "Remove",
-                            format!("Remove the waiting message {text}"),
-                        )
-                        .on_click(act(|_| None)),
-                    )
-            });
-        Some(v_flex().gap_1().children(rows).into_any_element())
+    fn queue(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = colors(cx);
+        let waiting = self.transcript.queue.iter().enumerate();
+        let rows = waiting.map(|(at, waiting)| {
+            let (kind, other, switch, act_name) = match waiting.how {
+                QueueKind::Queue => ("Queued", WhenBusy::Steer, "Steer", "Send now"),
+                QueueKind::Steer => ("Steers", WhenBusy::Queue, "Queue", "Send later"),
+            };
+            let text: String = readable(&waiting.text).chars().take(200).collect();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = match waiting.images.len() {
+                0 => text,
+                1 => format!("{text} (1 picture)").trim().to_string(),
+                n => format!("{text} ({n} pictures)").trim().to_string(),
+            };
+            let act = |after: fn(WhenBusy) -> Option<After>| {
+                let waiting = waiting.clone();
+                cx.listener(move |chat: &mut Self, _, _, _| chat.unqueue(&waiting, after(other)))
+            };
+            let small = |id: &'static str, name: IconName, what: String| {
+                icon_button((id, at), icon(name, 12.), what).size(u(20.))
+            };
+            let line = div()
+                .id(("waiting", at))
+                .role(Role::Status)
+                .aria_label(format!("{kind}: {text}"));
+            let switch = Button::new(("switch", at))
+                .ghost()
+                .h(u(20.))
+                .px(u(4.))
+                .accessibility_label(format!("{switch} the waiting message {text}"))
+                .child(
+                    div()
+                        .text_size(u(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(act_name),
+                );
+            let edit = small(
+                "edit",
+                IconName::Pencil,
+                format!("Edit the waiting message {text}"),
+            );
+            let remove = small(
+                "remove",
+                IconName::X,
+                format!("Remove the waiting message {text}"),
+            );
+            h_flex()
+                .w_full()
+                .px(u(10.))
+                .py(u(6.))
+                .gap(u(8.))
+                .border_1()
+                .border_dashed()
+                .border_color(c.heavy_edge)
+                .rounded(u(8.))
+                .text_size(u(12.))
+                .child(div().flex_none().text_color(c.muted).child(kind))
+                .child(line.flex_1().min_w_0().truncate().child(text.clone()))
+                .child(switch.on_click(act(|other| Some(After::Resend(other)))))
+                .child(edit.on_click(act(|_| Some(After::Edit))))
+                .child(remove.on_click(act(|_| None)))
+                .into_any_element()
+        });
+        rows.collect()
     }
+
+    /// The buttons that stop the turn and that send the message.
+    fn send_buttons(&self, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let is_running = self.transcript.turn.is_some();
+        // A running turn can always be stopped. A text can still be sent then: it waits,
+        // or goes into the turn.
+        let stop = is_running.then(|| {
+            let stop = cx.listener(|chat: &mut Self, _, _, _| chat.stop());
+            Button::new("stop")
+                .size(u(28.))
+                .p_0()
+                .rounded(px(999.))
+                .bg(c.ground)
+                .border_color(c.edge)
+                .tooltip("Stop")
+                .child(div().size(u(9.)).rounded(u(1.5)).bg(c.text))
+                .on_click(stop)
+        });
+        let label = match (is_running, self.prefs.general.enter_while_busy) {
+            (false, _) => "Send",
+            (true, WhileBusy::Queue) => "Queue",
+            (true, WhileBusy::Steer) => "Steer",
+        };
+        let send = cx.listener(|chat: &mut Self, _, window, cx| chat.submit(false, window, cx));
+        let send = Button::new("send")
+            .primary()
+            .size(u(28.))
+            .p_0()
+            .rounded(px(999.))
+            .tooltip(label)
+            .disabled(self.is_sending)
+            .child(icon(IconName::ArrowUp, 14.))
+            .on_click(send);
+        h_flex().flex_none().gap(u(4.)).children(stop).child(send)
+    }
+
+    /// The box with the text, the pictures and the settings of the next message.
+    fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        // A picture in what the user pastes goes next to the text, not into it.
+        let weak = cx.weak_entity();
+        let on_paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
+            let taken = weak.update(cx, |chat, cx| chat.take_clipboard(item, cx));
+            taken.unwrap_or(false)
+        };
+        // Before the input sees the keys: it moves the cursor with them.
+        let up = cx.listener(|chat: &mut Self, _: &MoveUp, window, cx| {
+            if chat.recall(-1, window, cx) {
+                cx.stop_propagation();
+            }
+        });
+        let down = cx.listener(|chat: &mut Self, _: &MoveDown, window, cx| {
+            if chat.recall(1, window, cx) {
+                cx.stop_propagation();
+            }
+        });
+        let text = Textarea::new(&self.input)
+            .appearance(false)
+            .text_size(u(14.))
+            .aria_label("Message")
+            .on_paste(on_paste);
+        // The input passes Enter on after it told about it, and then it would also
+        // become a new line.
+        let text = div()
+            .w_full()
+            .mx(u(-8.))
+            .capture_action(up)
+            .capture_action(down)
+            .on_action(|_: &Enter, _, _| {})
+            .child(text);
+        let add = cx.listener(|chat: &mut Self, _, _, cx| chat.attach(cx));
+        let add = icon_button("attach", icon(IconName::Plus, 15.), "Add pictures").on_click(add);
+        let settings = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(u(2.))
+            .text_size(u(12.))
+            .text_color(c.soft)
+            .child(add.ml(u(-6.)))
+            .child(self.agent_menu(cx))
+            .child(self.model_menu(cx))
+            .children(self.effort_menu(cx))
+            .child(self.mode_menu(cx))
+            // In a narrow window these go to a line of their own, together.
+            .child(
+                h_flex()
+                    .flex_none()
+                    .ml_auto()
+                    .gap(u(2.))
+                    .children(self.context(cx))
+                    .child(self.send_buttons(cx)),
+            );
+        let has_keys = self.input.focus_handle(cx).is_focused(window);
+        v_flex()
+            .w_full()
+            .pl(u(16.))
+            .pr(u(10.))
+            .pt(u(10.))
+            .pb(u(8.))
+            .gap(u(6.))
+            .rounded(u(12.))
+            .border_1()
+            .border_color(if has_keys { c.faint } else { c.heavy_edge })
+            .bg(c.ground)
+            .shadow_xs()
+            .children(self.picture_chips(cx))
+            .child(text)
+            .child(settings)
+    }
+
+    /// What went wrong, and that the conversation is still on its way.
+    fn notes(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let c = colors(cx);
+        if let Some(error) = self.error.clone() {
+            let line = h_flex()
+                .id("error")
+                .role(Role::Alert)
+                .aria_label(error.clone())
+                .w_full()
+                .gap(u(8.))
+                .px(u(12.))
+                .py(u(8.))
+                .rounded(u(8.))
+                .border_1()
+                .border_color(c.red_edge)
+                .bg(c.red_ground)
+                .text_color(c.red)
+                .child(icon(IconName::CircleAlert, 14.))
+                .child(div().flex_1().min_w_0().child(error));
+            return Some(line.into_any_element());
+        }
+        let is_loading = self.session.is_some() && !self.transcript.is_complete;
+        let text = div().px(u(4.)).text_color(c.muted).child("Loading");
+        is_loading.then(|| text.into_any_element())
+    }
+
+    /// The screen of a new session: the text in the middle, and below it where the
+    /// session works.
+    fn start_screen(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let question = "What should the agent work on?";
+        let title = div()
+            .id("question")
+            .role(Role::Heading)
+            .aria_label(question)
+            .text_size(u(22.))
+            .line_height(u(29.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(question);
+        let chips = h_flex()
+            .flex_wrap()
+            .gap(u(6.))
+            .child(self.machine.chip(cx))
+            .child(Directory::chip(&self.directory, cx))
+            .child(self.tree.clone());
+        let column = v_flex()
+            .w_full()
+            .max_w(u(776.))
+            .px(u(28.))
+            .py(u(20.))
+            .gap(u(14.))
+            .child(title)
+            .children(self.notes(cx))
+            .child(self.composer(window, cx))
+            .child(chips)
+            .child(self.directory.clone());
+        // In the middle while there is room, and it scrolls when there is not.
+        div()
+            .id("start")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_h_full()
+                    .items_center()
+                    .justify_center()
+                    .child(column),
+            )
+            .into_any_element()
+    }
+}
+
+/// A button of the settings below the text. A click lists the choices.
+fn chooser(id: &'static str, label: String, shown: Div, cx: &gpui::App) -> Button {
+    let arrow = icon(IconName::ChevronDown, 12.).text_color(colors(cx).muted);
+    let shown = h_flex().gap(u(5.)).child(shown).child(arrow);
+    chooser_without_arrow(id, label, shown, cx)
+}
+
+fn chooser_without_arrow(id: &'static str, label: String, shown: Div, cx: &gpui::App) -> Button {
+    Button::new(id)
+        .ghost()
+        .h(u(28.))
+        .px(u(7.))
+        .text_color(colors(cx).soft)
+        .accessibility_label(label)
+        .child(shown.text_size(u(12.)))
 }
 
 fn mode_label(mode: Mode) -> &'static str {
@@ -1457,7 +1906,21 @@ async fn read(mut items: Items, chat: gpui::WeakEntity<Chat>, cx: &mut gpui::Asy
 }
 
 impl Render for Chat {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dropped = cx.listener(|chat: &mut Self, paths: &ExternalPaths, _, cx| {
+            chat.add_pictures(pictures_in(paths.paths()), cx);
+        });
+        let over = cx.theme().drop_target;
+        // Pictures can be dropped anywhere.
+        let view = v_flex()
+            .size_full()
+            .text_size(u(13.))
+            .on_drop(dropped)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(over));
+        // A new session has nothing above the input, so the input is in the middle.
+        if self.session.is_none() {
+            return view.child(self.start_screen(window, cx));
+        }
         let rows = RefCell::new(cx.processor(|chat: &mut Self, at: usize, _, _| {
             div()
                 .children(chat.rows.get(at).cloned())
@@ -1466,117 +1929,25 @@ impl Render for Chat {
         let list = MessageScroller::new("chat", self.scroller.clone(), move |at, window, cx| {
             (rows.borrow_mut())(at, window, cx)
         });
-        let is_running = self.transcript.turn.is_some();
-        let has_text = !self.input.read(cx).value().trim().is_empty();
-        let send = cx.listener(|chat: &mut Self, _, window, cx| chat.submit(false, window, cx));
-        // A running turn can always be stopped. A text can still be sent then: it waits,
-        // or goes into the turn.
-        let stop = is_running.then(|| {
-            let stop = cx.listener(|chat: &mut Self, _, _, _| chat.stop());
-            Button::new("stop")
-                .label("Stop")
-                .danger()
-                .small()
-                .on_click(stop)
-        });
-        let label = match (is_running, self.prefs.general.enter_while_busy) {
-            (false, _) => "Send",
-            (true, WhileBusy::Queue) => "Queue",
-            (true, WhileBusy::Steer) => "Steer",
-        };
-        let send = (!is_running || has_text).then(|| {
-            let button = Button::new("send").label(label).primary().small();
-            button.disabled(self.is_sending).on_click(send)
-        });
-        let button = h_flex().gap_1().children(stop).children(send);
-        let error = self.error.clone();
-        let is_loading = self.session.is_some() && !self.transcript.is_complete;
-        let is_new = self.session.is_none();
-        let theme = cx.theme();
-        let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
-        // Before the input sees the keys: it moves the cursor with them.
-        // A picture in what the user pastes goes next to the text, not into it.
-        let weak = cx.weak_entity();
-        let on_paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
-            let taken = weak.update(cx, |chat, cx| chat.take_clipboard(item, cx));
-            taken.unwrap_or(false)
-        };
-        let dropped = cx.listener(|chat: &mut Self, paths: &ExternalPaths, _, cx| {
-            chat.add_pictures(pictures_in(paths.paths()), cx);
-        });
-        let up = cx.listener(|chat: &mut Self, _: &MoveUp, window, cx| {
-            if chat.recall(-1, window, cx) {
-                cx.stop_propagation();
-            }
-        });
-        let down = cx.listener(|chat: &mut Self, _: &MoveDown, window, cx| {
-            if chat.recall(1, window, cx) {
-                cx.stop_propagation();
-            }
-        });
-        let composer = v_flex()
-            .on_drop(dropped)
-            .p_3()
-            .gap_2()
-            .when(!is_new, |composer| {
-                composer.border_t_1().border_color(border)
-            })
+        // Each row has its own room at the sides and below.
+        let none = px(0.);
+        let list = list
+            .with_row_style(StyleRefinement::default().px(none).pb(none))
+            .with_list_style(StyleRefinement::default().pt(u(20.)).pb(none));
+        let below = v_flex()
+            .w_full()
+            .max_w(u(776.))
+            .mx_auto()
+            .px(u(28.))
+            .pb(u(14.))
+            .gap(u(8.))
+            .children(self.notes(cx))
             .children(self.queue(cx))
-            .children(self.directory(cx))
-            .children(self.session.is_none().then(|| self.tree.clone()))
             .children(self.files_found(cx))
-            .children(self.picture_chips(cx))
-            .child(
-                // The input passes Enter on after it told about it, and then it
-                // would also become a new line.
-                div()
-                    .capture_action(up)
-                    .capture_action(down)
-                    .on_action(|_: &Enter, _, _| {})
-                    .child(
-                        Textarea::new(&self.input)
-                            .aria_label("Message")
-                            .on_paste(on_paste),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(self.model_menu(cx))
-                            .children(self.effort_menu(cx))
-                            .child(self.mode_menu(cx)),
-                    )
-                    .child(h_flex().gap_2().children(self.context(cx)).child(button)),
-            );
-        let notes = v_flex()
-            .when(is_loading && error.is_none(), |all| {
-                all.child(div().px_4().text_sm().text_color(muted).child("Loading"))
-            })
-            .when_some(error, |all, error| {
-                let line = div()
-                    .id("error")
-                    .role(Role::Alert)
-                    .aria_label(error.clone());
-                all.child(line.px_4().text_sm().text_color(danger).child(error))
-            });
-        // A new session has nothing above the input, so the input is in the middle.
-        if is_new {
-            return v_flex().size_full().justify_center().items_center().child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(760.))
-                    .child(notes)
-                    .child(composer),
-            );
-        }
-        v_flex()
-            .size_full()
-            .child(div().flex_1().min_h_0().child(list.size_full()))
-            .child(notes)
-            .child(composer)
+            .child(self.composer(window, cx))
+            .child(self.below(cx));
+        view.child(div().flex_1().min_h_0().w_full().child(list.size_full()))
+            .child(below)
     }
 }
 

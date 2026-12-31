@@ -166,10 +166,10 @@ fn the_settings_of_the_window() {
     test.screen.click("Appearance");
     test.screen.click("Dark");
     test.screen.click("Larger");
-    test.screen.shows("Text size 17");
+    test.screen.shows("Text size 16");
     let written = std::fs::read_to_string(&file).unwrap();
     assert!(written.contains("theme = \"dark\""), "{written}");
-    assert!(written.contains("font_size = 17.0"), "{written}");
+    assert!(written.contains("font_size = 16.0"), "{written}");
 
     // The next keys with a modifier become the shortcut of a command.
     let toggle = "Show or hide the left sidebar";
@@ -232,10 +232,10 @@ fn the_settings_of_the_window() {
     test.screen.shows("Hide the left sidebar");
     test.screen.click("Settings");
     test.screen.click("Appearance");
-    test.screen.shows("Text size 17");
+    test.screen.shows("Text size 16");
     test.screen.click("Default");
     test.screen
-        .until("the size of before", |screen| !screen.has("Text size 17"));
+        .until("the size of before", |screen| !screen.has("Text size 16"));
     test.screen.press("escape");
     test.screen.shows("Hide the left sidebar");
     test.wait(async move { runtime.shutdown().await });
@@ -279,6 +279,15 @@ fn the_list_of_the_sessions() {
     let name = name.to_string();
     test.screen
         .shows(&format!("Directory {name}, 1 sessions, open"));
+    // A new session can start there, whatever the directory of the agent is.
+    test.screen.click(&format!("New session in {name}"));
+    test.screen.shows("What should the agent work on?");
+    let there = std::fs::canonicalize(dir.path()).unwrap();
+    test.screen.until("the directory", |screen| {
+        says(screen, there.to_str().unwrap())
+    });
+    test.screen.click("First task");
+    test.screen.shows("Answer: Done.");
 
     // A click on the title gives the session another name.
     test.screen.click("Rename First task");
@@ -314,7 +323,7 @@ fn the_list_of_the_sessions() {
 
     // A second session runs while the user looks at the first one.
     test.screen.press("secondary-n");
-    test.screen.shows("Browse");
+    test.screen.shows("What should the agent work on?");
     test.screen.write("Second task");
     test.screen.press("enter");
     test.screen.shows("Second task, running");
@@ -396,7 +405,7 @@ fn the_list_of_the_sessions() {
         !screen.has("Actions for Second task")
     });
     // The conversation of a session that is gone makes room for a new one.
-    test.screen.shows("Directory");
+    test.screen.shows("What should the agent work on?");
     assert!(!test.screen.has("The turn failed"));
     test.wait(async move { runtime.shutdown().await });
 
@@ -457,9 +466,9 @@ fn the_rows_of_a_conversation() {
     test.screen.press("enter");
 
     // The thoughts of the model, and the calls that only look, on one row.
-    test.screen
-        .shows("Thought for 0s Let me look at both files.");
-    test.screen.shows("Looked 3 times");
+    test.screen.shows(
+        "Thought for 0s \u{b7} read 2 files \u{b7} listed 1 directory Let me look at both files.",
+    );
     // A change of a file asks with the change itself. Enter allows it once.
     test.screen.shows("Tool edit_file, waits for you");
     let asked = row(&mut test.screen, "Tool edit_file, waits for you");
@@ -640,7 +649,6 @@ fn the_answers_to_a_request() {
 
     // For this session: the same command does not ask again.
     test.screen.shows("Tool shell, waits for you");
-    assert!(test.screen.has("this session"));
     test.screen.click("Always allow `echo one`");
     test.screen.shows("Tool shell, done echo one two");
     // A rejection with a word for the model.
@@ -665,15 +673,15 @@ fn the_answers_to_a_request() {
     test.screen.write("Second");
     test.screen.press("enter");
     test.screen.shows("Tool write_file, waits for you");
+    test.screen.click("Always allow write_file for");
     test.screen.click("this directory");
-    test.screen.click("Always allow write_file");
     test.screen.shows("Tool write_file, done Wrote a.txt +1 -0");
     test.screen.shows("s \u{b7} 20 in \u{b7} 2 out");
 
     // A new session of the directory: the file is written without a question, and the
     // rule of the other session does not count here.
     test.screen.press("secondary-n");
-    test.screen.shows("Browse");
+    test.screen.shows("What should the agent work on?");
     test.screen.write("Third");
     test.screen.press("enter");
     test.screen.shows("Tool write_file, done Wrote a.txt +1 -0");
@@ -695,7 +703,7 @@ fn the_answers_to_a_request() {
     test.screen.shows("No rule is kept for a directory.");
     test.screen.click("Close the settings");
     test.screen.press("secondary-n");
-    test.screen.shows("Browse");
+    test.screen.shows("What should the agent work on?");
     test.screen.write("Fourth");
     test.screen.press("enter");
     test.screen.shows("Tool write_file, waits for you");
@@ -754,7 +762,7 @@ fn the_model_and_the_mode_of_a_session() {
     let request = llm.last_request();
     assert_eq!(request.model.to_string(), "fake/default");
     assert_eq!(request.effort, Some(Effort("high".into())));
-    test.screen.shows("Context in the input 11 of 200.0k");
+    test.screen.shows("Context in the input 11 of 200k");
     // The answer is there before the turn is done, and no model changes in a turn.
     test.screen.shows("s \u{b7} 20 in \u{b7} 2 out");
 
@@ -786,25 +794,63 @@ fn the_model_and_the_mode_of_a_session() {
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.shows("Answer: Again.");
     test.screen.press("secondary-n");
-    test.screen.shows("Browse");
+    test.screen.shows("What should the agent work on?");
     assert!(test.screen.has("fake/plain") && test.screen.has("Ask before changes"));
+    test.wait(async move { runtime.shutdown().await });
+}
+
+/// The agent `explore` can only look.
+#[test]
+fn a_session_with_another_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    llm.push([Step::Reply(vec![text("It is in the reeds.")])]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.click("Agent default");
+    test.screen
+        .click("Agent explore: Finds something out in the files, and changes nothing.");
+    test.screen
+        .until("the choice", |screen| says(screen, "Agent explore"));
+    test.screen.click("Message");
+    test.screen.write("Where is the heron?");
+    test.screen.press("enter");
+    test.screen.shows("Answer: It is in the reeds.");
+    let tools: Vec<String> = llm
+        .last_request()
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(tools.contains(&"read_file".to_string()), "{tools:?}");
+    assert!(!tools.contains(&"shell".to_string()), "{tools:?}");
+    // The session says who works in it, and the next one begins with the same agent.
+    assert!(says(&mut test.screen, "Agent explore"));
+    test.screen.press("secondary-n");
+    test.screen.shows("What should the agent work on?");
+    assert!(says(&mut test.screen, "Agent explore"));
     test.wait(async move { runtime.shutdown().await });
 }
 
 #[test]
 fn the_keys_and_the_models_in_the_settings() {
-    use contract_agent::ModelInfo;
+    use contract_agent::{Effort, ModelInfo};
 
     let dir = tempfile::tempdir().unwrap();
     let mut test = Test::new(Screen::new());
     let llm = FakeLlm::default();
-    let model = |id: &str| ModelInfo {
+    let model = |id: &str, efforts: &[&str]| ModelInfo {
         id: id.parse().unwrap(),
         context_window: None,
-        efforts: Vec::new(),
+        efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
         images: Vec::new(),
     };
-    *llm.models.lock().unwrap() = vec![model("fake/default"), model("fake/plain")];
+    *llm.models.lock().unwrap() = vec![
+        model("fake/default", &["low", "high"]),
+        model("fake/plain", &[]),
+    ];
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200.0, 800.0);
@@ -813,16 +859,20 @@ fn the_keys_and_the_models_in_the_settings() {
 
     test.screen.press("secondary-,");
     test.screen.click("Models and accounts");
-    test.screen.shows("Provider fake: Has no key.");
-    // A key goes to the agent, and does not stay on the screen.
-    test.screen.click("New key of fake");
+    test.screen.shows("On This ");
+    test.screen.shows("Provider fake: No key.");
+    // A key goes to the agent, and does not stay on the screen. The field for it has
+    // the keys as soon as it is there.
+    test.screen.click("Add an API key for fake");
+    test.screen.shows("New key of fake");
     test.screen.write(" sk-test ");
     test.screen.click("Save the key of fake");
     test.screen.shows("The key of fake is saved");
-    test.screen.shows("Provider fake: Has a key.");
-    assert!(!test.screen.has("sk-test"));
+    test.screen
+        .shows("Provider fake: API key in the file keys/fake");
+    assert!(!test.screen.has("sk-test") && !test.screen.has("New key of fake"));
     test.screen.click("Remove the key of fake");
-    test.screen.shows("Provider fake: Has no key.");
+    test.screen.shows("Provider fake: No key.");
     let keys = llm.keys.lock().unwrap().clone();
     let expected = [("fake", Some("sk-test")), ("fake", None)];
     assert_eq!(
@@ -842,6 +892,31 @@ fn the_keys_and_the_models_in_the_settings() {
     test.screen.shows("fake/default");
     assert!(!test.screen.has("fake/plain"));
     test.screen.press("escape");
+
+    // The model of the next session is the same here and in the conversation.
+    test.screen.press("secondary-,");
+    test.screen.click("Models and accounts");
+    test.screen.shows("Default of the agent");
+    test.screen.click("Choose the default model");
+    test.screen.click("fake/default");
+    test.screen.click("High reasoning effort");
+    test.screen.click("Close the settings");
+    test.screen.shows("Effort high");
+    // The bar at the bottom says the model too.
+    test.screen.until("the model in both places", |screen| {
+        let said = screen.text();
+        said.iter().filter(|said| *said == "fake/default").count() == 2
+    });
+    test.screen.click("fake/default");
+    test.screen.click("Default model");
+    test.screen
+        .until("no levels", |screen| !screen.has("Effort high"));
+    test.screen
+        .until("no model", |screen| !screen.has("fake/default"));
+    test.screen.press("secondary-,");
+    test.screen.click("Models and accounts");
+    test.screen.shows("Default of the agent");
+    assert!(!test.screen.has("High reasoning effort"));
     test.wait(async move { runtime.shutdown().await });
 }
 
@@ -941,7 +1016,7 @@ fn a_directory_for_a_new_session() {
     llm.push([list(), Step::Reply(vec![text("Seen.")])]);
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
-    test.screen.click("Directory");
+    test.screen.click("Choose the directory");
     test.screen.write(project.join("nope").to_str().unwrap());
     // Enter goes on to the message.
     test.screen.press("enter");
@@ -949,7 +1024,7 @@ fn a_directory_for_a_new_session() {
     test.screen.press("enter");
     test.screen.shows("the working directory cannot be used");
     // The message is still there. Only the directory has to be corrected.
-    test.screen.click("Directory");
+    test.screen.click("Choose the directory");
     test.screen.press("secondary-a");
     test.screen.write(project.to_str().unwrap());
     test.screen.press("enter");
@@ -960,15 +1035,18 @@ fn a_directory_for_a_new_session() {
     let real = std::fs::canonicalize(&project).unwrap();
     test.screen.shows(&format!("Directory {}", real.display()));
 
-    // The next session can take the same one from the menu.
+    // The next session can take the same one from the ones of before.
     test.screen.click("New session");
-    test.screen.click("Directory");
+    test.screen.click("Choose the directory");
     test.screen.press("secondary-a");
     test.screen.press("backspace");
-    test.screen.click("Recent");
-    test.screen.press("down");
-    test.screen.press("enter");
-    test.screen.shows(&real.display().to_string());
+    test.screen.click(&format!("Recent {}", real.display()));
+    test.screen
+        .until("a closed panel", |screen| !screen.has("Recent "));
+    test.screen.click("Choose the directory");
+    test.screen.until("the same path", |screen| {
+        says(screen, real.to_str().unwrap())
+    });
     test.wait(async move { runtime.shutdown().await });
 }
 

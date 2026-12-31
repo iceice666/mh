@@ -51,14 +51,12 @@ fn remote(test: &Test, dir: &Path, addr: SocketAddr) -> (Runtime, Plugins) {
     (runtime, plugins)
 }
 
-/// Makes the window large enough for all its parts, and opens the panel if it is
-/// closed.
+/// Makes the window large enough for all its parts, and opens the panel. The start of a
+/// new session has no switch for it, but the shortcut works there too.
 fn open_panel(screen: &mut Screen) {
     screen.resize(1200.0, 800.0);
-    screen.shows("the bottom panel");
-    if screen.has("Show the bottom panel") {
-        screen.click("Show the bottom panel");
-    }
+    assert!(!screen.has("the bottom panel"));
+    screen.press("secondary-j");
     screen.shows("Hide the bottom panel");
 }
 

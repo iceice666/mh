@@ -58,6 +58,12 @@ impl Pane {
     }
 }
 
+/// The order of the tabs. Other views come after these, sorted by their plugin.
+pub const TABS: [&str; 3] = ["review", "files", "tasks"];
+
+/// The views that also have a switch in the title bar, in this order.
+pub const SWITCHES: [&str; 3] = ["review", "terminal", "files"];
+
 /// The slots that the user can close.
 pub const PANES: [Slot; 3] = [Slot::SidebarLeft, Slot::SidebarRight, Slot::PanelBottom];
 

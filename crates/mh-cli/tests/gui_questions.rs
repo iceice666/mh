@@ -57,7 +57,7 @@ fn the_user_answers_the_agent() {
 
     // One option: a click is the answer. The status says that the session waits.
     test.screen.shows("Question: Which database?");
-    test.screen.shows("Waits for you");
+    test.screen.shows("Waiting for an answer");
     test.screen.click("Postgres");
     test.screen.shows("Question: Which database? You: Postgres");
     // Several options: the user chooses, and then sends the choice.

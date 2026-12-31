@@ -6,6 +6,7 @@ mod directory;
 #[cfg(any(test, feature = "measure"))]
 #[doc(hidden)]
 pub mod frames;
+mod machine;
 mod permissions;
 mod row;
 mod send;
@@ -13,12 +14,14 @@ mod transcript;
 mod tree;
 
 use contract_agent::AgentService;
+use contract_remote::ConnectionsWatch;
 use contract_ui::{Action, Command, DataContribution, Slot, UiShell};
 use contract_workspace::WorkspaceService;
 use mh_core::{Context, Manifest, Plugin, async_trait};
+use tokio::sync::mpsc;
 use ui_native_api::{ViewFactory, ViewHost, ViewInfo};
 
-use crate::chat::Chat;
+use crate::chat::{Chat, Services};
 use crate::choice::Choices;
 use crate::permissions::Permissions;
 
@@ -40,12 +43,20 @@ impl Plugin for UiChat {
         let shell = ctx.require::<dyn UiShell>()?;
         let views = ctx.require::<dyn ViewHost>()?;
         let choices = Choices::load(shell.clone());
+        ctx.spawn(choices.clone().follow())?;
 
-        let (plugin, for_view, chosen) = (ctx.clone(), agent.clone(), choices.clone());
-        let to = shell.clone();
-        let view = ViewFactory::new(move |window, cx| {
-            Chat::new(plugin, for_view, files, to, chosen, window, cx)
-        });
+        // Only the client of a server gets an answer.
+        let (answer, mut answers) = mpsc::unbounded_channel();
+        ctx.emit(ConnectionsWatch { answer }).await;
+        let services = Services {
+            plugin: ctx.clone(),
+            agent: agent.clone(),
+            files,
+            shell: shell.clone(),
+            servers: answers.try_recv().ok(),
+        };
+        let chosen = choices.clone();
+        let view = ViewFactory::new(move |window, cx| Chat::new(services, chosen, window, cx));
         let info = ViewInfo::new("chat", "Conversation");
         views.add_view(&ctx, Slot::WorkspaceTabs, info, view)?;
 
@@ -73,7 +84,7 @@ impl Plugin for UiChat {
         let plugin = ctx.clone();
         let page =
             ViewFactory::new(move |_, cx| Permissions::new(plugin, agent, shell, choices, cx));
-        let info = ViewInfo::new("settings.permissions", "Permissions").in_group("Agent");
+        let info = ViewInfo::new("settings.permissions", "Permissions").in_group("The agent");
         views.add_view(&ctx, Slot::Settings, info, page)?;
         Ok(())
     }

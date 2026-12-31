@@ -8920,6 +8920,7 @@ dependencies = [
  "base64 0.22.1",
  "contract-agent",
  "contract-llm",
+ "contract-remote",
  "contract-tools",
  "contract-ui",
  "contract-workspace",

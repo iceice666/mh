@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,28 +11,41 @@ use contract_agent::{
     SessionListItem, Speaker, Timestamp,
 };
 use contract_remote::{ConnectionName, Connections};
-use contract_ui::{Alert, AlertKind, UiShell};
+use contract_ui::{Alert, AlertKind, Insert, UiShell};
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ListSizingBehavior, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, uniform_list,
+    Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render, Role,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{Sizable as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
+use ui_native_api::look::{
+    self, Busy, IconName, button, colors, dot, field, icon, icon_button, pill, settings,
+    short_path, shortcut, u,
+};
 use ui_native_api::{Followed, on_runtime};
 
 use crate::list::{self, Filter, List, Mark, Row, Seen};
-use crate::{ARCHIVED, SERVERS};
+use crate::{ARCHIVED, NEW, SEARCH, SERVERS, SETTINGS};
 
 pub type Items = mpsc::Receiver<Followed<SessionListItem, AgentError>>;
 
 /// The key of this plugin in the state of the window.
 const STATE: &str = "sessions";
+
+/// The heights of the rows, in the pixels of the pictures. The list needs them before
+/// it draws a row.
+const GROUP: f32 = 27.0;
+const SESSION: f32 = 33.0;
+/// A session below another one.
+const CHILD: f32 = 29.0;
+/// Above a directory, and above the way to the archived sessions.
+const GAP: f32 = 14.0;
 
 /// What the list keeps between two starts of the window.
 #[derive(Default, Serialize, Deserialize)]
@@ -213,7 +227,10 @@ pub struct Sessions {
     /// The place that the list and what it keeps belong to.
     place: String,
     placed: watch::Receiver<String>,
-    _tasks: [Task<()>; 5],
+    /// The home directory on the machine of the agent, for short paths.
+    home: Option<PathBuf>,
+    scroll: VirtualListScrollHandle,
+    _tasks: [Task<()>; 6],
     _on_search: Subscription,
 }
 
@@ -230,7 +247,7 @@ impl Sessions {
         let placed = shell.place();
         let place = placed.borrow().clone();
         let kept = kept(&shell);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions"));
         let on_search = cx.subscribe(&search, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.refresh(cx);
@@ -255,6 +272,8 @@ impl Sessions {
             }),
             focus,
             on_change(shell.place(), cx),
+            // The buttons show the shortcuts.
+            on_change(shell.prefs(), cx),
             match &servers {
                 Some(servers) => on_change(servers.current(), cx),
                 None => Task::ready(()),
@@ -281,6 +300,8 @@ impl Sessions {
             servers,
             place,
             placed,
+            home: None,
+            scroll: VirtualListScrollHandle::new(),
             _tasks: tasks,
             _on_search: on_search,
         }
@@ -303,7 +324,29 @@ impl Sessions {
         self.list.seen = kept.seen;
         self.closed = kept.closed.into_iter().collect();
         (self.renaming, self.deleting, self.error) = (None, None, None);
+        self.home = None;
         true
+    }
+
+    /// Asks where the home directory is on the machine of the agent.
+    fn ask_home(&self, cx: &mut Context<Self>) {
+        let agent = self.calls.agent.clone();
+        let listing = on_runtime(&self.calls.plugin, async move {
+            agent.list_directories(Some(PathBuf::from("~"))).await
+        });
+        let place = self.place.clone();
+        cx.spawn(async move |this, cx| {
+            // Without an answer the paths are only longer.
+            if let Ok(Ok(listing)) = listing.await {
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    if this.place == place {
+                        this.home = Some(listing.path);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Looks for the words of the search in what was said in all sessions. The titles
@@ -374,39 +417,87 @@ impl Sessions {
         .detach();
     }
 
-    /// The server of now. A click lists the others.
-    fn server(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let servers = self.servers.clone()?;
+    /// The machine of the agent. With a client of servers, a click lists the others.
+    fn machine(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let line = |name: IconName, title: String, about: String| {
+            let texts = v_flex()
+                .flex_1()
+                .min_w_0()
+                .text_size(u(13.))
+                .line_height(gpui::relative(1.25))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(u(11.))
+                        .text_color(c.muted)
+                        .truncate()
+                        .child(about),
+                );
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(u(8.))
+                .child(icon(name, 15.))
+                .child(texts)
+        };
+        let Some(servers) = self.servers.clone() else {
+            let name = self.calls.shell.machine();
+            return line(IconName::Monitor, name.clone(), "Local agent".into())
+                .id("machine")
+                .role(Role::Status)
+                .aria_label(format!("{name}, local agent"))
+                .h(u(36.))
+                .px(u(8.))
+                .into_any_element();
+        };
         let current = servers.current().borrow().clone();
-        let button = Button::new("server")
-            .label(format!("Server: {current}"))
-            .ghost()
-            .small()
-            .accessibility_label(format!("Server {current}, switch"));
+        let known = servers.list();
+        let url = known.iter().find(|server| server.name == current);
+        let url = url.map(|server| server.url.clone()).unwrap_or_default();
+        let content = line(IconName::Server, current.to_string(), url)
+            .child(icon(IconName::ChevronsUpDown, 13.).text_color(c.muted));
+        let button = look::row(
+            "server",
+            format!("Server {current}, switch"),
+            false,
+            content,
+        );
         let (list, to) = (cx.weak_entity(), self.calls.shell.clone());
-        let menu = button.dropdown_menu(move |mut menu, _, _| {
-            for server in servers.list() {
-                let (list, name) = (list.clone(), server.name.clone());
-                let item = PopupMenuItem::new(name.to_string()).checked(name == current);
-                menu = menu.item(item.on_click(move |_, _, cx| {
-                    let name = name.clone();
-                    let _ = list.update(cx, |list, cx| list.switch(name, cx));
-                }));
-            }
-            let to = to.clone();
-            let manage = PopupMenuItem::new("Add or remove servers");
-            menu.separator()
-                .item(manage.on_click(move |_, _, _| to.reveal(SERVERS)))
-        });
-        Some(menu.into_any_element())
+        let menu = button.h(u(36.)).dropdown_menu_with_anchor(
+            Anchor::BottomLeft,
+            move |mut menu, _, _| {
+                for server in servers.list() {
+                    let (list, name) = (list.clone(), server.name.clone());
+                    let item = PopupMenuItem::new(name.to_string()).checked(name == current);
+                    menu = menu.item(item.on_click(move |_, _, cx| {
+                        let name = name.clone();
+                        let _ = list.update(cx, |list, cx| list.switch(name, cx));
+                    }));
+                }
+                let to = to.clone();
+                let manage = PopupMenuItem::new("Add or remove servers");
+                menu.separator()
+                    .item(manage.on_click(move |_, _, _| to.reveal(SERVERS)))
+            },
+        );
+        menu.into_any_element()
     }
 
-    fn apply(&mut self, item: Followed<SessionListItem, AgentError>, _: &mut Context<Self>) {
+    fn apply(&mut self, item: Followed<SessionListItem, AgentError>, cx: &mut Context<Self>) {
         self.follow_place();
         match item {
             Followed::Start => {
                 self.error = None;
                 self.list.start();
+                if self.home.is_none() {
+                    self.ask_home(cx);
+                }
             }
             Followed::Failed(error) => self.error = Some(error.to_string()),
             Followed::Item(SessionListItem::Session(session)) => {
@@ -519,22 +610,33 @@ impl Sessions {
             };
             // A session below another one goes with that one.
             let is_top = info.parent.is_none();
-            menu.item(PopupMenuItem::new("Rename").on_click(rename))
-                .item(
-                    PopupMenuItem::new("Archive")
-                        .disabled(!is_top)
-                        .on_click(archive),
-                )
-                .item(
-                    PopupMenuItem::new("Delete")
-                        .disabled(!is_top)
-                        .on_click(delete),
-                )
-                .separator()
-                .item(PopupMenuItem::new("Copy the id").on_click(copy))
+            menu.item(
+                PopupMenuItem::new("Rename")
+                    .icon(IconName::Pencil)
+                    .on_click(rename),
+            )
+            .item(
+                PopupMenuItem::new("Archive")
+                    .icon(IconName::Archive)
+                    .disabled(!is_top)
+                    .on_click(archive),
+            )
+            .item(
+                PopupMenuItem::new("Delete")
+                    .icon(IconName::Trash)
+                    .disabled(!is_top)
+                    .on_click(delete),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Copy the id")
+                    .icon(IconName::Copy)
+                    .on_click(copy),
+            )
         }
     }
 
+    /// The heading of a directory. A click hides its sessions.
     fn group(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let Row::Group {
             dir,
@@ -545,6 +647,7 @@ impl Sessions {
         else {
             unreachable!("the caller has looked");
         };
+        let c = colors(cx);
         let toggle = {
             let dir = dir.clone();
             cx.listener(move |this: &mut Self, _, _, cx| {
@@ -554,25 +657,104 @@ impl Sessions {
                 this.refresh(cx);
             })
         };
-        let state = if *is_open { "open" } else { "closed" };
-        let name = format!("Directory {title}, {count} sessions, {state}");
-        let arrow = if *is_open { "\u{25be}" } else { "\u{25b8}" };
-        Button::new(("group", at))
-            .ghost()
-            .xsmall()
+        let (state, arrow) = match is_open {
+            true => ("open", IconName::ChevronDown),
+            false => ("closed", IconName::ChevronRight),
+        };
+        let path = short_path(dir, self.home.as_deref());
+        let about = match is_open {
+            true => path.clone(),
+            false => count.to_string(),
+        };
+        let content = h_flex()
             .w_full()
-            .justify_start()
-            .accessibility_label(name)
-            .tooltip(dir.to_string_lossy().into_owned())
-            .on_click(toggle)
+            .min_w_0()
+            .gap(u(6.))
+            .text_size(u(12.))
+            .text_color(c.muted)
+            .child(icon(arrow, 12.))
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(arrow)
-                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                    .when(!*is_open, |line| line.child(count.to_string())),
+                div()
+                    .flex_none()
+                    .max_w(u(140.))
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.clone()),
+            )
+            .child(
+                // The end of a path says more than its start.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .text_right()
+                    .child(about),
+            );
+        let name = format!("Directory {title}, {count} sessions, {state}");
+        let heading = look::row(("group", at), name, false, content)
+            .flex_1()
+            .h(u(26.))
+            .px(u(6.))
+            .tooltip(path)
+            .on_click(toggle);
+        let new = {
+            let (shell, dir) = (self.calls.shell.clone(), dir.clone());
+            let new = icon_button(
+                ("new-in", at),
+                icon(IconName::Plus, 13.),
+                format!("New session in {title}"),
+            );
+            new.size(u(20.)).on_click(move |_, _, _| {
+                shell.show_session(None);
+                shell.insert(None, Insert::Directory(dir.clone()));
+            })
+        };
+        h_flex()
+            .w_full()
+            .gap(u(2.))
+            .pr(u(6.))
+            .child(heading)
+            .child(new)
+            .into_any_element()
+    }
+
+    /// The question before a session is deleted, in the place of its row.
+    fn question(&self, at: usize, info: &SessionInfo, cx: &mut Context<Self>) -> AnyElement {
+        let title = list::title(info);
+        let id = info.id.clone();
+        let delete = cx.listener(move |this: &mut Self, _, _, cx| {
+            this.deleting = None;
+            this.calls.delete(id.clone());
+            cx.notify();
+        });
+        let keep = cx.listener(|this: &mut Self, _, _, cx| {
+            this.deleting = None;
+            cx.notify();
+        });
+        let small = |button: Button| button.h(u(24.)).px(u(8.));
+        let yes = small(button(("delete", at), "Delete").danger());
+        let no = small(button(("keep", at), "Keep"));
+        h_flex()
+            .w_full()
+            .h(u(32.))
+            .gap(u(6.))
+            .pl(u(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("Delete {title}?")),
+            )
+            .child(
+                yes.accessibility_label(format!("Delete {title} for good"))
+                    .on_click(delete),
+            )
+            .child(
+                no.accessibility_label(format!("Keep {title}"))
+                    .on_click(keep),
             )
             .into_any_element()
     }
@@ -585,59 +767,16 @@ impl Sessions {
         mark: Mark,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = list::title(info);
-        let line = h_flex()
-            .w_full()
-            .gap_1()
-            .pl(gpui::px(12. * (depth as f32 + 1.)));
         if let Some(renaming) = self.renaming.as_ref().filter(|r| r.session == info.id) {
-            let input = Input::new(&renaming.input).small();
-            return line
-                .child(input.aria_label("Name of the session"))
-                .into_any_element();
+            let input = field(&renaming.input, 30.).aria_label("Name of the session");
+            return h_flex().w_full().child(input).into_any_element();
         }
         if self.deleting.as_ref() == Some(&info.id) {
-            let id = info.id.clone();
-            let delete = cx.listener(move |this: &mut Self, _, _, cx| {
-                this.deleting = None;
-                this.calls.delete(id.clone());
-                cx.notify();
-            });
-            let keep = cx.listener(|this: &mut Self, _, _, cx| {
-                this.deleting = None;
-                cx.notify();
-            });
-            let yes = Button::new(("delete", at))
-                .label("Delete")
-                .danger()
-                .xsmall();
-            let yes = yes.accessibility_label(format!("Delete {title} for good"));
-            let no = Button::new(("keep", at)).label("Keep").ghost().xsmall();
-            return line
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("Delete {title}?")),
-                )
-                .child(yes.on_click(delete))
-                .child(
-                    no.accessibility_label(format!("Keep {title}"))
-                        .on_click(keep),
-                )
-                .into_any_element();
+            return self.question(at, info, cx);
         }
 
-        let theme = cx.theme();
-        let color = match mark {
-            Mark::NeedsYou => theme.warning,
-            Mark::Running => theme.primary,
-            Mark::Failed => theme.danger,
-            Mark::Unread => theme.info,
-            Mark::None => theme.transparent,
-        };
-        let muted = theme.muted_foreground;
+        let c = colors(cx);
+        let title = list::title(info);
         // A session in a worktree is under its repository, so the row says where it is.
         let tree = (info.cwd != info.project).then(|| list::dir_title(&info.cwd));
         let name = match &tree {
@@ -648,42 +787,94 @@ impl Sessions {
             Some(mark) => format!("{name}, {mark}"),
             None => name,
         };
+        let sign = match mark {
+            Mark::NeedsYou => dot(8., c.amber).into_any_element(),
+            Mark::Unread => dot(8., c.blue).into_any_element(),
+            Mark::Running => Busy::new(("running", at), 10.).into_any_element(),
+            Mark::Failed => icon(IconName::X, 10.).text_color(c.red).into_any_element(),
+            Mark::None => div().into_any_element(),
+        };
+        let weight = match mark {
+            Mark::NeedsYou => FontWeight::MEDIUM,
+            Mark::Unread => FontWeight::SEMIBOLD,
+            _ => FontWeight::NORMAL,
+        };
+        let small = |text: String| div().flex_none().text_size(u(11.)).child(text);
+        let is_child = depth > 0;
+        let end = match mark {
+            Mark::NeedsYou => small(self.list.wants(info).to_string())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.amber_text),
+            Mark::Failed => small("Failed".to_string()).text_color(c.red),
+            // The session above says how old it is.
+            _ if is_child => div(),
+            _ => small(list::ago(info.active_at, now())).text_color(c.muted),
+        };
+        // Which agent works there is not clear from the task.
+        let shown = match is_child {
+            true => format!("{} \u{b7} {title}", info.agent),
+            false => title.clone(),
+        };
+        let group = SharedString::from(format!("session-{at}"));
+        let content = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(u(7.))
+            .text_size(u(if is_child { 12. } else { 13. }))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .ml(u(-1.))
+                    .size(u(10.))
+                    .justify_center()
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(weight)
+                    .child(shown),
+            )
+            .children(tree.map(|_| icon(IconName::GitBranch, 11.).text_color(c.muted)))
+            // The button for the menu takes the place of it.
+            .child(end.group_hover(group.clone(), |style| style.opacity(0.)));
         let id = info.id.clone();
         let show = cx.listener(move |this: &mut Self, _, _, _| {
             this.calls.shell.show_session(Some(id.clone()));
         });
-        let open = Button::new(("session", at))
-            .ghost()
-            .small()
-            .flex_1()
-            .min_w_0()
-            .justify_start()
-            .selected(self.current.as_ref() == Some(&info.id))
-            .accessibility_label(name)
-            .on_click(show)
+        let is_picked = self.current.as_ref() == Some(&info.id);
+        let row = look::row(("session", at), name, is_picked, content);
+        let row = match is_child {
+            true => row
+                .h(u(28.))
+                .pl(u(12. + 14. * depth as f32))
+                .text_color(c.soft),
+            false => row.h(u(32.)),
+        };
+        let more = icon_button(
+            ("more", at),
+            icon(IconName::Ellipsis, 13.),
+            format!("Actions for {title}"),
+        );
+        let more = more.size(u(22.)).dropdown_menu(self.menu(info, cx));
+        div()
+            .id(("row", at))
+            .group(group.clone())
+            .relative()
+            .w_full()
+            .child(row.on_click(show))
             .child(
                 h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().size_2().flex_none().rounded_full().bg(color))
-                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                    .children(tree.map(|tree| {
-                        let label = div().flex_none().max_w_24().truncate();
-                        label.text_xs().text_color(muted).child(tree)
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(list::ago(info.active_at, now())),
-                    ),
-            );
-        let more = Button::new(("more", at)).label("\u{2026}").ghost().xsmall();
-        let more = more.accessibility_label(format!("Actions for {title}"));
-        line.id(("row", at))
-            .child(open)
-            .child(more.dropdown_menu(self.menu(info, cx)))
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(u(5.))
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .child(more),
+            )
             .context_menu(self.menu(info, cx))
             .into_any_element()
     }
@@ -691,8 +882,7 @@ impl Sessions {
     /// The messages with the words of the search, under the sessions. `None` when
     /// there is none. A click on one shows it in its session.
     fn found(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let c = colors(cx);
         let hit = |(at, hit): (usize, &SearchHit)| {
             // A session that is gone by now has no row.
             let title = list::title(self.list.get(&hit.session)?);
@@ -707,12 +897,14 @@ impl Sessions {
             let from = format!("{who} \u{b7} {} \u{b7} {title}", list::ago(hit.at, now()));
             let lines = v_flex()
                 .w_full()
+                .min_w_0()
                 .items_start()
                 .text_left()
+                .gap(u(1.))
                 .child(
                     div()
                         .w_full()
-                        .text_sm()
+                        .text_size(u(12.))
                         .whitespace_normal()
                         .line_clamp(2)
                         .child(hit.snippet.clone()),
@@ -720,95 +912,228 @@ impl Sessions {
                 .child(
                     div()
                         .w_full()
-                        .text_xs()
-                        .text_color(muted)
+                        .text_size(u(11.))
+                        .text_color(c.muted)
                         .truncate()
                         .child(from),
                 );
-            // A button, so that it has the keys and the look of the other rows. It is
-            // as high as its two or three lines.
-            let row = Button::new(("hit", at))
-                .ghost()
-                .w_full()
-                .h_auto()
-                .py_1()
-                .justify_start()
-                .accessibility_label(format!("{who} in {title}: {}", hit.snippet))
-                .on_click(show)
-                .child(lines);
-            Some(row.into_any_element())
+            // It is as high as its two or three lines.
+            let label = format!("{who} in {title}: {}", hit.snippet);
+            let row = look::row(("hit", at), label, false, lines);
+            Some(row.h_auto().py(u(5.)).on_click(show).into_any_element())
         };
         let rows: Vec<AnyElement> = self.hits.iter().enumerate().filter_map(hit).collect();
         if rows.is_empty() {
             return None;
         }
         let text = "In the conversations";
-        let head = div().id("found").role(Role::Status).aria_label(text);
-        let head = head.px_2().text_xs().text_color(muted).child(text);
+        let head = div()
+            .id("found")
+            .role(Role::Status)
+            .aria_label(text)
+            .px(u(8.))
+            .pb(u(4.))
+            .text_size(u(12.))
+            .text_color(c.muted)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(text);
         let more = self.more.is_some().then(|| {
             let more = cx.listener(|this: &mut Self, _, _, cx| this.look_for_more(cx));
-            let button = Button::new("more-hits").label("More messages");
-            button.ghost().xsmall().w_full().on_click(more)
+            let button = button("more-hits", "More messages").ghost();
+            button.w_full().on_click(more)
         });
         let all = v_flex()
             .id("hits")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .gap_1()
+            .px(u(8.))
+            .pt(u(10.))
+            .gap(u(1.))
             .child(head)
             .children(rows)
             .children(more);
         Some(all.into_any_element())
     }
 
-    fn row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
-        let row = match &self.rows[at] {
-            row @ Row::Group { .. } => self.group(at, row, cx),
-            Row::Session { info, depth, mark } => self.session(at, info, *depth, *mark, cx),
-        };
-        // The list takes the height of its first row for all rows, and the row of a
-        // directory is lower than the one of a session.
-        h_flex().w_full().h_6().child(row).into_any_element()
+    /// The heights of the rows of the list.
+    fn heights(&self, window: &Window) -> Vec<Size<Pixels>> {
+        let rem = window.rem_size();
+        let high = |height: f32| size(px(0.), u(height).to_pixels(rem));
+        let rows = self.rows.iter().enumerate();
+        let mut heights: Vec<_> = rows
+            .map(|(at, row)| match row {
+                Row::Group { .. } if at == 0 => high(GROUP),
+                Row::Group { .. } => high(GAP + GROUP),
+                Row::Session { depth: 0, .. } => high(SESSION),
+                Row::Session { .. } => high(CHILD),
+            })
+            .collect();
+        if !self.list.archived().is_empty() {
+            heights.push(high(GAP + GROUP));
+        }
+        heights
     }
 
-    fn filters(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The way to the archived sessions, after the last row.
+    fn archived(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.list.archived().len();
+        let open = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.reveal(ARCHIVED));
+        let label = match count {
+            1 => "1 archived session".to_string(),
+            n => format!("{n} archived sessions"),
+        };
+        let content = div()
+            .text_size(u(12.))
+            .text_color(colors(cx).muted)
+            .child(format!("Archived \u{b7} {count}"));
+        let row = look::row("archived", label, false, content);
+        row.h(u(26.)).on_click(open).into_any_element()
+    }
+
+    fn row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        let place = v_flex().size_full().justify_end();
+        match self.rows.get(at) {
+            Some(row @ Row::Group { .. }) => place.child(self.group(at, row, cx)),
+            Some(Row::Session { info, depth, mark }) => {
+                let row = self.session(at, info, *depth, *mark, cx);
+                place.justify_start().child(row)
+            }
+            None => place.child(self.archived(cx)),
+        }
+        .into_any_element()
+    }
+
+    fn filters(&self, cx: &mut Context<Self>) -> Div {
         let all = [
-            ("All", Filter::All),
-            ("Waiting", Filter::NeedsYou),
-            ("Running", Filter::Running),
+            ("All", "Show all", Filter::All),
+            ("Needs you", "Show waiting", Filter::NeedsYou),
+            ("Running", "Show running", Filter::Running),
         ];
-        let buttons = all.into_iter().enumerate().map(|(at, (label, filter))| {
+        let buttons = all.into_iter().enumerate();
+        let buttons = buttons.map(|(at, (text, label, filter))| {
             let choose = cx.listener(move |this: &mut Self, _, _, cx| {
                 this.filter = filter;
                 this.refresh(cx);
             });
-            let button = Button::new(("filter", at)).label(label).ghost().xsmall();
-            let button = button.accessibility_label(format!("Show {}", label.to_lowercase()));
-            button.selected(self.filter == filter).on_click(choose)
+            let text = match self.list.count(filter) {
+                count if count > 0 && filter != Filter::All => format!("{text} \u{b7} {count}"),
+                _ => text.to_string(),
+            };
+            let is_chosen = self.filter == filter;
+            pill(("filter", at), label, text, is_chosen, cx).on_click(choose)
         });
-        h_flex().gap_1().children(buttons)
+        let buttons: Vec<_> = buttons.collect();
+        h_flex().gap(u(4.)).children(buttons)
+    }
+
+    /// The button for a new session, the search and the filters.
+    fn top(&self, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let prefs = self.calls.shell.prefs().borrow().clone();
+        let hint = |command: &str, own: &str| {
+            let keys = shortcut(&prefs, command, own)?;
+            let hint = div().flex_none().text_size(u(11.)).text_color(c.muted);
+            Some(hint.font_weight(FontWeight::NORMAL).child(keys))
+        };
+        // The screen shows a new session.
+        let is_new = self.current.is_none();
+        let (edge, weight) = match is_new {
+            true => (c.text, FontWeight::SEMIBOLD),
+            false => (c.edge, FontWeight::MEDIUM),
+        };
+        let content = h_flex()
+            .w_full()
+            .gap(u(8.))
+            .text_size(u(13.))
+            .font_weight(weight)
+            .child(icon(IconName::Plus, 14.))
+            .child(div().flex_1().child("New session"))
+            .children(hint(NEW.0, NEW.1));
+        let new = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.show_session(None));
+        let new = Button::new("new")
+            .w_full()
+            .h(u(32.))
+            .px(u(10.))
+            .border_color(edge)
+            .accessibility_label("New session")
+            .child(content)
+            .on_click(new);
+        let is_empty = self.search.read(cx).value().is_empty();
+        let search = Input::new(&self.search)
+            .small()
+            .appearance(false)
+            .cleanable(true)
+            .aria_label("Search the sessions");
+        let search = h_flex()
+            .w_full()
+            .h(u(30.))
+            .px(u(10.))
+            .gap(u(8.))
+            .rounded(u(6.))
+            .bg(c.field)
+            .child(icon(IconName::Search, 14.).text_color(c.muted))
+            .child(div().flex_1().min_w_0().mx(u(-8.)).child(search))
+            .children(hint(SEARCH.0, SEARCH.1).filter(|_| is_empty));
+        v_flex()
+            .flex_none()
+            .p(u(12.))
+            .gap(u(8.))
+            .child(new)
+            .child(search)
+            .child(self.filters(cx))
+    }
+
+    /// The machine of the agent, and the way to the settings.
+    fn bottom(&self, cx: &mut Context<Self>) -> Div {
+        let c = colors(cx);
+        let prefs = self.calls.shell.prefs().borrow().clone();
+        let keys = shortcut(&prefs, SETTINGS.0, SETTINGS.1);
+        let content = h_flex()
+            .w_full()
+            .gap(u(8.))
+            .text_size(u(13.))
+            .child(icon(IconName::SlidersHorizontal, 15.))
+            .child(div().flex_1().child("Settings"))
+            .children(keys.map(|keys| {
+                let hint = div().text_size(u(11.)).text_color(c.muted);
+                hint.child(keys)
+            }));
+        let open = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.reveal(SETTINGS.2));
+        v_flex()
+            .flex_none()
+            .p(u(8.))
+            .gap(u(2.))
+            .border_t_1()
+            .border_color(c.line)
+            .child(self.machine(cx))
+            .child(
+                look::row("settings", "Settings", false, content)
+                    .h(u(32.))
+                    .on_click(open),
+            )
     }
 }
 
 impl Render for Sessions {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let new = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.show_session(None));
-        let rows = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let heights = Rc::new(self.heights(window));
+        let whole: Pixels = heights.iter().map(|row| row.height).sum();
+        let list = v_virtual_list(cx.entity(), "sessions", heights, |this, range, _, cx| {
             range.map(|at| this.row(at, cx)).collect::<Vec<_>>()
         });
-        let list = uniform_list("sessions", self.rows.len(), rows);
+        let list = list.track_scroll(&self.scroll).px(u(8.));
         let found = self.found(cx);
         // With messages under it, the list of the sessions is only as high as its
         // rows, up to a limit: the room below is for the messages.
         let list = match found.is_some() {
             true => {
-                let list = list.with_sizing_behavior(ListSizingBehavior::Infer);
-                list.flex_none().max_h_48()
+                let most = u(220.).to_pixels(window.rem_size());
+                list.flex_none().h(whole.min(most))
             }
             false => list.flex_1().min_h_0(),
         };
-        let muted = cx.theme().muted_foreground;
         let has_nothing = self.rows.is_empty() && found.is_none() && self.list.is_live();
         let nothing = has_nothing.then(|| {
             let text = match self.list.sessions().is_empty() {
@@ -816,54 +1141,30 @@ impl Render for Sessions {
                 false => "No session fits.",
             };
             let line = div().id("nothing").role(Role::Status).aria_label(text);
-            line.px_2().text_sm().text_color(muted).child(text)
-        });
-        let archived = self.list.archived().len();
-        let archived = (archived > 0).then(|| {
-            let open = cx.listener(|this: &mut Self, _, _, _| this.calls.shell.reveal(ARCHIVED));
-            let label = match archived {
-                1 => "1 archived session".to_string(),
-                n => format!("{n} archived sessions"),
-            };
-            Button::new("archived")
-                .label(label)
-                .ghost()
-                .xsmall()
-                .on_click(open)
+            line.px(u(16.)).pb(u(8.)).text_color(c.muted).child(text)
         });
         v_flex()
             .id("ui-sessions")
             .role(Role::Group)
             .aria_label("Sessions")
             .size_full()
-            .gap_1()
-            .p_2()
-            .child(
-                Button::new("new")
-                    .label("New session")
-                    .outline()
-                    .small()
-                    .selected(self.current.is_none())
-                    .on_click(new),
-            )
-            .child(
-                Input::new(&self.search)
-                    .small()
-                    .aria_label("Search the sessions"),
-            )
-            .child(self.filters(cx))
+            .text_size(u(13.))
+            .child(self.top(cx))
             .children(self.error.clone().map(|error| {
                 let line = div()
                     .id("error")
                     .role(Role::Alert)
                     .aria_label(error.clone());
-                line.text_sm().text_color(cx.theme().danger).child(error)
+                line.px(u(16.))
+                    .pb(u(8.))
+                    .text_size(u(12.))
+                    .text_color(c.red)
+                    .child(error)
             }))
             .children(nothing)
             .child(list)
             .children(found)
-            .children(archived)
-            .children(self.server(cx))
+            .child(self.bottom(cx))
     }
 }
 
@@ -923,27 +1224,94 @@ impl Title {
     }
 }
 
+impl Title {
+    /// What the user can do with the session, next to its title.
+    fn menu(&self, info: &SessionInfo, cx: &mut Context<Self>) -> AnyElement {
+        let (this, info, calls) = (cx.weak_entity(), info.clone(), self.calls.clone());
+        let title = list::title(&info);
+        let arrow = icon(IconName::ChevronDown, 14.);
+        let button = icon_button("title-menu", arrow, format!("More for {title}"));
+        button
+            .size(u(22.))
+            .dropdown_menu(move |menu, _, _| {
+                let rename = {
+                    let (this, info) = (this.clone(), info.clone());
+                    move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |this, cx| this.rename(&info, window, cx));
+                    }
+                };
+                let (calls, id) = (calls.clone(), info.id.clone());
+                let archive = move |_: &gpui::ClickEvent, _: &mut Window, _: &mut App| {
+                    calls.archive(id.clone(), true);
+                };
+                let id = info.id.to_string();
+                let copy = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                };
+                let item = |text, name| PopupMenuItem::new(text).icon(name);
+                menu.item(item("Rename", IconName::Pencil).on_click(rename))
+                    .item(
+                        item("Archive", IconName::Archive)
+                            .disabled(info.parent.is_some() || info.archived)
+                            .on_click(archive),
+                    )
+                    .separator()
+                    .item(item("Copy the id", IconName::Copy).on_click(copy))
+            })
+            .into_any_element()
+    }
+
+    fn rename(&mut self, info: &SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = Some(Renaming::start(info, window, cx, Self::renamed));
+        cx.notify();
+    }
+}
+
 impl Render for Title {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
         let info = self.current.as_ref().and_then(|id| self.titles.get(id));
-        let line = h_flex().id("title").max_w(gpui::px(480.)).min_w_0();
+        let line = h_flex().id("title").min_w_0().gap(u(2.)).text_size(u(13.));
         let Some(info) = info.cloned() else {
-            return line;
+            let text = div().font_weight(FontWeight::SEMIBOLD).child("New session");
+            return line.children(self.current.is_none().then_some(text));
         };
         if let Some(renaming) = self.renaming.as_ref().filter(|r| r.session == info.id) {
-            let input = Input::new(&renaming.input).small();
+            let input = field(&renaming.input, 28.);
             return line
-                .w(gpui::px(320.))
+                .w(u(360.))
+                // A press in the field must not move the window.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(input.aria_label("Name of the session"));
         }
         let title = list::title(&info);
+        let place = h_flex()
+            .flex_none()
+            .gap(u(6.))
+            .text_color(c.muted)
+            .child(list::dir_title(&info.project))
+            .child(div().text_color(c.faint).child("/"));
+        let menu = self.menu(&info, cx);
         let rename = cx.listener(move |this: &mut Self, _, window, cx| {
-            this.renaming = Some(Renaming::start(&info, window, cx, Self::renamed));
-            cx.notify();
+            this.rename(&info, window, cx);
         });
-        let button = Button::new("rename").label(title.clone()).ghost().xsmall();
-        let button = button.accessibility_label(format!("Rename {title}"));
-        line.child(button.on_click(rename))
+        let name = Button::new("rename")
+            .ghost()
+            .flex_shrink_1()
+            .min_w_0()
+            .h(u(26.))
+            .px(u(5.))
+            .accessibility_label(format!("Rename {title}"))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(u(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .on_click(rename);
+        line.child(place).child(name).child(menu)
     }
 }
 
@@ -987,7 +1355,6 @@ impl Archived {
 
     fn row(&self, at: usize, info: &SessionInfo, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
         let title = list::title(info);
-        let muted = cx.theme().muted_foreground;
         let on = |act: fn(&mut Self, SessionId)| {
             let (this, id) = (this.clone(), info.id.clone());
             move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
@@ -997,58 +1364,52 @@ impl Archived {
                 });
             }
         };
-        let is_asked = self.deleting.as_ref() == Some(&info.id);
-        let buttons = match is_asked {
+        let buttons = h_flex().gap(u(8.));
+        let buttons = match self.deleting.as_ref() == Some(&info.id) {
             false => {
-                let restore = Button::new(("restore", at))
-                    .label("Restore")
-                    .outline()
-                    .xsmall();
-                let restore = restore.accessibility_label(format!("Restore {title}"));
-                let delete = Button::new(("delete", at)).label("Delete").ghost().xsmall();
-                let delete = delete.accessibility_label(format!("Delete {title}"));
-                h_flex()
-                    .gap_1()
-                    .child(restore.on_click(on(|this, id| this.calls.archive(id, false))))
-                    .child(delete.on_click(on(|this, id| this.deleting = Some(id))))
+                let restore = button(("restore", at), "Restore");
+                let delete = button(("delete", at), "Delete");
+                buttons
+                    .child(
+                        restore
+                            .accessibility_label(format!("Restore {title}"))
+                            .on_click(on(|this, id| this.calls.archive(id, false))),
+                    )
+                    .child(
+                        delete
+                            .accessibility_label(format!("Delete {title}"))
+                            .on_click(on(|this, id| this.deleting = Some(id))),
+                    )
             }
             true => {
-                let yes = Button::new(("yes", at))
-                    .label("Delete for good")
-                    .danger()
-                    .xsmall();
-                let yes = yes.accessibility_label(format!("Delete {title} for good"));
-                let no = Button::new(("no", at)).label("Keep").ghost().xsmall();
-                let no = no.accessibility_label(format!("Keep {title}"));
-                h_flex()
-                    .gap_1()
-                    .child(yes.on_click(on(|this, id| {
-                        this.deleting = None;
-                        this.calls.delete(id);
-                    })))
-                    .child(no.on_click(on(|this, _| this.deleting = None)))
+                let yes = button(("yes", at), "Delete for good").danger();
+                let no = button(("no", at), "Keep");
+                buttons
+                    .child(
+                        yes.accessibility_label(format!("Delete {title} for good"))
+                            .on_click(on(|this, id| {
+                                this.deleting = None;
+                                this.calls.delete(id);
+                            })),
+                    )
+                    .child(
+                        no.accessibility_label(format!("Keep {title}"))
+                            .on_click(on(|this, _| this.deleting = None)),
+                    )
             }
         };
-        let about = format!(
-            "{}, {} ago",
-            info.cwd.to_string_lossy(),
-            list::ago(info.active_at, now())
-        );
-        h_flex()
+        let age = match list::ago(info.active_at, now()).as_str() {
+            "now" => "just now".to_string(),
+            age => format!("{age} ago"),
+        };
+        let about = format!("{} \u{b7} {age}", info.cwd.to_string_lossy());
+        let label = format!("Archived session {title}");
+        let title = div().truncate().child(title);
+        let about = div().truncate().child(about);
+        settings::row(title, about, buttons, cx)
             .id(("archived", at))
             .role(Role::Group)
-            .aria_label(format!("Archived session {title}"))
-            .w_full()
-            .gap_4()
-            .justify_between()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(title))
-                    .child(div().truncate().text_sm().text_color(muted).child(about)),
-            )
-            .child(buttons)
+            .aria_label(label)
             .into_any_element()
     }
 }
@@ -1057,32 +1418,19 @@ impl Render for Archived {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let archived = self.list.archived();
-        let rows: Vec<AnyElement> = archived
-            .iter()
-            .enumerate()
+        let rows = archived.iter().enumerate();
+        let mut rows: Vec<_> = rows
             .map(|(at, info)| self.row(at, info, &this, cx))
             .collect();
-        let nothing = rows.is_empty().then(|| {
-            let text = "No session is archived.";
-            let line = div().id("nothing").role(Role::Status).aria_label(text);
-            line.text_color(cx.theme().muted_foreground).child(text)
-        });
-        v_flex()
-            .id("archived-sessions")
-            .role(Role::Group)
-            .aria_label("Archived sessions")
-            .w_full()
-            .max_w(gpui::px(720.))
-            .gap_4()
-            .p_6()
-            .child(div().text_xl().child("Archived sessions"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("An archived session is not in the list, but nothing of it is lost."),
-            )
-            .children(nothing)
-            .children(rows)
+        if rows.is_empty() {
+            rows.push(settings::empty_row("No session is archived.", cx));
+        }
+        settings::page(
+            "Archived sessions",
+            "An archived session is not in the list, but nothing of it is lost.",
+            &self.calls.shell.machine(),
+            cx,
+        )
+        .child(settings::rows(rows, cx))
     }
 }

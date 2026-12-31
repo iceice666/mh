@@ -13,18 +13,19 @@ use contract_terminal::{
 use contract_ui::{Insert, UiShell};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Global, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement as _,
-    Pixels, Point, Render, Role, ScrollEvent, StatefulInteractiveElement as _, Styled as _, Task,
-    UTF16Selection, Window, canvas, div, point, prelude::FluentBuilder as _, size,
+    FocusHandle, FontWeight, Global, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction,
+    ParentElement as _, Pixels, Point, Render, Role, ScrollEvent, StatefulInteractiveElement as _,
+    Styled as _, Task, UTF16Selection, Window, canvas, div, point, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, h_flex, v_flex};
 use term_screen::alacritty::grid::Scroll;
 use term_screen::alacritty::index::{Column, Point as GridPoint, Side};
 use term_screen::alacritty::selection::{Selection, SelectionType};
 use term_screen::alacritty::term::{TermMode, viewport_to_point};
 use tokio::sync::mpsc;
+use ui_native_api::look::{self, IconName, button, colors, icon, icon_button, u};
 use ui_native_api::{Followed, on_runtime};
 
 use crate::draw::{self, DEFAULT_SIZE, Metrics};
@@ -652,8 +653,7 @@ impl Panel {
 
     /// The line above the screen: the tabs and the buttons.
     fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
+        let c = colors(cx);
         let tabs: Vec<AnyElement> = self
             .tabs
             .iter()
@@ -675,69 +675,71 @@ impl Panel {
                     this.close(id.clone(), cx);
                 });
                 let open = Button::new(("tab", tab.number))
-                    .label(title)
                     .ghost()
-                    .xsmall()
                     .role(Role::Tab)
                     .aria_selected(is_front)
-                    .selected(is_front)
                     .accessibility_label(said)
-                    .when(!tab.is_live(), |button| button.text_color(muted))
-                    .on_click(show);
-                let close = Button::new(("close", tab.number))
-                    .label("\u{00d7}")
-                    .ghost()
-                    .xsmall()
-                    .accessibility_label(format!("Close {name}"))
+                    .h(u(26.))
+                    .pl(u(8.))
+                    // The button that closes the tab is over this part of it.
+                    .pr(u(26.))
+                    .child(
+                        div()
+                            .max_w(u(220.))
+                            .truncate()
+                            .text_size(u(12.))
+                            .child(title),
+                    );
+                let open = match (is_front, tab.is_live()) {
+                    (true, _) => open.bg(c.tab).font_weight(FontWeight::MEDIUM),
+                    (false, true) => open.text_color(c.second),
+                    (false, false) => open.text_color(c.muted),
+                };
+                let cross = icon(IconName::X, 12.).text_color(c.muted);
+                let close = icon_button(("close", tab.number), cross, format!("Close {name}"))
+                    .size(u(20.))
                     .on_click(close);
                 h_flex()
+                    .relative()
                     .flex_none()
-                    .child(open)
-                    .child(close)
+                    .child(open.on_click(show))
+                    .child(div().absolute().right(u(3.)).top(u(3.)).child(close))
                     .into_any_element()
             })
             .collect();
         let new = cx.listener(|this: &mut Self, _, _, cx| this.open(cx));
-        let new = Button::new("new")
-            .label("New terminal")
-            .ghost()
-            .xsmall()
-            .accessibility_label("New terminal")
-            .loading(self.is_opening)
+        let new = icon_button("new", icon(IconName::Plus, 14.), "New terminal")
+            .size(u(26.))
+            .disabled(self.is_opening)
             .on_click(new);
         let selection = self
             .front()
             .and_then(|tab| tab.screen.term.selection.as_ref());
         let add = selection.is_some().then(|| {
             let add = cx.listener(|this: &mut Self, _, _, cx| this.add_to_conversation(cx));
-            Button::new("add")
-                .label("Add to conversation")
-                .ghost()
-                .xsmall()
-                .accessibility_label("Add to conversation")
-                .on_click(add)
+            button("add", "Add to conversation").h(u(24.)).on_click(add)
         });
         h_flex()
             .w_full()
             .flex_none()
-            .gap_2()
-            .px_2()
-            .py_1()
+            .h(u(36.))
+            .px(u(8.))
+            .gap(u(4.))
             .border_b_1()
-            .border_color(border)
+            .border_color(c.line)
             .child(
                 h_flex()
                     .id("tabs")
                     .role(Role::TabList)
                     .aria_label("Terminals")
-                    .flex_1()
                     .min_w_0()
-                    .gap_2()
+                    .gap(u(4.))
                     .overflow_x_scroll()
                     .children(tabs),
             )
-            .children(add)
             .child(new)
+            .child(div().flex_1())
+            .children(add)
     }
 
     /// The screen of the tab in front.
@@ -773,7 +775,8 @@ impl Panel {
             .flex_1()
             .min_h_0()
             .w_full()
-            .p_1()
+            .px(u(12.))
+            .py(u(8.))
             .track_focus(&self.focus)
             .key_context(KEY_CONTEXT)
             .role(Role::Terminal)
@@ -802,25 +805,19 @@ impl Panel {
         let measure = move |bounds: Bounds<Pixels>, (), _: &mut Window, cx: &mut App| {
             entity.update(cx, |panel, _| panel.laid_out(bounds, &metrics));
         };
-        let line = div()
+        let line = look::notice(text.clone(), cx)
             .id("empty")
             .role(Role::Status)
-            .aria_label(text.clone());
+            .aria_label(text);
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .p_1()
+            .px(u(12.))
+            .py(u(8.))
             .child(canvas(|_, _, _| (), measure).size_full())
-            .child(
-                line.absolute()
-                    .top_2()
-                    .left_2()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text),
-            )
+            .child(line.absolute().top_0().left_0())
             .into_any_element()
     }
 }
@@ -828,14 +825,10 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.is_exported {
-            let line = div().id("not-exported").role(Role::Status);
-            return line
+            return look::notice(NOT_EXPORTED, cx)
+                .id("not-exported")
+                .role(Role::Status)
                 .aria_label(NOT_EXPORTED)
-                .size_full()
-                .p_3()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(NOT_EXPORTED)
                 .into_any_element();
         }
         if std::mem::take(&mut self.wants_focus) {
@@ -844,16 +837,16 @@ impl Render for Panel {
         let state = self.front().and_then(|tab| {
             let state = tab.state()?;
             let color = match tab.is_live() {
-                true => cx.theme().danger,
-                false => cx.theme().muted_foreground,
+                true => colors(cx).red,
+                false => colors(cx).muted,
             };
             let said = format!("{}: {state}", tab.name());
             let line = div().id("state").role(Role::Status).aria_label(said);
             Some(
                 line.flex_none()
-                    .px_2()
-                    .py_1()
-                    .text_sm()
+                    .px(u(12.))
+                    .pt(u(8.))
+                    .text_size(u(12.))
                     .text_color(color)
                     .child(state),
             )

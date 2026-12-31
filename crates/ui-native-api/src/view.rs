@@ -14,6 +14,19 @@ pub trait ViewHost: Send + Sync {
         info: ViewInfo,
         view: ViewFactory,
     ) -> mh_core::Result<ContributionId>;
+
+    /// Says how much is in the view with this name, next to its title. It works from any
+    /// thread. The view does not have to be on the screen.
+    fn set_badge(&self, name: &str, badge: Badge);
+}
+
+/// What stands next to the title of a view, on its tab and on its switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Badge {
+    /// How many things of the view the user can look at. Nothing is shown for 0.
+    pub count: usize,
+    /// How many lines were added and removed.
+    pub lines: Option<(usize, usize)>,
 }
 
 /// What the window says about a view.
@@ -26,6 +39,8 @@ pub struct ViewInfo {
     pub title: String,
     /// Only for the slot of the settings: the heading that the page is listed under.
     pub group: Option<String>,
+    /// Only for the title bar and the status bar: the view stands at the right end.
+    pub at_end: bool,
 }
 
 impl ViewInfo {
@@ -34,11 +49,17 @@ impl ViewInfo {
             name: name.into(),
             title: title.into(),
             group: None,
+            at_end: false,
         }
     }
 
     pub fn in_group(mut self, group: impl Into<String>) -> Self {
         self.group = Some(group.into());
+        self
+    }
+
+    pub fn at_end(mut self) -> Self {
+        self.at_end = true;
         self
     }
 }

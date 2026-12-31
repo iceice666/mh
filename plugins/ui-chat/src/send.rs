@@ -30,9 +30,14 @@ pub struct Prompt {
     pub key: RequestKey,
 }
 
+/// The agent that every server has.
+pub const DEFAULT: &str = "default";
+
 /// The settings of a new session.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Start {
+    /// `None` is the agent that every server has.
+    pub agent: Option<AgentId>,
     pub model: Option<ModelId>,
     pub effort: Option<Effort>,
     pub mode: Mode,
@@ -93,13 +98,14 @@ impl Prompt {
                         }
                     }
                 };
+                let agent_id = self.start.agent.unwrap_or_else(|| AgentId::new(DEFAULT));
                 let opts = SessionOpts {
                     model: self.start.model,
                     effort: self.start.effort,
                     mode: self.start.mode,
                     cwd,
                     project,
-                    ..SessionOpts::new(AgentId::new("default"))
+                    ..SessionOpts::new(agent_id)
                 };
                 match agent.create_session(opts, self.session_key).await {
                     Ok(session) => session,

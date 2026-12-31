@@ -135,6 +135,13 @@ fn a_window_that_switches_the_server() {
     test.screen.click("Server default, switch");
     test.screen.shows("office");
     test.screen.press("escape");
+    // The start of a new session says which machine it is for, and can go to another.
+    test.screen.click("New session");
+    test.screen.click("Choose the machine");
+    test.screen.click("office");
+    test.screen.shows("Server office, switch");
+    test.screen
+        .until("the machine", |screen| says(screen, "office"));
     test.wait(async move { runtime.shutdown().await });
     test.wait(async move {
         here.stop().await;
@@ -175,6 +182,7 @@ fn a_window_for_a_server_on_another_machine() {
     test.screen.shows("Branch main");
 
     // The files of the server.
+    test.screen.click("Show Files");
     test.screen.click("File a.txt");
     test.screen.shows("gamma");
     // A shell there says what kind of system it is, and changes the file.
@@ -197,8 +205,8 @@ fn a_window_for_a_server_on_another_machine() {
     test.screen.click("Changed a.txt, +1 -0");
     test.screen
         .until("the new line", |screen| says(screen, "more"));
-    test.screen.click("Take back a.txt");
-    test.screen.click("Take back");
+    test.screen.click("Revert a.txt");
+    test.screen.click("Revert");
     test.screen.shows("No changes.");
     test.wait(async move { runtime.shutdown().await });
 }

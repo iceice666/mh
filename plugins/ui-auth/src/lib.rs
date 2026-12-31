@@ -62,7 +62,7 @@ impl Plugin for UiAuth {
             sign_in.clone(),
         );
         let page = ViewFactory::new(move |_, cx| Accounts::new(plugin, agent, auth, to, with, cx));
-        let info = ViewInfo::new("settings.accounts", "Models and accounts").in_group("Agent");
+        let info = ViewInfo::new("settings.accounts", "Models and accounts").in_group("The agent");
         ctx.require::<dyn ViewHost>()?
             .add_view(&ctx, Slot::Settings, info, page)?;
         let on_action = ctx.callback(move |_: Action| {

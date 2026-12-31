@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, Weak};
 
-use contract_ui::{Action, Contribution, ContributionId, Slot, UiError, UiFeed};
+use contract_session::SessionId;
+use contract_ui::{Action, Contribution, ContributionId, Slot, UiError, UiFeed, UiShell};
 use futures_util::stream::{self, BoxStream, StreamExt as _};
 use gpui::{
     Context as ViewContext, InteractiveElement as _, IntoElement, Render, Role,
@@ -77,6 +78,22 @@ impl Plugin for Adds {
     }
 }
 
+/// Puts a session on the screen: the start of a new one has not all the slots.
+struct Opens;
+
+#[async_trait]
+impl Plugin for Opens {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("opens").requires::<dyn UiShell>()
+    }
+
+    async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
+        let session = Some(SessionId::new("s"));
+        ctx.require::<dyn UiShell>()?.show_session(session);
+        Ok(())
+    }
+}
+
 #[test]
 fn views_come_and_go_in_each_slot() {
     let mut screen = Screen::new();
@@ -103,6 +120,7 @@ fn views_come_and_go_in_each_slot() {
     let dir = tempfile::tempdir().unwrap();
     let shell = UiShellPlugin::new(screen.ui.clone(), closed, dir.path(), dir.path());
     runtime.add(Arc::new(shell)).unwrap();
+    runtime.add(Arc::new(Opens)).unwrap();
     for (name, slot) in slots {
         runtime.add(Arc::new(Adds(name, slot))).unwrap();
     }

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use contract_agent::{AgentError, SessionId, SessionListItem, SessionState};
 use contract_ui::UiShell;
 use contract_workspace::{RepoStatus, WorkspaceService};
-use gpui::{Context, IntoElement, Render, Task, Window, div};
-use gpui_component::Sizable as _;
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui::{Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window, div};
+use gpui_component::button::Button;
+use gpui_component::h_flex;
 use tokio::sync::mpsc;
+use ui_native_api::look::{IconName, colors, icon, u};
 use ui_native_api::{Followed, on_runtime};
 
 use crate::VIEW;
@@ -95,24 +96,34 @@ impl Branch {
 }
 
 impl Render for Branch {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(status) = &self.status else {
             return div().into_any_element();
         };
+        let c = colors(cx);
         let branch = status.branch.as_deref().unwrap_or("no branch");
-        let (text, name) = match status.is_mh_worktree {
-            true => (
-                format!("{branch} (worktree)"),
-                format!("Branch {branch}, in a worktree of mh"),
-            ),
-            false => (branch.to_string(), format!("Branch {branch}")),
+        let name = match status.is_mh_worktree {
+            true => format!("Branch {branch}, in a worktree of mh"),
+            false => format!("Branch {branch}"),
         };
+        let kind = status.is_mh_worktree.then(|| {
+            let kind = div().flex_none().text_color(c.muted);
+            kind.child("worktree")
+        });
+        let content = h_flex()
+            .gap(u(6.))
+            .text_size(u(12.))
+            .child(icon(IconName::GitBranch, 13.))
+            .child(div().max_w(u(240.)).truncate().child(branch.to_string()))
+            .children(kind);
         let to = self.shell.clone();
         Button::new("branch")
-            .label(text)
-            .ghost()
-            .xsmall()
+            .h(u(26.))
+            .px(u(8.))
+            .bg(c.ground)
+            .border_color(c.line)
             .accessibility_label(name)
+            .child(content)
             .on_click(move |_, _, _| to.reveal(VIEW))
             .into_any_element()
     }

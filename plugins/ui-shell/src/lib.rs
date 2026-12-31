@@ -4,6 +4,7 @@
 mod alert;
 mod commands;
 mod files;
+mod frame;
 mod layout;
 mod settings;
 mod window;
@@ -13,18 +14,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use contract_remote::LinkChanged;
+use contract_remote::{ConnectionName, LinkChanged, LinkWatch};
 use contract_session::{Seq, SessionId};
 use contract_ui::{
-    Action, Alert, Command, Contribution, ContributionId, DataContribution, Insert, OnAction,
-    Prefs, Slot, UiError, UiFeed, UiShell,
+    Action, Alert, Command, Contribution, ContributionId, DataContribution, Insert, ModelChoice,
+    OnAction, Prefs, Slot, UiError, UiFeed, UiShell,
 };
 use futures_util::StreamExt as _;
 use gpui::App;
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
-use ui_native_api::{UiThread, ViewFactory, ViewHost, ViewInfo};
+use ui_native_api::{Badge, UiThread, ViewFactory, ViewHost, ViewInfo};
 use uuid::Uuid;
 
 pub use crate::alert::{Clicked, Notifier};
@@ -87,6 +88,9 @@ pub(crate) struct Shared {
     pub session: watch::Sender<Option<SessionId>>,
     /// The server whose sessions the window shows. Empty for the first one.
     place: watch::Sender<String>,
+    /// The agent is on a server, also when `place` is empty.
+    is_remote: bool,
+    model: watch::Sender<ModelChoice>,
     inserts: broadcast::Sender<(Option<SessionId>, Insert)>,
     messages: broadcast::Sender<(SessionId, Seq)>,
     pub notifier: Arc<dyn Notifier>,
@@ -115,6 +119,16 @@ impl Shared {
         // `show_session`: that would write it into the state of the new place.
         if is_new {
             self.session.send_replace(None);
+        }
+    }
+
+    fn machine(&self) -> String {
+        let place = self.place.borrow().clone();
+        match (place.is_empty(), self.is_remote) {
+            (false, _) => place,
+            (true, true) => ConnectionName::DEFAULT.to_string(),
+            (true, false) if cfg!(target_os = "macos") => "This Mac".to_string(),
+            (true, false) => "This computer".to_string(),
         }
     }
 
@@ -194,6 +208,10 @@ impl Plugin for UiShellPlugin {
         let last = state.get(SESSION).cloned();
         let last = last.and_then(|id| serde_json::from_value::<SessionId>(id).ok());
         let last = last.filter(|_| prefs.general.restore_session);
+        // Only the client of a server answers.
+        let (answer, mut answers) = mpsc::unbounded_channel();
+        ctx.emit(LinkWatch { answer }).await;
+        let is_remote = answers.try_recv().is_ok();
         let shared = Arc::new(Shared {
             ui: ui.clone(),
             files: self.files.clone(),
@@ -203,6 +221,8 @@ impl Plugin for UiShellPlugin {
             problem,
             session: watch::Sender::new(last),
             place: watch::Sender::new(String::new()),
+            is_remote,
+            model: watch::Sender::default(),
             inserts: broadcast::Sender::new(INSERTS),
             messages: broadcast::Sender::new(INSERTS),
             notifier: self.notifier.clone(),
@@ -492,6 +512,18 @@ impl UiShell for Host {
         self.shared.set_prefs(prefs);
     }
 
+    fn model(&self) -> watch::Receiver<ModelChoice> {
+        self.shared.model.subscribe()
+    }
+
+    fn set_model(&self, choice: ModelChoice) {
+        self.shared.model.send_if_modified(|now| {
+            let is_new = *now != choice;
+            *now = choice;
+            is_new
+        });
+    }
+
     fn state(&self, key: &str) -> Option<Value> {
         self.shared.state(&self.shared.placed(key))
     }
@@ -502,6 +534,10 @@ impl UiShell for Host {
 
     fn place(&self) -> watch::Receiver<String> {
         self.shared.place.subscribe()
+    }
+
+    fn machine(&self) -> String {
+        self.shared.machine()
     }
 
     fn alert(&self, alert: Alert) {
@@ -543,5 +579,12 @@ impl ViewHost for Host {
             self.ui.send(move |cx| window::remove_view(cx, &id));
         }
         undo.map(|()| id)
+    }
+
+    fn set_badge(&self, name: &str, badge: Badge) {
+        let name = name.to_string();
+        self.ui.send(move |cx| {
+            window::update(cx, |shell, _, cx| shell.set_badge(name, badge, cx));
+        });
     }
 }

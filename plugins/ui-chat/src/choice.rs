@@ -1,10 +1,10 @@
 //! What the user chose last for a new session. It is kept in the state of the window,
-//! and the conversation and the settings page both use it.
+//! and the conversation and the settings pages all use it.
 
 use std::sync::Arc;
 
-use contract_agent::{Effort, Mode, ModelId};
-use contract_ui::UiShell;
+use contract_agent::{AgentId, Effort, Mode, ModelId};
+use contract_ui::{ModelChoice, UiShell};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -17,6 +17,8 @@ const MAX_RECENT: usize = 5;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Choice {
+    /// `None` is the agent that every server has.
+    pub agent: Option<AgentId>,
     /// `None` is the default model of the agent.
     pub model: Option<ModelId>,
     pub effort: Option<Effort>,
@@ -45,12 +47,12 @@ pub struct Choices {
 
 impl Choices {
     pub fn load(shell: Arc<dyn UiShell>) -> Self {
-        let kept = shell.state(STATE);
-        let kept = kept.and_then(|kept| serde_json::from_value(kept).ok());
-        Self {
-            now: Arc::new(watch::Sender::new(kept.unwrap_or_default())),
+        let choices = Self {
+            now: Arc::default(),
             shell,
-        }
+        };
+        choices.load_again();
+        choices
     }
 
     /// The window shows another server: what was kept for it takes the place of what
@@ -59,6 +61,33 @@ impl Choices {
         let kept = self.shell.state(STATE);
         let kept = kept.and_then(|kept| serde_json::from_value(kept).ok());
         self.now.send_replace(kept.unwrap_or_default());
+        self.tell();
+    }
+
+    /// Tells the other plugins of the window about the model.
+    fn tell(&self) {
+        let now = self.get();
+        self.shell.set_model(ModelChoice {
+            model: now.model.map(|model| model.to_string()),
+            effort: now.effort.map(|effort| effort.0),
+        });
+    }
+
+    /// Takes the model that another plugin chooses, like the page of the settings.
+    pub async fn follow(self) {
+        let mut wanted = self.shell.model();
+        while wanted.changed().await.is_ok() {
+            let ModelChoice { model, effort } = wanted.borrow_and_update().clone();
+            let model = model.and_then(|model| model.parse().ok());
+            let effort = effort.map(Effort);
+            let now = self.get();
+            if (&now.model, &now.effort) != (&model, &effort) {
+                self.change(|choice| {
+                    choice.use_model(model);
+                    choice.effort = effort;
+                });
+            }
+        }
     }
 
     pub fn get(&self) -> Choice {
@@ -76,6 +105,7 @@ impl Choices {
             self.shell.set_state(STATE, kept);
         }
         self.now.send_replace(choice);
+        self.tell();
     }
 }
 

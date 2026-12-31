@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Modifiers, MouseButton, Role, TestAppContext, TestDispatcher, VisualTestContext, point, px,
-    size,
+    App, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, Role, TestAppContext, TestDispatcher, VisualTestContext, Window, point,
+    px, size,
 };
 use gpui_base::test_support::{ElementSnapshot, snapshots};
 use serde_json::Value;
 
-use crate::{UiThread, ui_thread};
+use crate::{UiThread, look, ui_thread};
 
 /// How long a test waits for something that should happen.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -22,7 +23,7 @@ pub fn drawing_app() -> gpui::HeadlessAppContext {
     let text_system = gpui_platform::current_platform(true).text_system();
     let renderer = || gpui_platform::current_headless_renderer();
     let mut cx = gpui::HeadlessAppContext::with_platform(text_system, Arc::new(()), renderer);
-    cx.update(gpui_component::init);
+    cx.update(look::install);
     cx
 }
 
@@ -102,6 +103,67 @@ impl Drawing {
             })?;
         }
         self.cx.run_until_parked();
+        Ok(())
+    }
+
+    /// Makes the window as large as this, in pixels.
+    pub fn resize(&mut self, width: f32, height: f32) -> anyhow::Result<()> {
+        let window = self.cx.update(|cx| cx.windows().pop());
+        let window = window.ok_or_else(|| anyhow::anyhow!("there is no window"))?;
+        self.cx.update_window(window, |_, window, cx| {
+            window.resize(size(px(width), px(height)));
+            window.bounds_changed(cx);
+        })?;
+        self.cx.run_until_parked();
+        Ok(())
+    }
+
+    /// Waits for a button, an input or an item of a menu, and clicks on it. The mouse
+    /// stays there.
+    pub fn click(&mut self, label: &str) -> anyhow::Result<()> {
+        let window = self.cx.update(|cx| cx.windows().pop());
+        let window = window.ok_or_else(|| anyhow::anyhow!("there is no window"))?;
+        let start = Instant::now();
+        let mut at = None;
+        // A menu that has just opened can still move to its place.
+        let at = loop {
+            self.cx.run_until_parked();
+            let find = |_, window: &mut Window, cx: &mut App| control(window, cx, label);
+            let found = self.cx.update_window(window, find)?;
+            match found {
+                Some(found) if Some(found) == at => break found,
+                found => at = found,
+            }
+            anyhow::ensure!(start.elapsed() < PATIENCE, "there is no {label}");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+        let events = [
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers,
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count: 1,
+            }),
+        ];
+        for event in events {
+            self.cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(event, cx);
+            })?;
+            self.cx.run_until_parked();
+        }
         Ok(())
     }
 
@@ -225,33 +287,17 @@ impl Screen {
         self.text().iter().any(|text| text.contains(part))
     }
 
+    /// Where the user can click on the control with this label now.
+    fn place_of(&mut self, label: &str) -> Option<Point<Pixels>> {
+        let mut window = self.window()?;
+        window.update(|window, cx| control(window, cx, label))
+    }
+
     /// Waits for a button, an input or an item of a menu, and clicks on it.
     pub fn click(&mut self, label: &str) {
         let mut at = None;
         self.until(label, |screen| {
-            let window = screen.window();
-            let found = window.and_then(|mut window| {
-                window.update(|window, cx| {
-                    window.refresh();
-                    window.draw(cx).clear(cx);
-                    let mut all = snapshots(window).into_iter();
-                    let is_it = |e: &ElementSnapshot| {
-                        let controls = [
-                            Role::Button,
-                            Role::TextInput,
-                            Role::MultilineTextInput,
-                            Role::PasswordInput,
-                            Role::MenuItem,
-                            Role::MenuItemCheckBox,
-                            Role::Tab,
-                            Role::Switch,
-                        ];
-                        let is_control = e.role().is_some_and(|role| controls.contains(&role));
-                        is_control && e.label() == Some(label) && e.visible()
-                    };
-                    all.find(is_it).map(|element| element.bounds().center())
-                })
-            });
+            let found = screen.place_of(label);
             // A menu that has just opened can still move to its place. The click is for
             // where the element stays, so it has to be there in two frames.
             let is_still = found.is_some() && found == at;
@@ -337,6 +383,30 @@ impl Screen {
         let is_closing = self.window().expect("a window").simulate_close();
         assert!(is_closing, "the window does not want to close");
     }
+}
+
+/// Draws a frame, and says where the control with this label is in it.
+fn control(window: &mut Window, cx: &mut App, label: &str) -> Option<Point<Pixels>> {
+    window.refresh();
+    window.draw(cx).clear(cx);
+    let controls = [
+        Role::Button,
+        Role::TextInput,
+        Role::MultilineTextInput,
+        Role::PasswordInput,
+        Role::MenuItem,
+        Role::MenuItemCheckBox,
+        Role::Tab,
+        Role::Switch,
+        Role::CheckBox,
+    ];
+    let is_it = |element: &ElementSnapshot| {
+        let role = element.role();
+        let is_control = role.is_some_and(|role| controls.contains(&role));
+        is_control && element.label() == Some(label) && element.visible()
+    };
+    let found = snapshots(window).into_iter().find(is_it);
+    found.map(|element| element.bounds().center())
 }
 
 fn read(nodes: &Value, id: &Value, text: &mut Vec<String>) {

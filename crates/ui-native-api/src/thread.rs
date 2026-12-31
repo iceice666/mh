@@ -1,8 +1,9 @@
 use anyhow::{anyhow, bail};
 use gpui::{App, AsyncApp, Global, GraphicalEnvironment, QuitMode, Task, WindowingRequest};
-use gpui_component::Theme;
 use gpui_kit_assets::AllAssets;
 use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::look;
 
 type Job = Box<dyn FnOnce(&mut App) + Send>;
 
@@ -150,8 +151,7 @@ fn prepare(cx: &mut App) -> anyhow::Result<()> {
         let fonts = FONTS.join(", ");
         bail!("cannot open a window: it needs one of these fonts: {fonts}");
     }
-    gpui_component::init(cx);
-    Theme::sync_system_appearance(None, cx);
+    look::install(cx);
     cx.set_global(IsPrepared);
     Ok(())
 }
@@ -184,8 +184,7 @@ impl UiLoop {
     /// Serves the [`UiThread`] in an app that a test made.
     #[cfg(feature = "test-support")]
     pub fn attach_to_test(self, cx: &mut App) {
-        gpui_component::init(cx);
-        Theme::sync_system_appearance(None, cx);
+        look::install(cx);
         self.attach(cx);
     }
 }

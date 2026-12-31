@@ -8,15 +8,16 @@ use contract_agent::{
 };
 use contract_ui::UiShell;
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{h_flex, v_flex};
 use tokio::sync::mpsc;
-use ui_native_api::{Followed, follow};
+use ui_native_api::look::{self, Busy, IconName, colors, dot, icon, u};
+use ui_native_api::{Badge, Followed, ViewHost, follow};
 
-use crate::plan::{Status, Work};
+use crate::VIEW;
+use crate::plan::{Status, Step, Work};
 
 type Sessions = mpsc::Receiver<Followed<SessionListItem, AgentError>>;
 
@@ -24,6 +25,7 @@ pub struct Tasks {
     plugin: mh_core::Context,
     agent: Arc<dyn AgentService>,
     shell: Arc<dyn UiShell>,
+    views: Arc<dyn ViewHost>,
     session: Option<SessionId>,
     work: Work,
     /// What the list of the sessions says about the sessions of the tasks.
@@ -38,8 +40,8 @@ impl Tasks {
         plugin: mh_core::Context,
         agent: Arc<dyn AgentService>,
         shell: Arc<dyn UiShell>,
+        views: Arc<dyn ViewHost>,
         mut sessions: Sessions,
-        _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut shown = shell.session();
@@ -75,6 +77,7 @@ impl Tasks {
             plugin,
             agent,
             shell,
+            views,
             session: None,
             work: Work::default(),
             known: HashMap::new(),
@@ -87,6 +90,7 @@ impl Tasks {
     fn show(&mut self, session: Option<SessionId>, cx: &mut Context<Self>) {
         self.session = session.clone();
         self.work = Work::default();
+        self.count();
         self._follow = session.map(|session| {
             let agent = self.agent.clone();
             let mut items = follow(&self.plugin, move || {
@@ -99,11 +103,13 @@ impl Tasks {
                         // The stream starts again: so does the plan.
                         Followed::Start => {
                             this.work = Work::default();
+                            this.count();
                             cx.notify();
                         }
                         Followed::Item(SessionItem::Durable { event, .. })
                             if this.work.apply(&event) =>
                         {
+                            this.count();
                             cx.notify();
                         }
                         _ => {}
@@ -117,52 +123,117 @@ impl Tasks {
         cx.notify();
     }
 
+    /// Says next to the title of the view how many tasks run.
+    fn count(&self) {
+        let running = self.work.tasks.iter().filter(|task| task.end.is_none());
+        let badge = Badge {
+            count: running.count(),
+            lines: None,
+        };
+        self.views.set_badge(VIEW, badge);
+    }
+
+    /// Whether a turn of the session runs. A plan can have a step in progress when its
+    /// turn has ended.
+    fn is_working(&self) -> bool {
+        let info = self.session.as_ref().and_then(|id| self.known.get(id));
+        info.is_some_and(|info| info.state != SessionState::Idle)
+    }
+
+    fn step(&self, at: usize, step: &Step, cx: &Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .child(SharedString::from(step.text.clone()));
+        let (sign, text) = match step.status {
+            Status::Done => (
+                icon(IconName::Check, 13.)
+                    .text_color(c.green)
+                    .into_any_element(),
+                text.text_color(c.muted),
+            ),
+            Status::InProgress => (
+                match self.is_working() {
+                    true => Busy::new(("busy", at), 13.).into_any_element(),
+                    false => icon(IconName::CircleDashed, 13.)
+                        .text_color(c.blue)
+                        .into_any_element(),
+                },
+                text.font_weight(FontWeight::MEDIUM),
+            ),
+            Status::Pending => (
+                icon(IconName::Circle, 12.)
+                    .text_color(c.faint)
+                    .into_any_element(),
+                text,
+            ),
+        };
+        // In the middle of the first line of the text.
+        let place = h_flex().flex_none().w(u(13.)).h(u(19.5)).justify_center();
+        h_flex()
+            .id(("step", at))
+            .role(Role::ListItem)
+            .aria_label(format!("{}: {}", step.status.text(), step.text))
+            .w_full()
+            .items_start()
+            .gap(u(8.))
+            .child(place.child(sign))
+            .child(text)
+            .into_any_element()
+    }
+
     fn task(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
         let task = &self.work.tasks[at];
         let known = self.known.get(&task.session);
         let title = known
             .map(|info| info.title.trim())
             .filter(|title| !title.is_empty());
         let title = title.unwrap_or("A task").to_string();
-        let state = match (&task.end, known.map(|info| info.state)) {
-            (Some(end), _) => end.as_str(),
-            (None, Some(SessionState::WaitingApproval | SessionState::WaitingAnswer)) => {
-                "waits for you"
+        let (state, sign) = match (&task.end, known.map(|info| info.state)) {
+            (Some(end), _) => {
+                let sign = match end.as_str() {
+                    "done" => icon(IconName::Check, 13.).text_color(c.green),
+                    "failed" => icon(IconName::X, 13.).text_color(c.red),
+                    _ => icon(IconName::Minus, 13.).text_color(c.muted),
+                };
+                (end.as_str(), sign.into_any_element())
             }
-            (None, _) => "running",
+            (None, Some(SessionState::WaitingApproval | SessionState::WaitingAnswer)) => {
+                ("waits for you", dot(8., c.amber).into_any_element())
+            }
+            (None, _) => ("running", Busy::new(("task", at), 12.).into_any_element()),
         };
         let id = task.session.clone();
         let open = cx.listener(move |this: &mut Self, _, _, _| {
             this.shell.show_session(Some(id.clone()));
         });
-        let muted = cx.theme().muted_foreground;
-        Button::new(("task", at))
-            .ghost()
-            .small()
+        let content = h_flex()
             .w_full()
-            .justify_start()
-            .accessibility_label(format!("Task for {}: {title}, {state}", task.agent))
-            .on_click(open)
+            .min_w_0()
+            .gap(u(8.))
+            .text_size(u(13.))
+            .child(h_flex().flex_none().w(u(13.)).justify_center().child(sign))
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().child(title))
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(title.clone()))
                     .child(
                         div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(task.agent.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(state.to_string()),
+                            .truncate()
+                            .text_size(u(12.))
+                            .text_color(c.muted)
+                            .child(format!("{} \u{b7} {state}", task.agent)),
                     ),
             )
+            .child(icon(IconName::ChevronRight, 13.).text_color(c.muted));
+        let label = format!("Task for {}: {title}, {state}", task.agent);
+        let row = look::row(("open", at), label, false, content);
+        row.h(u(46.))
+            .line_height(gpui::relative(1.4))
+            .on_click(open)
             .into_any_element()
     }
 }
@@ -170,39 +241,29 @@ impl Tasks {
 /// A line that only says something. A screen reader gets it too.
 fn said(text: &'static str, cx: &Context<Tasks>) -> AnyElement {
     let line = div().id(text).role(Role::Status).aria_label(text);
-    let line = line.text_sm().text_color(cx.theme().muted_foreground);
+    let line = line.text_color(colors(cx).muted);
     line.child(text).into_any_element()
+}
+
+/// The title of a part of the panel, and a number at its end.
+fn heading(name: IconName, text: &'static str, end: Option<String>, cx: &Context<Tasks>) -> Div {
+    let end = end.map(|end| div().text_color(colors(cx).muted).child(end));
+    h_flex()
+        .w_full()
+        .gap(u(8.))
+        .child(icon(name, 14.))
+        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(text))
+        .children(end)
 }
 
 impl Render for Tasks {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (muted, primary, success) = (theme.muted_foreground, theme.primary, theme.success);
-        let heading = |text: &'static str| div().font_weight(gpui::FontWeight::MEDIUM).child(text);
-        let mut steps = Vec::new();
-        for (at, step) in self.work.steps.iter().enumerate() {
-            let (sign, word) = step.status.shown();
-            let color = match step.status {
-                Status::Pending => muted,
-                Status::InProgress => primary,
-                Status::Done => success,
-            };
-            let line = h_flex()
-                .id(("step", at))
-                .role(Role::ListItem)
-                .aria_label(format!("{word}: {}", step.text))
-                .gap_2()
-                .items_start()
-                .text_sm()
-                .child(div().flex_none().text_color(color).child(sign))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(SharedString::from(step.text.clone())),
-                );
-            steps.push(line.into_any_element());
-        }
+        let c = colors(cx);
+        let all = &self.work.steps;
+        let done = all.iter().filter(|s| s.status == Status::Done).count();
+        let count = (!all.is_empty()).then(|| format!("{done} of {}", all.len()));
+        let steps = all.iter().enumerate();
+        let mut steps: Vec<_> = steps.map(|(at, step)| self.step(at, step, cx)).collect();
         if steps.is_empty() {
             let text = match self.session {
                 Some(_) => "The agent has made no plan in this session.",
@@ -214,20 +275,33 @@ impl Render for Tasks {
         for at in 0..self.work.tasks.len() {
             tasks.push(self.task(at, cx));
         }
-        if tasks.is_empty() {
-            tasks.push(said("No task was given to another agent.", cx));
-        }
+        let part = || {
+            let part = v_flex().w_full().flex_none();
+            part.px(u(14.)).py(u(12.)).gap(u(6.))
+        };
+        // The rows of the tasks have room of their own at the sides.
+        let tasks = match tasks.is_empty() {
+            true => div().child(said("No task was given to another agent.", cx)),
+            false => v_flex().mx(u(-8.)).children(tasks),
+        };
         v_flex()
             .id("tasks")
             .role(Role::Group)
             .aria_label("Plan and tasks")
             .size_full()
-            .gap_2()
-            .p_2()
             .overflow_y_scroll()
-            .child(heading("Plan"))
-            .children(steps)
-            .child(heading("Tasks").pt_2())
-            .children(tasks)
+            .text_size(u(13.))
+            .child(
+                part()
+                    .border_b_1()
+                    .border_color(c.line)
+                    .child(heading(IconName::ListChecks, "Plan", count, cx))
+                    .children(steps),
+            )
+            .child(
+                part()
+                    .child(heading(IconName::Bot, "Tasks", None, cx))
+                    .child(tasks),
+            )
     }
 }

@@ -13,20 +13,21 @@ use contract_workspace::{
 use futures_util::future::{join, join_all};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Task, Window,
-    div, prelude::FluentBuilder as _, px, relative, uniform_list,
+    ParentElement as _, Render, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, div, relative, uniform_list,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState};
-use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use ui_native_api::look::{self, IconName, button, colors, icon, icon_button, u};
 use ui_native_api::{Followed, follow, on_runtime};
 
 use crate::tree::{self, Listed, Row, Tree};
 
-/// The height of a line of the tree, in pixels. The list needs one height for all.
-const ROW: f32 = 24.0;
+/// The height of a line of the tree, in the pixels of the pictures. The list needs one
+/// height for all.
+const ROW: f32 = 26.0;
 /// How far a level of the tree is to the right of the one above.
-const INDENT: f32 = 12.0;
+const INDENT: f32 = 16.0;
 
 const NO_SESSION: &str =
     "This session does not exist yet. Its files show here after the first message.";
@@ -324,11 +325,10 @@ impl Files {
     }
 
     fn row(&self, at: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let c = colors(cx);
         let line = |depth: usize| {
-            let line = h_flex().w_full().h(px(ROW));
-            line.pl(px(INDENT * depth as f32))
+            let line = h_flex().w_full().h(u(ROW));
+            line.pl(u(INDENT * depth as f32))
         };
         let (path, name, kind, depth, is_ignored, is_open) = match self.rows.get(at)?.clone() {
             Row::Note {
@@ -337,11 +337,12 @@ impl Files {
                 is_error,
             } => {
                 let (role, color) = match is_error {
-                    true => (Role::Alert, danger),
-                    false => (Role::Status, muted),
+                    true => (Role::Alert, c.red),
+                    false => (Role::Status, c.muted),
                 };
                 let note = div().id(("note", at)).role(role).aria_label(text.clone());
-                let note = note.px_2().min_w_0().truncate().text_color(color);
+                let note = note.pl(u(26.)).pr(u(8.)).min_w_0().truncate();
+                let note = note.text_size(u(12.)).text_color(color);
                 return Some(line(depth).child(note.child(text)).into_any_element());
             }
             Row::Entry {
@@ -354,26 +355,40 @@ impl Files {
             } => (path, name, kind, depth, is_ignored, is_open),
         };
         let shown = path.to_string_lossy().into_owned();
-        let (mut label, mark) = match (kind, is_open) {
-            (EntryKind::Dir, true) => (format!("Directory {shown}, open"), "\u{25be}"),
-            (EntryKind::Dir, false) => (format!("Directory {shown}, closed"), "\u{25b8}"),
-            (EntryKind::File, _) => (format!("File {shown}"), ""),
-            (EntryKind::Symlink, _) => (format!("Link {shown}"), "\u{2192}"),
-            (EntryKind::Other, _) => (format!("{shown}, not a file"), ""),
+        // The arrow of a directory, and what the entry is.
+        let (mut label, arrow, sign) = match (kind, is_open) {
+            (EntryKind::Dir, true) => (
+                format!("Directory {shown}, open"),
+                Some(IconName::ChevronDown),
+                IconName::FolderOpen,
+            ),
+            (EntryKind::Dir, false) => (
+                format!("Directory {shown}, closed"),
+                Some(IconName::ChevronRight),
+                IconName::Folder,
+            ),
+            (EntryKind::File, _) => (format!("File {shown}"), None, IconName::File),
+            (EntryKind::Symlink, _) => (format!("Link {shown}"), None, IconName::Link),
+            (EntryKind::Other, _) => (format!("{shown}, not a file"), None, IconName::CircleDashed),
         };
         if is_ignored {
             label.push_str(", ignored");
         }
+        let is_quiet = is_ignored || kind == EntryKind::Other;
+        let arrow = arrow.map(|arrow| icon(arrow, 12.).text_color(c.muted));
         let text = h_flex()
             .w_full()
-            .gap_1()
-            .when(is_ignored, |text| text.text_color(muted))
-            .child(div().w(px(INDENT)).flex_none().child(mark))
+            .min_w_0()
+            .gap(u(6.))
+            .text_size(u(13.))
+            .text_color(if is_quiet { c.muted } else { c.text })
+            .child(h_flex().flex_none().size(u(12.)).children(arrow))
+            .child(icon(sign, 13.).text_color(c.muted))
             .child(div().flex_1().min_w_0().truncate().child(name));
         // Something like a socket has no content to show.
         if kind == EntryKind::Other {
             let entry = div().id(("other", at)).role(Role::Label).aria_label(label);
-            let entry = entry.w_full().px_2().text_color(muted);
+            let entry = entry.w_full().px(u(8.));
             return Some(line(depth).child(entry.child(text)).into_any_element());
         }
         let is_selected = self.tree.selected.as_ref() == Some(&path);
@@ -381,68 +396,54 @@ impl Files {
             EntryKind::Dir => this.toggle(&path, window, cx),
             _ => this.select(path.clone(), window, cx),
         });
-        let button = Button::new(("entry", at))
-            .ghost()
-            .xsmall()
-            .w_full()
-            .justify_start()
-            .selected(is_selected)
-            .accessibility_label(label)
-            .tooltip(shown)
-            .on_click(click);
-        let button = match kind {
-            EntryKind::Dir => button.aria_expanded(is_open),
-            _ => button,
+        let row = look::row(("entry", at), label, is_selected, text);
+        let row = row.h(u(ROW)).tooltip(shown).on_click(click);
+        let row = match kind {
+            EntryKind::Dir => row.aria_expanded(is_open),
+            _ => row,
         };
-        Some(line(depth).child(button.child(text)).into_any_element())
+        Some(line(depth).child(row).into_any_element())
     }
 
     /// The upper part: the tree, or why there is none.
     fn tree(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let part = v_flex().flex_1().min_h_0().gap_1().p_1();
+        let c = colors(cx);
+        let part = v_flex().flex_1().min_h_0().w_full();
         let part = match self.tree.top() {
-            None => {
-                let text = "Loading the files";
-                let line = div().id("loading").role(Role::Status).aria_label(text);
-                part.child(line.px_2().text_color(muted).child(text))
-            }
+            None => part.child(said("loading", "Loading the files".to_string(), cx)),
             Some(Err(error)) => {
                 let error = error.to_string();
                 let ask = cx.listener(|this: &mut Self, _, window, cx| {
                     this.wanted.is_all = true;
                     this.load(window, cx);
                 });
-                let again = Button::new("again").label("Try again").outline().small();
                 let line = div().id("failed").role(Role::Alert);
-                let line = line.aria_label(error.clone()).px_2().text_color(danger);
-                part.child(line.child(error))
-                    .child(h_flex().px_2().child(again.on_click(ask)))
+                let line = line.aria_label(error.clone()).text_color(c.red);
+                part.p(u(12.))
+                    .gap(u(8.))
+                    .child(line.child(error))
+                    .child(h_flex().child(button("again", "Try again").on_click(ask)))
             }
             Some(Ok(_)) => {
                 let rows = cx.processor(|this: &mut Self, range: Range<usize>, _, cx| {
                     range.filter_map(|at| this.row(at, cx)).collect::<Vec<_>>()
                 });
                 let list = uniform_list("tree", self.rows.len(), rows);
-                part.child(list.flex_1().min_h_0())
+                part.child(list.flex_1().min_h_0().w_full().p(u(6.)))
             }
         };
         let unfollowed = self.unfollowed.as_ref().map(|error| {
             let text = format!("Changes do not show by themselves: {error}");
-            let line = div().id("unfollowed").role(Role::Status);
-            let line = line.aria_label(text.clone()).px_2().text_color(muted);
-            line.child(text)
+            said("unfollowed", text, cx)
         });
         part.children(unfollowed).into_any_element()
     }
 
     /// The lower part: the selected file.
     fn file(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = colors(cx);
         let path = self.tree.selected.clone()?;
         let shown = path.to_string_lossy().into_owned();
-        let theme = cx.theme();
-        let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
         let add = cx.listener(move |this: &mut Self, _, _, _| {
             let item = Insert::File(path.clone());
             this.shell.insert(this.session.clone(), item);
@@ -452,53 +453,61 @@ impl Files {
             this.content = None;
             cx.notify();
         });
-        let name = div().id("selected").role(Role::Label);
-        let name = name.aria_label(format!("Selected file {shown}"));
+        let name = div()
+            .id("selected")
+            .role(Role::Label)
+            .aria_label(format!("Selected file {shown}"))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis_start()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(u(12.))
+            .child(shown.clone());
         let head = h_flex()
+            .w_full()
             .flex_none()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .child(name.flex_1().min_w_0().truncate().child(shown.clone()))
+            .h(u(36.))
+            .pl(u(12.))
+            .pr(u(6.))
+            .gap(u(6.))
+            .bg(c.panel)
+            .border_b_1()
+            .border_color(c.line)
+            .child(name)
             .child(
-                Button::new("add")
-                    .label("Add to conversation")
-                    .outline()
-                    .xsmall()
+                button("add", "Add to conversation")
+                    .h(u(24.))
+                    .px(u(8.))
                     .on_click(add),
             )
             .child(
-                Button::new("close")
-                    .label("Close")
-                    .ghost()
-                    .xsmall()
-                    .accessibility_label(format!("Close {shown}"))
+                icon_button("close", icon(IconName::X, 13.), format!("Close {shown}"))
+                    .size(u(24.))
                     .on_click(close),
             );
-        let status = |text: String| {
-            let line = div()
-                .id("about")
-                .role(Role::Status)
-                .aria_label(text.clone());
-            line.flex_none().px_2().text_color(muted).child(text)
-        };
         let part = v_flex()
             .flex_1()
             .min_h_0()
+            .w_full()
             .border_t_1()
-            .border_color(border);
-        let part = part.child(head);
+            .border_color(c.line)
+            .child(head);
         let part = match &self.content {
             None => part,
             Some(Content::Failed(error)) => {
                 let line = div().id("unread").role(Role::Alert);
-                let line = line.aria_label(error.clone()).px_2().text_color(danger);
+                let line = line.aria_label(error.clone()).p(u(12.)).text_color(c.red);
                 part.child(line.child(error.clone()))
             }
-            Some(Content::Binary { size: bytes }) => part.child(status(format!(
-                "This is a binary file of {}. It is not shown.",
-                size(*bytes)
-            ))),
+            Some(Content::Binary { size: bytes }) => {
+                let text = format!(
+                    "This is a binary file of {}. It is not shown.",
+                    size(*bytes)
+                );
+                part.child(said("about", text, cx))
+            }
             Some(Content::Text {
                 size: bytes,
                 is_cut,
@@ -506,19 +515,28 @@ impl Files {
                 let cut = is_cut.then(|| {
                     let first = size(contract_workspace::MAX_READ as u64);
                     let all = size(*bytes);
-                    status(format!("Only the first {first} of {all} are shown."))
+                    let text = format!("Only the first {first} of {all} are shown.");
+                    said("about", text, cx)
                 });
                 let editor = Editor::new(&self.editor)
                     .readonly(true)
                     .bordered(false)
                     .aria_label(format!("Content of {shown}"))
+                    .text_size(u(12.))
                     .h(relative(1.));
                 part.children(cut)
-                    .child(div().flex_1().min_h_0().child(editor))
+                    .child(div().flex_1().min_h_0().w_full().child(editor))
             }
         };
         Some(part.into_any_element())
     }
+}
+
+/// A line that only says something. A screen reader gets it too.
+fn said(id: &'static str, text: String, cx: &Context<Files>) -> Stateful<gpui::Div> {
+    let text = SharedString::from(text);
+    let line = look::notice(text.clone(), cx).id(id).role(Role::Status);
+    line.flex_none().aria_label(text)
 }
 
 impl Render for Files {
@@ -528,20 +546,16 @@ impl Render for Files {
             .role(Role::Group)
             .aria_label("Files of the working directory")
             .size_full()
-            .text_sm();
-        let explain = |text: String| {
-            let line = div().id("explanation").role(Role::Status);
-            let line = line.aria_label(text.clone()).p_3();
-            line.text_color(cx.theme().muted_foreground).child(text)
-        };
+            .text_size(u(13.));
         if self.session.is_none() {
-            return panel.child(explain(NO_SESSION.to_string()));
+            return panel.child(said("explanation", NO_SESSION.to_string(), cx));
         }
         if !self.is_exported {
-            return panel.child(explain(format!(
+            let text = format!(
                 "The server does not offer its files to clients. The owner of the server can \
                  add `{WORKSPACE_SERVICE}` to `export` of `[plugin.rpc-server]`."
-            )));
+            );
+            return panel.child(said("explanation", text, cx));
         }
         let tree = self.tree(cx);
         panel.child(tree).children(self.file(cx))

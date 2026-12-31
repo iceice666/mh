@@ -103,16 +103,21 @@ fn the_changes_of_a_turn_are_reviewed() {
     test.screen.shows("Added new.txt, +1 -0");
     assert_eq!(git(&work, &env, &["diff", "--numstat"]), "1\t1\ta.txt");
     assert!(!test.screen.has("src/lib.rs"));
-    test.screen.click("Changed a.txt, +1 -1");
-    // The lines, each one by itself. The removed one is there too.
+    // The lines of the first file, each one by itself. The removed one is there too.
     test.screen
         .until("the lines", |screen| says(screen, "BETA-CHANGED"));
     assert!(says(&mut test.screen, "beta") && says(&mut test.screen, "gamma"));
+    test.screen.click("Added new.txt, +1 -0");
+    test.screen.until("the other file", |screen| {
+        says(screen, "fresh") && !says(screen, "BETA-CHANGED")
+    });
 
-    // The last turn: a command made these changes, and they are there.
+    // The last turn: a command made these changes, and they are there. They are in no
+    // place where the user could commit them.
+    assert!(says(&mut test.screen, "Commit"));
     test.screen.click("Last turn");
     test.screen
-        .until("the other scope", |screen| !says(screen, "BETA-CHANGED"));
+        .until("the other scope", |screen| !says(screen, "Commit"));
     test.screen.shows("Changed a.txt, +1 -1");
     test.screen.shows("Added new.txt, +1 -0");
     // The branch: its commit too.
@@ -147,9 +152,8 @@ fn the_changes_of_a_turn_are_reviewed() {
     );
 
     // One part goes back, and the file is as it was.
-    test.screen.click("Take back the change at line 1");
-    test.screen
-        .shows("Take back the change at line 1 of a.txt?");
+    test.screen.click("Revert the change at line 1");
+    test.screen.shows("Revert the change at line 1 of a.txt?");
     assert_eq!(
         std::fs::read_to_string(work.join("a.txt"))
             .unwrap()
@@ -157,7 +161,7 @@ fn the_changes_of_a_turn_are_reviewed() {
             .nth(1),
         Some("BETA-CHANGED")
     );
-    test.screen.click("Take back");
+    test.screen.click("Revert");
     until_file(&mut test.screen, &work.join("a.txt"), A);
     test.screen
         .until("a shorter list", |screen| !screen.has("Changed a.txt"));
@@ -166,6 +170,8 @@ fn the_changes_of_a_turn_are_reviewed() {
     std::fs::write(work.join("src/lib.rs"), "// worse code\n").unwrap();
     test.screen.shows("Changed src/lib.rs, +1 -1");
     // A commit has only the files that the user chose.
+    assert!(!test.screen.has("Commit message"));
+    test.screen.click("Commit");
     test.screen.click("Leave src/lib.rs out of the commit");
     test.screen.shows("Put src/lib.rs into the commit");
     test.screen.click("Commit message");
@@ -180,8 +186,8 @@ fn the_changes_of_a_turn_are_reviewed() {
     assert!(test.screen.has("Changed src/lib.rs, +1 -1"));
 
     // A whole file goes back.
-    test.screen.click("Take back src/lib.rs");
-    test.screen.click("Take back");
+    test.screen.click("Revert src/lib.rs");
+    test.screen.click("Revert");
     until_file(
         &mut test.screen,
         &work.join("src/lib.rs"),
@@ -298,10 +304,6 @@ fn a_directory_without_a_repository() {
     let (runtime, plugins) = desktop(&test, &work, &llm, &env);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.shows("New session");
-    test.screen.click("Review");
-    test.screen
-        .shows("The changes show here when the session has started.");
-    test.screen.click("Message");
     test.screen.write("Change it");
     test.screen.press("enter");
     test.screen.click("Approve");
@@ -321,8 +323,8 @@ fn a_directory_without_a_repository() {
         says(screen, "old") && says(screen, "new")
     });
     // It can go back too, from the snapshot.
-    test.screen.click("Take back note.txt");
-    test.screen.click("Take back");
+    test.screen.click("Revert note.txt");
+    test.screen.click("Revert");
     until_file(&mut test.screen, &work.join("note.txt"), "old\n");
     assert!(!work.join(".git").exists());
     test.wait(async move { runtime.shutdown().await });
@@ -344,8 +346,6 @@ fn a_server_that_keeps_its_files() {
     let (runtime, plugins) = remote(&test, dir, addr);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.shows("Connected");
-    test.screen.click("Review");
-    test.screen.click("Message");
     test.screen.write("Hi");
     test.screen.press("enter");
     // The conversation works, and the panel says why it has nothing.

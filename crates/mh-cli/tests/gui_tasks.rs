@@ -29,10 +29,10 @@ fn a_task_that_needs_the_user() {
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1300.0, 1000.0);
-    test.screen.click("Tasks");
     test.screen.click("Message");
     test.screen.write("Go");
     test.screen.press("enter");
+    test.screen.click("Tasks");
 
     // The task has a row below the session, and both say that something waits.
     let child = row(&mut test.screen, "Run the command");

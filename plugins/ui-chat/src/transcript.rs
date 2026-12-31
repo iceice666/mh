@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use contract_agent::{
-    Answer, ApprovalId, Effort, Image, LiveEvent, Mode, ModelId, Question, QuestionId, QueueKind,
-    QueuedId, Reply, RequestKey, Rule, Seq, SessionEvent, SessionId, SessionItem,
+    AgentId, Answer, ApprovalId, Effort, Image, LiveEvent, Mode, ModelId, Question, QuestionId,
+    QueueKind, QueuedId, Reply, RequestKey, Rule, Seq, SessionEvent, SessionId, SessionItem,
     SubsessionOutcome, Timestamp, ToolCallId, TurnId, TurnOutcome, UnqueueReason, Usage,
 };
 use contract_llm::Block;
@@ -17,6 +17,13 @@ const MAX_OUTPUT: usize = 20_000;
 
 /// The tools that only look. Calls of them that follow each other become one row.
 const READ_ONLY: [&str; 5] = ["read_file", "list_dir", "read_output", "grep", "glob"];
+
+/// The tools of `tool-plan`, `tool-ask` and `tool-task` whose calls have another row than
+/// the call itself.
+const UPDATE_PLAN: &str = "update_plan";
+const PROPOSE_PLAN: &str = "propose_plan";
+const ASK_USER: &str = "ask_user";
+const TASK: &str = "task";
 
 /// The longest files that are compared line by line, in lines. Longer ones only count
 /// their lines.
@@ -31,6 +38,8 @@ pub enum Entry {
     Asked {
         question: QuestionId,
         ask: Question,
+        /// The question is whether a plan is good.
+        is_plan: bool,
         /// `None` while it waits for the user.
         reply: Option<Reply>,
     },
@@ -44,10 +53,16 @@ pub enum Entry {
     Assistant(String),
     Tool(Tool),
     /// Calls that only look, one after another.
-    Reads(Vec<Tool>),
+    Reads {
+        /// What the model thought before them, and for how long.
+        thought: Option<(String, u64)>,
+        tools: Vec<Tool>,
+    },
     Child {
         session: SessionId,
         agent: String,
+        /// What it should do. `None` when the log does not say.
+        task: Option<String>,
         /// `None` while it runs.
         outcome: Option<String>,
     },
@@ -90,10 +105,28 @@ pub struct Tool {
     pub input: Value,
     /// The progress, and then the result.
     pub output: String,
+    /// How many lines the result has, also when it is cut here.
+    pub lines: usize,
     pub state: ToolState,
-    /// How long the call took.
-    pub seconds: Option<u64>,
-    started: Option<Timestamp>,
+    /// How long the call took, in milliseconds.
+    pub took: Option<u64>,
+    pub started: Option<Timestamp>,
+    /// The turn of the call has ended.
+    pub is_over: bool,
+}
+
+/// A step of the plan of the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub text: String,
+    pub state: StepState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepState {
+    ToDo,
+    Now,
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +248,8 @@ pub struct Transcript {
     calls: HashMap<ToolCallId, Place>,
     /// The names of the calls of the running turn.
     names: HashMap<ToolCallId, String>,
+    /// The entry with the plan of the running turn. A new version takes its place.
+    plan: Option<usize>,
     approvals: HashMap<ApprovalId, Place>,
     children: HashMap<SessionId, usize>,
     /// The row that says that a model call starts again.
@@ -226,6 +261,7 @@ pub struct Transcript {
     last_at: Option<Timestamp>,
     /// The last text of the model in the turn.
     last_text: String,
+    pub agent: Option<AgentId>,
     /// The model that the session names.
     pub model: Option<ModelId>,
     pub effort: Option<Effort>,
@@ -243,6 +279,8 @@ pub struct Transcript {
     pub sent: Vec<String>,
     /// How many tokens the last model call had in all.
     pub context: u64,
+    /// The model of the last reply.
+    pub answered_by: Option<ModelId>,
 }
 
 /// The model and the files that it reads write this text. Some characters are invisible
@@ -271,8 +309,31 @@ fn outcome(outcome: TurnOutcome) -> String {
     }
 }
 
+fn millis_between(from: Option<Timestamp>, to: Timestamp) -> u64 {
+    from.map_or(0, |from| to.0.saturating_sub(from.0))
+}
+
 fn seconds_between(from: Option<Timestamp>, to: Timestamp) -> u64 {
-    from.map_or(0, |from| to.0.saturating_sub(from.0) / 1000)
+    millis_between(from, to) / 1000
+}
+
+/// How long a call took. A short one has a digit after the point: `2.1s`.
+pub fn took(millis: u64) -> String {
+    match millis {
+        0..10_000 => format!("{:.1}s", millis as f64 / 1000.0),
+        _ => duration(millis / 1000),
+    }
+}
+
+/// The time that something runs already, like a clock: `0:18`.
+pub fn clock(seconds: u64) -> String {
+    match seconds {
+        0..3600 => format!("{}:{:02}", seconds / 60, seconds % 60),
+        _ => {
+            let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
+            format!("{hours}:{minutes:02}:{:02}", seconds % 60)
+        }
+    }
 }
 
 /// A time for a row, like `8s` or `2m 05s`.
@@ -286,11 +347,13 @@ pub fn duration(seconds: u64) -> String {
 
 /// A number of tokens, like `950` or `12.3k`.
 pub fn tokens(count: u64) -> String {
-    match count {
-        0..1000 => count.to_string(),
-        1000..1_000_000 => format!("{:.1}k", count as f64 / 1000.0),
-        _ => format!("{:.2}M", count as f64 / 1_000_000.0),
-    }
+    let (count, unit) = match count {
+        0..1000 => return count.to_string(),
+        1000..1_000_000 => (count as f64 / 1e3, "k"),
+        _ => (count as f64 / 1e6, "M"),
+    };
+    let count = format!("{count:.1}");
+    format!("{}{unit}", count.trim_end_matches(".0"))
 }
 
 /// How many lines a change adds and removes. The lines that both texts have, in the
@@ -382,9 +445,11 @@ impl Tool {
             arguments: shown,
             input,
             output: String::new(),
+            lines: 0,
             state: ToolState::Running,
-            seconds: None,
+            took: None,
             started: at,
+            is_over: false,
         }
     }
 
@@ -398,8 +463,69 @@ impl Tool {
         }
     }
 
-    fn text(&self, key: &str) -> Option<String> {
+    pub fn text(&self, key: &str) -> Option<String> {
         self.input.get(key)?.as_str().map(readable)
+    }
+
+    /// The steps of a call that writes the plan. `None` for the other tools, and when
+    /// the model wrote something else.
+    pub fn plan(&self) -> Option<Vec<Step>> {
+        if self.name != UPDATE_PLAN {
+            return None;
+        }
+        let step = |step: &Value| {
+            let state = match step["status"].as_str()? {
+                "done" => StepState::Done,
+                "in_progress" => StepState::Now,
+                _ => StepState::ToDo,
+            };
+            let text = readable(step["text"].as_str()?);
+            Some(Step { text, state })
+        };
+        let steps = self.input["steps"].as_array()?;
+        let steps: Option<Vec<Step>> = steps.iter().map(step).collect();
+        steps.filter(|steps| !steps.is_empty())
+    }
+
+    /// How a command ended, and its output without the line that says so.
+    pub fn ending(&self) -> (String, &str) {
+        let output = self.output.trim_end();
+        let (before, last) = output.rsplit_once('\n').unwrap_or(("", output));
+        let note = last.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
+        match (&self.state, note) {
+            (ToolState::Done, Some("no output")) => ("exit 0".to_string(), before),
+            (ToolState::Done, _) => ("exit 0".to_string(), output),
+            (_, Some(note)) => match note.strip_prefix("exit code ") {
+                Some(code) => (format!("exit {code}"), before),
+                None => (note.to_string(), before),
+            },
+            _ if output.starts_with("rejected") => ("rejected".to_string(), output),
+            _ => ("failed".to_string(), output),
+        }
+    }
+
+    /// What a call that only looks is about: a path, or what it looks for.
+    pub fn what_it_reads(&self) -> String {
+        let path = || self.text("path").unwrap_or_else(|| ".".to_string());
+        let pattern = self.text("pattern").unwrap_or_default();
+        match self.name.as_str() {
+            "grep" => format!("{pattern} in {}", path()),
+            "glob" => pattern,
+            "read_output" => String::new(),
+            _ => path(),
+        }
+    }
+
+    /// What a call that looks found, in a few words.
+    pub fn found(&self) -> String {
+        let count = |one: &str, many: &str| match self.lines {
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        };
+        match self.name.as_str() {
+            "list_dir" => count("entry", "entries"),
+            _ => count("line", "lines"),
+        }
     }
 
     /// The text before and after a change of a file. A new file has nothing before.
@@ -413,7 +539,7 @@ impl Tool {
 
     /// The arguments on one line. The element cuts the end, but the text is measured
     /// before.
-    fn arguments_line(&self) -> String {
+    pub fn arguments_line(&self) -> String {
         let words: Vec<&str> = self.arguments.split_whitespace().collect();
         words.join(" ").chars().take(300).collect()
     }
@@ -457,12 +583,6 @@ impl Tool {
         }
     }
 
-    /// The last lines of the output, for a command that still runs.
-    pub fn tail(&self, lines: usize) -> String {
-        let all: Vec<&str> = self.output.lines().collect();
-        all[all.len().saturating_sub(lines)..].join("\n")
-    }
-
     pub fn state_text(&self) -> &'static str {
         match self.state {
             ToolState::Running => "running",
@@ -473,16 +593,71 @@ impl Tool {
     }
 }
 
-/// What a row of several calls says before it is opened.
+/// The last lines of an output, `most` of them, and how many it has.
+pub fn last_lines(text: &str, most: usize) -> (String, usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    let shown = lines[lines.len().saturating_sub(most)..].join("\n");
+    (shown, lines.len())
+}
+
+/// What a row of several calls says before it is opened: `Read 2 files · listed 1
+/// directory`.
 pub fn reads_headline(tools: &[Tool]) -> String {
-    let all = |name: &str| tools.iter().all(|tool| tool.name == name);
-    match tools {
-        [one] => one.headline(),
-        _ if all("read_file") => format!("Read {} files", tools.len()),
-        _ if all("list_dir") => format!("Listed {} directories", tools.len()),
-        _ if all("grep") => format!("Searched {} times", tools.len()),
-        _ => format!("Looked {} times", tools.len()),
+    if let [one] = tools {
+        return one.headline();
     }
+    // The kinds in the order of their first call.
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for tool in tools {
+        let kind = match tool.name.as_str() {
+            // Both look for something.
+            "glob" => "grep",
+            name => name,
+        };
+        match kinds.iter_mut().find(|(other, _)| *other == kind) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((kind, 1)),
+        }
+    }
+    let part = |(kind, count): &(&str, usize)| match (*kind, *count) {
+        ("read_file", 1) => "read 1 file".to_string(),
+        ("read_file", n) => format!("read {n} files"),
+        ("list_dir", 1) => "listed 1 directory".to_string(),
+        ("list_dir", n) => format!("listed {n} directories"),
+        ("grep", 1) => "searched once".to_string(),
+        ("grep", 2) => "searched twice".to_string(),
+        ("grep", n) => format!("searched {n} times"),
+        (_, 1) => "read more of an output".to_string(),
+        (_, n) => format!("read more of {n} outputs"),
+    };
+    let parts: Vec<String> = kinds.iter().map(part).collect();
+    capitalized(&parts.join(" \u{b7} "))
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|first| first.to_uppercase().to_string());
+    first.unwrap_or_default() + chars.as_str()
+}
+
+/// What the row of a thought says: `Thought for 6s`.
+pub fn thought_title(seconds: Option<u64>) -> String {
+    match seconds {
+        Some(seconds) => format!("Thought for {}", duration(seconds)),
+        None => "Thinking".to_string(),
+    }
+}
+
+/// The same for a thought and the calls after it: `Thought for 6s · read 5 files`.
+pub fn looked_title(thought: Option<u64>, tools: &[Tool]) -> String {
+    let reads = reads_headline(tools);
+    let Some(seconds) = thought else {
+        return reads;
+    };
+    let mut chars = reads.chars();
+    let first = chars.next().map(|first| first.to_lowercase().to_string());
+    let reads = first.unwrap_or_default() + chars.as_str();
+    format!("{} \u{b7} {reads}", thought_title(Some(seconds)))
 }
 
 impl Transcript {
@@ -599,7 +774,7 @@ impl Transcript {
     fn tool_mut(&mut self, place: Place) -> Option<&mut Tool> {
         match self.entries.get_mut(place.entry)? {
             Entry::Tool(tool) => Some(tool),
-            Entry::Reads(tools) => tools.get_mut(place.part),
+            Entry::Reads { tools, .. } => tools.get_mut(place.part),
             _ => None,
         }
     }
@@ -697,12 +872,14 @@ impl Transcript {
     fn event(&mut self, at: Timestamp, event: SessionEvent, changes: &mut Vec<Change>) {
         match event {
             SessionEvent::SessionCreated {
+                agent,
                 model,
                 cwd,
                 effort,
                 mode,
                 ..
             } => {
+                self.agent = Some(agent);
                 (self.model, self.effort, self.mode) = (model, effort, mode);
                 self.cwd = Some(cwd);
             }
@@ -760,14 +937,19 @@ impl Transcript {
                 self.last_at = Some(at);
                 self.last_text.clear();
                 self.names.clear();
+                self.plan = None;
             }
             SessionEvent::AssistantMessage {
                 turn,
                 reply,
+                origin,
                 content,
                 usage,
                 ..
             } => {
+                if let Some(origin) = origin {
+                    self.answered_by = Some(origin.model);
+                }
                 // The provider said nothing about a reply that was interrupted.
                 if usage.input > 0 {
                     self.context = usage.input + usage.output;
@@ -813,9 +995,13 @@ impl Transcript {
                 self.approvals.insert(approval, place);
             }
             SessionEvent::QuestionAsked { question, ask, .. } => {
+                // The question is a row, so its call needs none.
+                let is_plan = self.take_call(PROPOSE_PLAN, changes).is_some();
+                self.take_call(ASK_USER, changes);
                 let entry = Entry::Asked {
                     question,
                     ask,
+                    is_plan,
                     reply: None,
                 };
                 self.push(entry, changes);
@@ -857,7 +1043,8 @@ impl Transcript {
                     && let Some(tool) = self.tool_mut(place)
                 {
                     tool.output = cut(&output.content);
-                    tool.seconds = Some(seconds_between(tool.started, at));
+                    tool.lines = output.content.lines().count();
+                    tool.took = Some(millis_between(tool.started, at));
                     tool.state = match output.is_error {
                         true => ToolState::Failed,
                         false => ToolState::Done,
@@ -867,9 +1054,11 @@ impl Transcript {
                 self.last_at = Some(at);
             }
             SessionEvent::ChildSessionStarted { session, agent, .. } => {
+                let task = self.take_call(TASK, changes);
                 let entry = Entry::Child {
                     session: session.clone(),
                     agent: readable(agent.as_str()),
+                    task: task.and_then(|task| task.text("task")),
                     outcome: None,
                 };
                 let at = self.push(entry, changes);
@@ -899,6 +1088,7 @@ impl Transcript {
                 if let Some(retry) = self.retry.take() {
                     self.set(retry, Entry::Gone, changes);
                 }
+                self.stop_calls(changes);
                 let (problem, is_error) = match ended {
                     TurnOutcome::Completed => (None, false),
                     TurnOutcome::Cancelled { reason } => {
@@ -927,6 +1117,45 @@ impl Transcript {
                     self.push(Entry::Divider(text.to_string()), changes);
                 }
             }
+        }
+    }
+
+    /// The turn is over. A call without a result will not get one, and the plan stays as
+    /// it is.
+    fn stop_calls(&mut self, changes: &mut Vec<Change>) {
+        let mut left: Vec<Place> = self.calls.drain().map(|(_, place)| place).collect();
+        left.sort_by_key(|place| (place.entry, place.part));
+        for place in left {
+            if let Some(tool) = self.tool_mut(place)
+                && tool.state == ToolState::Running
+            {
+                tool.state = ToolState::Failed;
+                changes.push(Change::Changed(place.entry));
+            }
+        }
+        if let Some(entry) = self.plan.take()
+            && let Some(tool) = self.tool_mut(Place { entry, part: 0 })
+        {
+            tool.is_over = true;
+            changes.push(Change::Changed(entry));
+        }
+    }
+
+    /// Takes the row of the oldest call of a tool away, because something else shows
+    /// what it does. Returns the call.
+    fn take_call(&mut self, name: &str, changes: &mut Vec<Change>) -> Option<Tool> {
+        let is_it = |place: &&Place| match &self.entries[place.entry] {
+            Entry::Tool(tool) => tool.name == name && tool.state == ToolState::Running,
+            _ => false,
+        };
+        let place = self.calls.values().filter(is_it).min_by_key(|p| p.entry);
+        let at = place?.entry;
+        self.calls.retain(|_, place| place.entry != at);
+        let taken = std::mem::replace(&mut self.entries[at], Entry::Gone);
+        changes.push(Change::Changed(at));
+        match taken {
+            Entry::Tool(tool) => Some(tool),
+            _ => None,
         }
     }
 
@@ -1004,21 +1233,55 @@ impl Transcript {
         }
     }
 
-    /// Puts a call at the end. One that only looks joins the row of the calls before it.
+    /// Puts a call at the end. One that only looks joins the row of the calls before it,
+    /// or of the thought before it. A plan takes the place of the one before.
     fn add_call(&mut self, tool: Tool, changes: &mut Vec<Change>) -> Place {
+        if tool.plan().is_some() {
+            let entry = match self.plan {
+                Some(at) => {
+                    self.set(at, Entry::Tool(tool), changes);
+                    at
+                }
+                None => self.push(Entry::Tool(tool), changes),
+            };
+            self.plan = Some(entry);
+            return Place { entry, part: 0 };
+        }
         if tool.kind() != Kind::Read {
             let entry = self.push(Entry::Tool(tool), changes);
             return Place { entry, part: 0 };
         }
         let last = self.entries.len().wrapping_sub(1);
-        if let Some(Entry::Reads(tools)) = self.entries.last_mut() {
-            tools.push(tool);
-            let part = tools.len() - 1;
-            changes.push(Change::Changed(last));
-            return Place { entry: last, part };
+        match self.entries.last_mut() {
+            Some(Entry::Reads { tools, .. }) => {
+                tools.push(tool);
+                let part = tools.len() - 1;
+                changes.push(Change::Changed(last));
+                Place { entry: last, part }
+            }
+            Some(Entry::Thought {
+                text,
+                seconds: Some(seconds),
+            }) => {
+                let reads = Entry::Reads {
+                    thought: Some((std::mem::take(text), *seconds)),
+                    tools: vec![tool],
+                };
+                self.set(last, reads, changes);
+                Place {
+                    entry: last,
+                    part: 0,
+                }
+            }
+            _ => {
+                let reads = Entry::Reads {
+                    thought: None,
+                    tools: vec![tool],
+                };
+                let entry = self.push(reads, changes);
+                Place { entry, part: 0 }
+            }
         }
-        let entry = self.push(Entry::Reads(vec![tool]), changes);
-        Place { entry, part: 0 }
     }
 }
 
@@ -1280,8 +1543,8 @@ mod tests {
         all.apply(at(7, result("c", ToolOutput::ok("é".repeat(MAX_OUTPUT)))));
         let done = tool(&all, 1);
         assert_eq!(
-            (done.state.clone(), done.seconds),
-            (ToolState::Done, Some(7))
+            (done.state.clone(), done.took),
+            (ToolState::Done, Some(7000))
         );
         assert!(
             done.output.ends_with("… and 20000 more bytes"),
@@ -1297,7 +1560,7 @@ mod tests {
         let mut all = Transcript::default();
         let read = |id: &str, path: &str| call(id, "read_file", json!({"path": path}));
         all.apply(reply(vec![read("1", "a.rs"), read("2", "b.rs")]));
-        let Entry::Reads(tools) = &all.entries()[0] else {
+        let Entry::Reads { tools, .. } = &all.entries()[0] else {
             panic!("{:?}", all.entries());
         };
         assert_eq!(reads_headline(tools), "Read 2 files");
@@ -1310,16 +1573,133 @@ mod tests {
         assert_eq!(all.apply(reply(more)), [Change::Changed(0), Change::New]);
         all.apply(durable(result("2", ToolOutput::error("no such file"))));
         all.apply(durable(result("3", ToolOutput::ok("src/"))));
-        let Entry::Reads(tools) = &all.entries()[0] else {
+        let Entry::Reads { tools, .. } = &all.entries()[0] else {
             panic!("{:?}", all.entries());
         };
-        assert_eq!(reads_headline(tools), "Looked 3 times");
+        assert_eq!(
+            reads_headline(tools),
+            "Read 2 files \u{b7} listed 1 directory"
+        );
         let states: Vec<&str> = tools.iter().map(Tool::state_text).collect();
         assert_eq!(states, ["running", "failed", "done"]);
         assert_eq!(tools[2].headline(), "Listed .");
+        assert_eq!(tools[2].found(), "1 entry");
         // Something else in between starts a new row.
         all.apply(reply(vec![text("Now"), read("5", "c.rs")]));
-        assert!(matches!(&all.entries()[3], Entry::Reads(tools) if tools.len() == 1));
+        assert!(matches!(&all.entries()[3], Entry::Reads { tools, .. } if tools.len() == 1));
+    }
+
+    #[test]
+    fn a_thought_and_the_calls_after_it_share_a_row() {
+        let mut all = Transcript::default();
+        all.apply(at(10, started()));
+        let reasoning = Block::Reasoning {
+            data: json!(1),
+            summary: "I look first.".into(),
+        };
+        let search = |id: &str, tool: &str| call(id, tool, json!({"pattern": "x"}));
+        let content = vec![
+            reasoning.clone(),
+            call("1", "read_file", json!({"path": "a.rs"})),
+            search("2", "grep"),
+            search("3", "glob"),
+        ];
+        all.apply(at(16, message(content)));
+        let Entry::Reads { thought, tools } = &all.entries()[0] else {
+            panic!("{:?}", all.entries());
+        };
+        assert_eq!(thought, &Some(("I look first.".to_string(), 6)));
+        let title = looked_title(Some(6), tools);
+        assert_eq!(
+            title,
+            "Thought for 6s \u{b7} read 1 file \u{b7} searched twice"
+        );
+        // The next thought is about something else.
+        all.apply(at(20, message(vec![reasoning, search("4", "grep")])));
+        assert_eq!(all.entries().len(), 2);
+    }
+
+    #[test]
+    fn a_new_plan_takes_the_place_of_the_one_before() {
+        let mut all = Transcript::default();
+        let plan = |id: &str, first: &str| {
+            let steps = json!([
+                {"text": "Read", "status": first},
+                {"text": "Write", "status": "pending"},
+            ]);
+            call(id, "update_plan", json!({"steps": steps}))
+        };
+        all.apply(durable(started()));
+        all.apply(reply(vec![plan("1", "in_progress"), text("I read.")]));
+        assert_eq!(
+            all.apply(reply(vec![plan("2", "done")])),
+            [Change::Changed(0)]
+        );
+        let steps = tool(&all, 0).plan().unwrap();
+        let states: Vec<StepState> = steps.iter().map(|step| step.state).collect();
+        assert_eq!(states, [StepState::Done, StepState::ToDo]);
+        assert!(!tool(&all, 0).is_over);
+        // The next turn has a plan of its own.
+        all.apply(durable(SessionEvent::TurnEnded {
+            turn: TurnId::new("t"),
+            outcome: TurnOutcome::Completed,
+            usage: Usage::default(),
+        }));
+        assert!(tool(&all, 0).is_over);
+        all.apply(durable(started()));
+        assert_eq!(all.apply(reply(vec![plan("3", "done")])), [Change::New]);
+        // What is no plan is a call like the others.
+        let broken = call("4", "update_plan", json!({"steps": "all of it"}));
+        assert_eq!(all.apply(reply(vec![broken])), [Change::New]);
+        assert_eq!(tool(&all, 4).plan(), None);
+        // The turn stops before the call has a result.
+        all.apply(durable(SessionEvent::TurnEnded {
+            turn: TurnId::new("t"),
+            outcome: TurnOutcome::Cancelled {
+                reason: "enough".into(),
+            },
+            usage: Usage::default(),
+        }));
+        assert_eq!(tool(&all, 4).state, ToolState::Failed);
+    }
+
+    #[test]
+    fn a_question_and_a_task_take_the_place_of_their_call() {
+        let mut all = Transcript::default();
+        all.apply(reply(vec![
+            call("p", "propose_plan", json!({"plan": "Raise it."})),
+            call(
+                "t",
+                "task",
+                json!({"agent": "explore", "task": "Find the limit"}),
+            ),
+        ]));
+        let ask = Question {
+            text: "Good?".into(),
+            options: Vec::new(),
+            multiple: false,
+        };
+        all.apply(durable(SessionEvent::QuestionAsked {
+            question: QuestionId::new("q"),
+            turn: TurnId::new("t"),
+            ask,
+        }));
+        all.apply(durable(SessionEvent::ChildSessionStarted {
+            session: SessionId::new("child"),
+            agent: contract_agent::AgentId::new("explore"),
+            turn: TurnId::new("t"),
+        }));
+        assert_eq!(all.entries()[..2], [Entry::Gone, Entry::Gone]);
+        assert!(matches!(
+            &all.entries()[2],
+            Entry::Asked { is_plan: true, .. }
+        ));
+        let Entry::Child { task, .. } = &all.entries()[3] else {
+            panic!("{:?}", all.entries());
+        };
+        assert_eq!(task.as_deref(), Some("Find the limit"));
+        // The results of these calls change nothing that the user sees.
+        assert_eq!(all.apply(durable(result("p", ToolOutput::ok("yes")))), []);
     }
 
     #[test]
@@ -1387,11 +1767,42 @@ mod tests {
         }
         let running = tool(&all, 0);
         assert_eq!(running.headline(), "make");
-        assert_eq!(running.tail(2), "two\nthree");
-        assert_eq!(running.tail(9), "one\ntwo\nthree");
-        all.apply(at(126, result("c", ToolOutput::error("exit 2"))));
+        assert_eq!(last_lines(&running.output, 2), ("two\nthree".into(), 3));
+        assert_eq!(last_lines(&running.output, 9).0, "one\ntwo\nthree");
+        let output = "no rule\n[exit code 2]";
+        all.apply(at(126, result("c", ToolOutput::error(output))));
         let done = tool(&all, 0);
-        assert_eq!((done.state_text(), done.seconds), ("failed", Some(125)));
+        assert_eq!((done.state_text(), done.took), ("failed", Some(125_000)));
+        assert_eq!(done.ending(), ("exit 2".to_string(), "no rule"));
+        for (state, output, expected) in [
+            (ToolState::Done, "ok\n", ("exit 0", "ok")),
+            (ToolState::Done, "[no output]", ("exit 0", "")),
+            (
+                ToolState::Failed,
+                "[ended by signal 9]",
+                ("ended by signal 9", ""),
+            ),
+            (
+                ToolState::Failed,
+                "rejected: no",
+                ("rejected", "rejected: no"),
+            ),
+            (
+                ToolState::Failed,
+                "no such shell",
+                ("failed", "no such shell"),
+            ),
+        ] {
+            let ended = Tool {
+                output: output.to_string(),
+                state,
+                ..done.clone()
+            };
+            let (how, rest) = ended.ending();
+            assert_eq!((how.as_str(), rest), expected);
+        }
+        assert_eq!((took(2140), took(18_900)), ("2.1s".into(), "18s".into()));
+        assert_eq!((clock(18), clock(3725)), ("0:18".into(), "1:02:05".into()));
         assert_eq!(duration(125), "2m 05s");
         assert_eq!(duration(7), "7s");
         assert_eq!(duration(3725), "1h 02m");
@@ -1435,7 +1846,10 @@ mod tests {
         assert_eq!(all.turn, None);
         assert_eq!(tokens(12_300), "12.3k");
         assert_eq!(tokens(345), "345");
-        assert_eq!(tokens(2_500_000), "2.50M");
+        assert_eq!(
+            (tokens(200_000), tokens(2_500_000)),
+            ("200k".into(), "2.5M".into())
+        );
 
         all.apply(at(200, started()));
         let reason = "the provider said no".to_string();

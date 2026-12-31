@@ -49,20 +49,22 @@ impl Plugin for UiReview {
 
         let items = sessions();
         let (plugin, service, to) = (ctx.clone(), files.clone(), shell.clone());
-        let review =
-            ViewFactory::new(move |window, cx| Review::new(plugin, service, to, items, window, cx));
+        let for_badge = views.clone();
+        let review = ViewFactory::new(move |window, cx| {
+            Review::new(plugin, service, to, for_badge, items, window, cx)
+        });
         let info = ViewInfo::new(VIEW, "Review");
         views.add_view(&ctx, Slot::SidebarRight, info, review)?;
 
         let items = sessions();
         let (plugin, service, to) = (ctx.clone(), files.clone(), shell.clone());
         let branch = ViewFactory::new(move |_, cx| Branch::new(plugin, service, to, items, cx));
-        let info = ViewInfo::new("review.branch", "Branch");
+        let info = ViewInfo::new("review.branch", "Branch").at_end();
         views.add_view(&ctx, Slot::Titlebar, info, branch)?;
 
         let plugin = ctx.clone();
-        let page = ViewFactory::new(move |_, cx| Worktrees::new(plugin, agent, files, cx));
-        let info = ViewInfo::new("settings.worktrees", "Worktrees").in_group("Agent");
+        let page = ViewFactory::new(move |_, cx| Worktrees::new(plugin, agent, files, shell, cx));
+        let info = ViewInfo::new("settings.worktrees", "Worktrees").in_group("The agent");
         views.add_view(&ctx, Slot::Settings, info, page)?;
         Ok(())
     }

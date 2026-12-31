@@ -1,5 +1,5 @@
 //! The panel with the changes: the files of a scope, the lines of one file, and what
-//! the user does with them: take them back, say something about lines, or commit.
+//! the user does with them: revert them, say something about lines, or commit.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,30 +8,37 @@ use std::sync::Arc;
 use contract_agent::{AgentError, SessionId, SessionListItem, SessionState};
 use contract_ui::{Insert, UiShell};
 use contract_workspace::{
-    Change, ChangeKind, DiffSummary, FileDiff, Hunk, RepoStatus, Revert, Scope, WorkspaceError,
-    WorkspaceService,
+    Change, ChangeKind, DiffLine, DiffSummary, FileDiff, Hunk, RepoStatus, Revert, Scope,
+    WorkspaceError, WorkspaceService,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Div, ElementId, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::diff::{Diff, DiffFile, DiffLineRange, DiffSide, DiffState};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+use gpui_component::diff::{
+    Diff, DiffAnnotation, DiffFile, DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffSide,
+    DiffState,
 };
+use gpui_component::input::{InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use tokio::sync::mpsc;
-use ui_native_api::{Followed, follow, on_runtime};
+use ui_native_api::look::{
+    self, IconName, button, colors, counts, field, icon, icon_button, segment, segments,
+    small_button, tick, u,
+};
+use ui_native_api::{Badge, Followed, ViewHost, follow, on_runtime};
 
+use crate::VIEW;
 use crate::patch::patch;
 
 type Items = mpsc::Receiver<Followed<SessionListItem, AgentError>>;
 
-/// The height of a line of a diff, and of the longest diff that is shown as a whole.
-const ROW: f32 = 22.;
-const TALLEST: f32 = 360.;
+/// The names of the parts that the panel puts between the lines of a diff. A hunk has
+/// its number too.
+const HUNK: &str = "hunk";
+const COMMENT: &str = "comment-here";
 
 /// What the panel knows about the session.
 enum State {
@@ -51,7 +58,7 @@ struct Loaded {
     changes: Result<Vec<Change>, String>,
 }
 
-/// The lines of the file that is open.
+/// The file whose lines are shown.
 struct Open {
     path: PathBuf,
     /// `None` until the answer is there.
@@ -74,16 +81,22 @@ pub struct Review {
     plugin: mh_core::Context,
     files: Arc<dyn WorkspaceService>,
     shell: Arc<dyn UiShell>,
+    views: Arc<dyn ViewHost>,
     session: Option<SessionId>,
     scope: Scope,
     state: State,
     open: Option<Open>,
     lines: Entity<DiffState>,
+    /// How much of the lines shows. 0 until they were drawn once.
+    width: Pixels,
     /// What the user is asked about once more.
     asking: Option<Revert>,
     comment: Option<Comment>,
     words: Entity<InputState>,
     message: Entity<InputState>,
+    /// The user is about to commit: there is a field for the message, and each file can
+    /// be left out.
+    is_committing: bool,
     /// The files that the next commit leaves out.
     left_out: HashSet<PathBuf>,
     /// What the last action did.
@@ -105,6 +118,7 @@ impl Review {
         plugin: mh_core::Context,
         files: Arc<dyn WorkspaceService>,
         shell: Arc<dyn UiShell>,
+        views: Arc<dyn ViewHost>,
         mut items: Items,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -152,15 +166,18 @@ impl Review {
             plugin,
             files,
             shell,
+            views,
             session: None,
             scope: Scope::Uncommitted,
             state: State::Nothing,
             open: None,
             lines: cx.new(|cx| DiffState::new([], cx)),
+            width: px(0.),
             asking: None,
             comment: None,
             words,
             message: cx.new(|cx| InputState::new(window, cx).placeholder("Commit message")),
+            is_committing: false,
             left_out: HashSet::new(),
             note: None,
             error: None,
@@ -180,6 +197,8 @@ impl Review {
         self.scope = Scope::Uncommitted;
         (self.open, self.asking, self.comment) = (None, None, None);
         (self.note, self.error, self.in_turn) = (None, None, false);
+        self.is_committing = false;
+        self.views.set_badge(VIEW, Badge::default());
         self.left_out.clear();
         self.message
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -281,14 +300,31 @@ impl Review {
         if let Ok(changes) = &changes {
             let is_there = |path: &PathBuf| changes.iter().any(|change| change.path == *path);
             self.left_out.retain(is_there);
+            let lines = |of: fn(&Change) -> u32| changes.iter().map(|c| of(c) as usize).sum();
+            let badge = Badge {
+                count: changes.len(),
+                lines: (!changes.is_empty()).then(|| (lines(|c| c.added), lines(|c| c.removed))),
+            };
+            self.views.set_badge(VIEW, badge);
         }
-        match diff {
-            Some(diff) => self.draw(diff.map_err(|error| error.to_string()), &changes, cx),
-            // The file has no change any more.
-            None => self.open = None,
-        }
+        let first = match diff {
+            Some(diff) => {
+                self.draw(diff.map_err(|error| error.to_string()), &changes, cx);
+                None
+            }
+            // The file has no change any more, or there was none yet: the first one of the
+            // list takes its place.
+            None => {
+                self.open = None;
+                let first = changes.as_ref().ok().and_then(|changes| changes.first());
+                first.map(|change| change.path.clone())
+            }
+        };
         let changes = changes.map_err(|error| error.to_string());
         self.state = State::Ready(Loaded { status, changes });
+        if let Some(first) = first {
+            self.select(&first, cx);
+        }
         cx.notify();
     }
 
@@ -321,18 +357,18 @@ impl Review {
             self.scope = scope;
             (self.open, self.asking, self.comment) = (None, None, None);
             (self.note, self.error) = (None, None);
+            self.is_committing = false;
             self.load(cx);
             cx.notify();
         }
     }
 
-    /// Opens the lines of a file, or closes them.
-    fn toggle(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.comment = None;
+    /// Shows the lines of a file.
+    fn select(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.open.as_ref().is_some_and(|open| open.path == path) {
-            self.open = None;
-            return cx.notify();
+            return;
         }
+        self.comment = None;
         self.open = Some(Open {
             path: path.to_path_buf(),
             diff: None,
@@ -403,6 +439,7 @@ impl Review {
         }
         self.message
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.is_committing = false;
         self.run(cx, move |files| async move {
             let commit = files.commit(session, message, paths).await?;
             let short: String = commit.0.chars().take(7).collect();
@@ -452,124 +489,187 @@ impl Review {
         cx.notify();
     }
 
-    fn scopes(&self, loaded: Option<&Loaded>, cx: &mut Context<Self>) -> AnyElement {
+    /// The line at the top: which changes the panel shows, and what the user can do with
+    /// all of them.
+    fn top(&self, loaded: &Loaded, cx: &mut Context<Self>) -> Div {
         // Without a repository there is no commit and no branch to compare with.
-        let has_repo = loaded.is_none_or(|loaded| loaded.status.is_some());
+        let has_repo = loaded.status.is_some();
         let all = [
             ("uncommitted", "Uncommitted", Scope::Uncommitted, has_repo),
             ("last-turn", "Last turn", Scope::LastTurn, true),
             ("branch", "Branch", Scope::Branch, has_repo),
         ];
-        let mut buttons = Vec::new();
+        let mut parts = Vec::new();
         for (id, label, scope, _) in all.into_iter().filter(|scope| scope.3) {
             let to = scope.clone();
             let choose = cx.listener(move |this: &mut Self, _, _, cx| {
                 this.set_scope(to.clone(), cx);
             });
-            let button = Button::new(id).label(label).ghost().xsmall();
-            buttons.push(button.selected(self.scope == scope).on_click(choose));
+            let part = segment(id, label, self.scope == scope, cx);
+            let part = part.h(u(22.)).px(u(7.));
+            let part = part.child(div().text_size(u(12.)).child(label));
+            parts.push(part.on_click(choose));
         }
         let load = cx.listener(|this: &mut Self, _, _, cx| this.load(cx));
-        let refresh = Button::new("refresh").label("Refresh").ghost().xsmall();
+        let refresh = icon_button("refresh", icon(IconName::RefreshCw, 12.), "Refresh")
+            .size(u(22.))
+            .text_color(colors(cx).muted)
+            .on_click(load);
+        let has_changes = matches!(&loaded.changes, Ok(changes) if !changes.is_empty());
+        let what = Revert::All {
+            scope: self.scope.clone(),
+        };
+        let ask = cx.listener(move |this: &mut Self, _, _, cx| {
+            this.asking = Some(what.clone());
+            cx.notify();
+        });
+        let revert = has_changes.then(|| {
+            let revert = small_button("all-back", "Revert all");
+            revert.disabled(self.is_busy).on_click(ask)
+        });
+        // Only what is not committed yet can go into a commit.
+        let can_commit = has_changes && has_repo && self.scope == Scope::Uncommitted;
+        let commit = can_commit.then(|| {
+            let toggle = cx.listener(|this: &mut Self, _, window, cx| {
+                this.is_committing = !this.is_committing;
+                if this.is_committing {
+                    this.message.update(cx, |input, cx| input.focus(window, cx));
+                }
+                cx.notify();
+            });
+            let arrow = match self.is_committing {
+                true => IconName::ChevronUp,
+                false => IconName::ChevronDown,
+            };
+            let content = h_flex()
+                .gap(u(4.))
+                .text_size(u(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .child("Commit")
+                .child(icon(arrow, 12.));
+            Button::new("open-commit")
+                .primary()
+                .h(u(26.))
+                .px(u(10.))
+                .accessibility_label("Commit")
+                .child(content)
+                .on_click(toggle)
+        });
+        let buttons = h_flex()
+            .flex_none()
+            .ml_auto()
+            .gap(u(6.))
+            .child(refresh)
+            .children(revert)
+            .children(commit);
+        // In a narrow panel the buttons are below the scopes.
         h_flex()
-            .gap_1()
-            .children(buttons)
-            .child(div().flex_1())
-            .child(refresh.on_click(load))
-            .into_any_element()
+            .w_full()
+            .flex_none()
+            .flex_wrap()
+            .px(u(12.))
+            .py(u(8.))
+            .gap(u(6.))
+            .border_b_1()
+            .border_color(colors(cx).line)
+            .child(segments(cx).children(parts))
+            .child(buttons)
     }
 
-    /// The question before something is taken back for good.
+    /// The question before something is reverted for good.
     fn question(&self, what: &Revert, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
         let text = match what {
-            Revert::File { path, .. } => format!("Take back all changes of {}?", path.display()),
+            Revert::File { path, .. } => format!("Revert all changes of {}?", path.display()),
             Revert::Hunk { path, hunk, .. } => {
                 let line = hunk.new_start.max(1);
-                format!("Take back the change at line {line} of {}?", path.display())
+                format!("Revert the change at line {line} of {}?", path.display())
             }
-            Revert::All { .. } => "Take back all changes of this list?".to_string(),
+            Revert::All { .. } => "Revert all changes of this list?".to_string(),
         };
         let revert = cx.listener(|this: &mut Self, _, _, cx| this.revert(cx));
         let keep = cx.listener(|this: &mut Self, _, _, cx| {
             this.asking = None;
             cx.notify();
         });
-        let about = div()
-            .text_sm()
-            .child(format!("{text} This cannot be undone."));
-        let yes = Button::new("take-back")
-            .label("Take back")
-            .danger()
-            .xsmall();
-        let no = Button::new("keep").label("Keep").ghost().xsmall();
-        v_flex()
+        let buttons = h_flex()
+            .gap(u(8.))
+            .child(button("revert", "Revert").danger().on_click(revert))
+            .child(button("keep", "Keep").on_click(keep));
+        band(cx)
             .id("question")
             .role(Role::Alert)
-            .aria_label(text)
-            .gap_1()
-            .p_2()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().danger)
-            .child(about)
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(yes.on_click(revert))
-                    .child(no.on_click(keep)),
-            )
+            .aria_label(text.clone())
+            .bg(c.red_ground)
+            .child(format!("{text} This cannot be undone."))
+            .child(buttons)
             .into_any_element()
     }
 
     /// One file of the list.
     fn file(&self, at: usize, change: &Change, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (added, removed, muted) = (theme.success, theme.danger, theme.muted_foreground);
+        let c = colors(cx);
         let path = change.path.to_string_lossy().into_owned();
-        let (letter, kind) = match &change.kind {
-            ChangeKind::Added => ("A", "Added".to_string()),
-            ChangeKind::Modified => ("M", "Changed".to_string()),
-            ChangeKind::Deleted => ("D", "Deleted".to_string()),
-            ChangeKind::Renamed { from } => ("R", format!("Renamed from {}", from.display())),
+        // What happened to it, when it is more than new lines.
+        let (kind, tag) = match &change.kind {
+            ChangeKind::Added => ("Added".to_string(), Some("new")),
+            ChangeKind::Modified => ("Changed".to_string(), None),
+            ChangeKind::Deleted => ("Deleted".to_string(), Some("deleted")),
+            ChangeKind::Renamed { from } => {
+                (format!("Renamed from {}", from.display()), Some("renamed"))
+            }
         };
-        let counts = match change.is_binary {
+        let numbers = match change.is_binary {
             true => "binary".to_string(),
             false => format!("+{} -{}", change.added, change.removed),
         };
         let is_open = self.open.as_ref().is_some_and(|o| o.path == change.path);
         let of = change.path.clone();
-        let toggle = cx.listener(move |this: &mut Self, _, _, cx| this.toggle(&of, cx));
-        let open = Button::new(("file", at))
-            .ghost()
-            .small()
-            .flex_1()
+        let select = cx.listener(move |this: &mut Self, _, _, cx| this.select(&of, cx));
+        let small = |text: &'static str| {
+            let small = div().flex_none().text_size(u(11.)).text_color(c.muted);
+            small
+                .font_family(cx.theme().font_family.clone())
+                .font_weight(FontWeight::NORMAL)
+                .child(text)
+        };
+        let end = match change.is_binary {
+            true => small("binary"),
+            false => counts(change.added as usize, change.removed as usize, cx),
+        };
+        let weight = match is_open {
+            true => FontWeight::SEMIBOLD,
+            false => FontWeight::NORMAL,
+        };
+        let group = SharedString::from(format!("change-{at}"));
+        let content = h_flex()
+            .w_full()
             .min_w_0()
-            .justify_start()
-            .selected(is_open)
-            .accessibility_label(format!("{kind} {path}, {counts}"))
-            .on_click(toggle)
+            .gap(u(8.))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(u(12.))
+            .font_weight(weight)
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().flex_none().text_color(muted).child(letter))
-                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
-                    .children((!change.is_binary).then(|| {
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .text_xs()
-                            .child(div().text_color(added).child(format!("+{}", change.added)))
-                            .child(
-                                div()
-                                    .text_color(removed)
-                                    .child(format!("-{}", change.removed)),
-                            )
-                    })),
-            );
-        let mut line = h_flex().id(("row", at)).w_full().gap_1();
+                // The name of the file is at the end.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .child(path.clone()),
+            )
+            .children(tag.map(small))
+            .child(end.group_hover(group.clone(), |style| style.opacity(0.)));
+        let label = format!("{kind} {path}, {numbers}");
+        let open = look::row(("file", at), label, is_open, content).h(u(28.));
+        let open = match is_open {
+            true => open.bg(c.tab),
+            false => open,
+        };
+
         // Only what is not committed yet can go into a commit.
-        if self.scope == Scope::Uncommitted {
+        let pick = self.is_committing.then(|| {
             let is_in = !self.left_out.contains(&change.path);
             let of = change.path.clone();
             let choose = cx.listener(move |this: &mut Self, _, _, cx| {
@@ -578,13 +678,18 @@ impl Review {
                 }
                 cx.notify();
             });
-            let (mark, name) = match is_in {
-                true => ("\u{2713}", format!("Leave {path} out of the commit")),
-                false => ("\u{2013}", format!("Put {path} into the commit")),
+            let name = match is_in {
+                true => format!("Leave {path} out of the commit"),
+                false => format!("Put {path} into the commit"),
             };
-            let pick = Button::new(("pick", at)).label(mark).ghost().xsmall();
-            line = line.child(pick.accessibility_label(name).on_click(choose));
-        }
+            Button::new(("pick", at))
+                .ghost()
+                .size(u(26.))
+                .p_0()
+                .tooltip(name)
+                .child(tick(is_in, cx))
+                .on_click(choose)
+        });
         let what = Revert::File {
             scope: self.scope.clone(),
             path: change.path.clone(),
@@ -593,87 +698,170 @@ impl Review {
             this.asking = Some(what.clone());
             cx.notify();
         });
-        let back = Button::new(("back", at))
-            .label("Take back")
-            .ghost()
-            .xsmall();
-        let back = back.accessibility_label(format!("Take back {path}"));
-        line.child(open)
-            .child(back.disabled(self.is_busy).on_click(ask))
-            .into_any_element()
-    }
-
-    /// The lines of the open file, and what the user can do with each part.
-    fn lines(&self, open: &Open, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        let note = |text: String| said(text, cx).p_2();
-        let diff = match &open.diff {
-            None => return note("Loading the lines".to_string()).into_any_element(),
-            Some(Err(error)) => return note(error.clone()).into_any_element(),
-            Some(Ok(diff)) => diff,
-        };
-        match diff.summary {
-            Some(DiffSummary::Binary) => {
-                let text = "A binary file: its lines cannot be shown.";
-                return note(text.to_string()).into_any_element();
-            }
-            Some(DiffSummary::TooLarge) => {
-                let text = "The change is too large to show here.";
-                return note(text.to_string()).into_any_element();
-            }
-            None => {}
-        }
-        let mut parts = Vec::new();
-        for (at, hunk) in diff.hunks.iter().enumerate() {
-            let line = hunk.new_start.max(1);
-            let what = Revert::Hunk {
-                scope: self.scope.clone(),
-                path: open.path.clone(),
-                hunk: hunk.clone(),
-            };
-            let ask = cx.listener(move |this: &mut Self, _, _, cx| {
-                this.asking = Some(what.clone());
-                cx.notify();
-            });
-            let back = Button::new(("part", at))
-                .label(format!("Line {line}"))
-                .ghost()
-                .xsmall();
-            let back = back.accessibility_label(format!("Take back the change at line {line}"));
-            parts.push(back.disabled(self.is_busy).on_click(ask));
-        }
-        let body = match open.is_drawn {
-            true => {
-                let review = cx.weak_entity();
-                let lines = Diff::new(&self.lines)
-                    .header_visible(false)
-                    .on_add_annotation(move |range, window, cx| {
-                        let _ = review.update(cx, |this, cx| this.comment_on(range, window, cx));
-                    });
-                // The element scrolls by itself, so it needs a height. A short change
-                // does not take the room of a long one.
-                let rows: usize = diff.hunks.iter().map(|hunk| hunk.lines.len() + 1).sum();
-                let height = (rows as f32 * ROW + ROW).min(TALLEST);
-                div().h(px(height)).w_full().child(lines).into_any_element()
-            }
-            // The diff element could not read the patch: the lines as they are.
-            false => plain(&diff.hunks, cx),
-        };
-        v_flex()
+        let back = icon_button(
+            ("back", at),
+            icon(IconName::Undo2, 13.),
+            format!("Revert {path}"),
+        );
+        let back = back.size(u(22.)).disabled(self.is_busy).on_click(ask);
+        h_flex()
+            .id(("row", at))
+            .group(group.clone())
+            .relative()
             .w_full()
-            .gap_1()
-            .child(body)
+            .children(pick)
+            .child(open.flex_1().on_click(select))
             .child(
+                // It takes the place of the numbers while the pointer is here.
                 h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child("Take back a part:"))
-                    .children(parts),
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(u(4.))
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.))
+                    .child(back),
             )
             .into_any_element()
     }
 
+    /// The head of a part of the lines, with the way to revert it.
+    fn hunk_head(&self, at: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = colors(cx);
+        let open = self.open.as_ref()?;
+        let hunk = match &open.diff {
+            Some(Ok(diff)) => diff.hunks.get(at)?,
+            _ => return None,
+        };
+        let line = hunk.new_start.max(1);
+        let what = Revert::Hunk {
+            scope: self.scope.clone(),
+            path: open.path.clone(),
+            hunk: hunk.clone(),
+        };
+        let ask = cx.listener(move |this: &mut Self, _, _, cx| {
+            this.asking = Some(what.clone());
+            cx.notify();
+        });
+        let place = format!(
+            "@@ -{},{} +{},{} @@",
+            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+        );
+        let revert = Button::new(("part", at))
+            .ghost()
+            .h(u(22.))
+            .px(u(6.))
+            .mr(u(-6.))
+            .accessibility_label(format!("Revert the change at line {line}"))
+            .disabled(self.is_busy)
+            .child(div().text_size(u(12.)).child("Revert hunk"))
+            .on_click(ask);
+        let head = h_flex()
+            .w_full()
+            .h(u(30.))
+            .px(u(12.))
+            .bg(c.panel)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(u(12.))
+                    .text_color(c.muted)
+                    .child(place),
+            )
+            .child(revert);
+        Some(head.into_any_element())
+    }
+
+    /// What the panel puts between the lines of the open file.
+    fn between(&self, id: &ElementId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match id {
+            ElementId::NamedInteger(name, at) if name.as_ref() == HUNK => {
+                let head = self.hunk_head(*at as usize, cx)?;
+                // The element gives each part some room, but a head goes from edge to edge.
+                // It must not be as wide as the longest line: its button would be out of
+                // view.
+                let head = div().m(gpui::rems(-0.75)).child(head);
+                Some(match self.width > px(0.) {
+                    true => head.w(self.width).into_any_element(),
+                    false => head.into_any_element(),
+                })
+            }
+            _ => {
+                let comment = self.comment.as_ref()?;
+                Some(self.comment_box(comment, cx))
+            }
+        }
+    }
+
+    /// The lines of the open file, and what the user can do with each part.
+    fn lines(&self, open: &Open, cx: &mut Context<Self>) -> AnyElement {
+        let note = |text: &str| notice(text.to_string(), cx).into_any_element();
+        let diff = match &open.diff {
+            None => return note("Loading the lines"),
+            Some(Err(error)) => return note(error),
+            Some(Ok(diff)) => diff,
+        };
+        match diff.summary {
+            Some(DiffSummary::Binary) => {
+                return note("A binary file: its lines cannot be shown.");
+            }
+            Some(DiffSummary::TooLarge) => return note("The change is too large to show here."),
+            None => {}
+        }
+        if !open.is_drawn {
+            // The diff element could not read the patch: the lines as they are.
+            return plain(&diff.hunks, cx);
+        }
+        let path = SharedString::from(open.path.to_string_lossy().into_owned());
+        let mut parts = Vec::new();
+        if let Some(comment) = self.comment.as_ref().filter(|c| c.path == open.path) {
+            let side = match comment.is_old {
+                true => DiffSide::Original,
+                false => DiffSide::Modified,
+            };
+            let line = DiffLinePosition::new(path.clone(), side, comment.lines.1 as usize);
+            parts.push(DiffAnnotation::line(COMMENT, line));
+        }
+        // The first head is on top, and each other one below the last line before it.
+        let mut before: Option<&DiffLine> = None;
+        for (at, hunk) in diff.hunks.iter().enumerate() {
+            let id = (HUNK, at);
+            let place = before.and_then(|line| match (line.new, line.old) {
+                (Some(new), _) => Some((DiffSide::Modified, new)),
+                (None, Some(old)) => Some((DiffSide::Original, old)),
+                (None, None) => None,
+            });
+            parts.push(match place {
+                None => DiffAnnotation::file(id, path.clone()),
+                Some((side, line)) => {
+                    let line = DiffLinePosition::new(path.clone(), side, line as usize);
+                    DiffAnnotation::line(id, line)
+                }
+            });
+            before = hunk.lines.last().or(before);
+        }
+        let (review, of_part) = (cx.weak_entity(), cx.weak_entity());
+        let lines = Diff::new(&self.lines)
+            .header_visible(false)
+            .hunk_separator(DiffHunkSeparator::None)
+            .annotations(parts)
+            .render_annotation(move |part, _, cx| {
+                let drawn = of_part.update(cx, |this, cx| this.between(part.id(), cx));
+                div().children(drawn.ok().flatten())
+            })
+            .on_add_annotation(move |range, window, cx| {
+                let _ = review.update(cx, |this, cx| this.comment_on(range, window, cx));
+            })
+            .text_size(u(12.))
+            .border(px(0.));
+        lines.into_any_element()
+    }
+
     fn comment_box(&self, comment: &Comment, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
         let (first, last) = comment.lines;
         let lines = match first == last {
             true => format!("line {first}"),
@@ -685,24 +873,49 @@ impl Review {
             this.comment = None;
             cx.notify();
         });
-        let add = Button::new("comment").label("Add to the message");
-        let cancel = Button::new("no-comment").label("Cancel").ghost().xsmall();
+        let quiet = |id: &'static str, text: &'static str, weight: FontWeight| {
+            Button::new(id)
+                .ghost()
+                .h(u(22.))
+                .px(u(6.))
+                .accessibility_label(text)
+                .child(div().text_size(u(12.)).font_weight(weight).child(text))
+        };
         v_flex()
             .id("comment")
             .role(Role::Group)
-            .aria_label(about.clone())
-            .gap_1()
-            .child(div().text_sm().child(about))
-            .child(Input::new(&self.words).small().aria_label("Comment"))
+            .aria_label(about)
+            .ml(u(32.))
+            .px(u(10.))
+            .py(u(8.))
+            .gap(u(6.))
+            .rounded(u(8.))
+            .border_1()
+            .border_color(c.edge)
+            .bg(c.ground)
+            .font_family(cx.theme().font_family.clone())
+            .text_size(u(13.))
+            .child(field(&self.words, 28.).aria_label("Comment"))
             .child(
                 h_flex()
-                    .gap_1()
-                    .child(add.primary().xsmall().on_click(send))
-                    .child(cancel.on_click(drop)),
+                    .w_full()
+                    .gap(u(2.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(u(12.))
+                            .text_color(c.muted)
+                            .child("Goes to the agent with your next message"),
+                    )
+                    .child(quiet("no-comment", "Cancel", FontWeight::NORMAL).on_click(drop))
+                    .child(quiet("comment-add", "Add", FontWeight::SEMIBOLD).on_click(send)),
             )
             .into_any_element()
     }
 
+    /// The message of the next commit.
     fn commit_box(&self, changes: &[Change], cx: &mut Context<Self>) -> AnyElement {
         let is_in = |change: &&Change| !self.left_out.contains(&change.path);
         let count = changes.iter().filter(is_in).count();
@@ -711,103 +924,131 @@ impl Review {
             n => format!("Commit {n} files"),
         };
         let commit = cx.listener(|this: &mut Self, _, window, cx| this.commit(window, cx));
-        let button = Button::new("commit").label(label).primary().small();
         let is_off = self.is_busy || count == 0;
-        v_flex()
-            .gap_1()
+        let commit = button("commit", label)
+            .primary()
+            .disabled(is_off)
+            .on_click(commit);
+        let message = field(&self.message, 28.).aria_label("Commit message");
+        band(cx)
             .child(
-                Input::new(&self.message)
-                    .small()
-                    .aria_label("Commit message"),
+                h_flex()
+                    .w_full()
+                    .gap(u(8.))
+                    .child(div().flex_1().min_w_0().child(message))
+                    .child(commit),
             )
-            .child(h_flex().child(button.disabled(is_off).on_click(commit)))
             .into_any_element()
     }
 
     fn ready(&self, loaded: &Loaded, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let note = |text: String| said(text, cx).into_any_element();
-        let mut all = Vec::new();
+        let mut all = vec![self.top(loaded, cx).into_any_element()];
+        all.extend(self.asking.as_ref().map(|what| self.question(what, cx)));
         if loaded.status.is_none() {
             let text = "This directory is in no git repository. The changes of the last turn \
                         come from the snapshots that mh takes.";
-            all.push(note(text.to_string()));
+            all.push(notice(text.to_string(), cx).into_any_element());
         }
         let changes = match &loaded.changes {
             Ok(changes) => changes,
             Err(why) => {
-                all.push(note(why.clone()));
+                all.push(notice(why.clone(), cx).into_any_element());
                 return all;
             }
         };
         if changes.is_empty() {
-            all.push(note("No changes.".to_string()));
+            all.push(notice("No changes.".to_string(), cx).into_any_element());
             return all;
         }
-        for (at, change) in changes.iter().enumerate() {
-            all.push(self.file(at, change, cx));
-            let open = self.open.as_ref().filter(|open| open.path == change.path);
-            if let Some(open) = open {
-                all.push(self.lines(open, cx));
-                let comment = self.comment.as_ref();
-                all.extend(comment.map(|comment| self.comment_box(comment, cx)));
-            }
-        }
-        let what = Revert::All {
-            scope: self.scope.clone(),
-        };
-        let ask = cx.listener(move |this: &mut Self, _, _, cx| {
-            this.asking = Some(what.clone());
-            cx.notify();
-        });
-        let all_back = Button::new("all-back").label("Take back all");
-        let all_back = all_back.ghost().xsmall().disabled(self.is_busy);
-        all.push(h_flex().child(all_back.on_click(ask)).into_any_element());
-        if self.scope == Scope::Uncommitted && loaded.status.is_some() {
+        if self.is_committing {
             all.push(self.commit_box(changes, cx));
+        }
+        let rows = changes.iter().enumerate();
+        let rows: Vec<_> = rows.map(|(at, change)| self.file(at, change, cx)).collect();
+        let list = v_flex()
+            .id("changes")
+            .w_full()
+            .flex_none()
+            .max_h(u(220.))
+            .overflow_y_scroll()
+            .p(u(6.))
+            .border_b_1()
+            .border_color(colors(cx).line)
+            .children(rows);
+        all.push(list.into_any_element());
+        if let Some(open) = &self.open {
+            let this = cx.weak_entity();
+            let measure = move |bounds: Bounds<Pixels>, _: &mut Window, cx: &mut App| {
+                let width = bounds.size.width;
+                let is_new = this.update(cx, |this, _| {
+                    let is_new = this.width != width;
+                    this.width = width;
+                    is_new
+                });
+                if is_new.unwrap_or(false) {
+                    // This frame is on its way already.
+                    let this = this.clone();
+                    cx.defer(move |cx| drop(this.update(cx, |_, cx| cx.notify())));
+                }
+            };
+            // The first head has a border of its own, over the one of the list.
+            let lines = div().relative().flex_1().min_h_0().w_full().mt(px(-1.));
+            let lines = lines
+                .child(canvas(measure, |_, _, _, _| ()).absolute().size_full())
+                .child(self.lines(open, cx));
+            all.push(lines.into_any_element());
         }
         all
     }
 }
 
+/// A part of the panel over its whole width.
+fn band(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .flex_none()
+        .px(u(12.))
+        .py(u(10.))
+        .gap(u(8.))
+        .border_b_1()
+        .border_color(colors(cx).line)
+}
+
 /// A line that only says something. A screen reader gets it too.
-fn said(text: String, cx: &Context<Review>) -> gpui::Stateful<gpui::Div> {
-    let line = div()
+fn notice(text: String, cx: &App) -> gpui::Stateful<Div> {
+    look::notice(text.clone(), cx)
         .id(SharedString::from(text.clone()))
         .role(Role::Status)
-        .aria_label(text.clone());
-    line.text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
+        .aria_label(text)
 }
 
 /// The lines of the hunks as text, with their signs.
 fn plain(hunks: &[Hunk], cx: &Context<Review>) -> AnyElement {
     use contract_workspace::LineKind;
-    let theme = cx.theme();
-    let (added, removed, muted) = (theme.success, theme.danger, theme.muted_foreground);
+    let c = colors(cx);
     let lines = hunks.iter().flat_map(|hunk| &hunk.lines).map(|line| {
-        let (sign, color) = match line.kind {
-            LineKind::Context => (" ", muted),
-            LineKind::Added => ("+", added),
-            LineKind::Removed => ("-", removed),
+        let row = div().w_full().px(u(12.)).line_height(u(20.));
+        let (sign, row) = match line.kind {
+            LineKind::Context => (" ", row),
+            LineKind::Added => ("+", row.bg(c.added)),
+            LineKind::Removed => ("\u{2212}", row.bg(c.removed)),
         };
-        let text = SharedString::from(format!("{sign} {}", line.text));
-        div().text_color(color).child(text)
+        row.child(SharedString::from(format!("{sign} {}", line.text)))
     });
     v_flex()
         .id("plain-lines")
-        .max_h(px(TALLEST))
+        .size_full()
         .overflow_y_scroll()
-        .font_family(theme.mono_font_family.clone())
-        .text_xs()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(u(12.))
         .children(lines)
         .into_any_element()
 }
 
 impl Render for Review {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let about = |text: &'static str| said(text.to_string(), cx).into_any_element();
+        let c = colors(cx);
+        let about = |text: &'static str| notice(text.to_string(), cx).into_any_element();
         let mut body = Vec::new();
         match &self.state {
             State::Nothing => {
@@ -819,41 +1060,38 @@ impl Render for Review {
                  `workspace.service` to `export` of `[plugin.rpc-server]`.",
             )),
             State::Failed(error) => {
-                let line = div()
+                let load = cx.listener(|this: &mut Self, _, _, cx| this.load(cx));
+                let again = button("again", "Try again").on_click(load);
+                let failed = band(cx)
                     .id("failed")
                     .role(Role::Alert)
-                    .aria_label(error.clone());
-                let line = line.text_sm().text_color(cx.theme().danger);
-                body.push(line.child(error.clone()).into_any_element());
-                let load = cx.listener(|this: &mut Self, _, _, cx| this.load(cx));
-                let again = Button::new("again").label("Try again").outline().small();
-                body.push(h_flex().child(again.on_click(load)).into_any_element());
+                    .aria_label(error.clone())
+                    .child(div().text_color(c.red).child(error.clone()))
+                    .child(h_flex().child(again));
+                body.push(failed.into_any_element());
             }
-            State::Ready(loaded) => {
-                body.push(self.scopes(Some(loaded), cx));
-                body.extend(self.asking.as_ref().map(|what| self.question(what, cx)));
-                body.extend(self.ready(loaded, cx));
-            }
+            State::Ready(loaded) => body = self.ready(loaded, cx),
         }
         let error = self.error.clone().map(|error| {
-            let line = div()
+            let line = band(cx)
                 .id("error")
                 .role(Role::Alert)
                 .aria_label(error.clone());
-            line.text_sm().text_color(cx.theme().danger).child(error)
+            line.border_t_1().text_color(c.red).child(error)
         });
         let note = self.note.clone().map(|note| {
-            let line = div().id("note").role(Role::Status).aria_label(note.clone());
-            line.text_sm().text_color(muted).child(note)
+            let line = band(cx)
+                .id("note")
+                .role(Role::Status)
+                .aria_label(note.clone());
+            line.border_t_1().text_color(c.second).child(note)
         });
         v_flex()
             .id("review")
             .role(Role::Group)
             .aria_label("Review")
             .size_full()
-            .gap_2()
-            .p_2()
-            .overflow_y_scroll()
+            .text_size(u(13.))
             .children(body)
             .children(error)
             .children(note)

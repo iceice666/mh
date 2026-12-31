@@ -23,12 +23,12 @@ pub enum Status {
 }
 
 impl Status {
-    /// The sign before the step, and the word for somebody who cannot see it.
-    pub fn shown(self) -> (&'static str, &'static str) {
+    /// The word for somebody who cannot see the sign before the step.
+    pub fn text(self) -> &'static str {
         match self {
-            Self::Pending => ("\u{25cb}", "To do"),
-            Self::InProgress => ("\u{25b6}", "In progress"),
-            Self::Done => ("\u{2713}", "Done"),
+            Self::Pending => "To do",
+            Self::InProgress => "In progress",
+            Self::Done => "Done",
         }
     }
 }

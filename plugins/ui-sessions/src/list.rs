@@ -74,6 +74,16 @@ pub enum Row {
     },
 }
 
+impl Filter {
+    fn takes(self, mark: Mark) -> bool {
+        match self {
+            Self::All => true,
+            Self::NeedsYou => mark == Mark::NeedsYou,
+            Self::Running => matches!(mark, Mark::NeedsYou | Mark::Running),
+        }
+    }
+}
+
 /// The session can only go on after the user said something: an answer to a request,
 /// or to a question of the agent.
 fn waits_for_user(state: SessionState) -> bool {
@@ -248,6 +258,23 @@ impl List {
         }
     }
 
+    /// What the user has to do in a session with [`Mark::NeedsYou`]: allow a call, or
+    /// answer a question. It can be in a session below it.
+    pub fn wants(&self, session: &SessionInfo) -> &'static str {
+        let is_asked = |s: &SessionInfo| s.state == SessionState::WaitingApproval;
+        match is_asked(session) || self.below(session).any(is_asked) {
+            true => "Approve",
+            false => "Answer",
+        }
+    }
+
+    /// How many sessions a filter shows, without the ones below another one.
+    pub fn count(&self, filter: Filter) -> usize {
+        let tops = self.sessions.iter().filter(|s| s.parent.is_none());
+        let shown = tops.filter(|s| !s.archived && filter.takes(self.mark(s)));
+        shown.count()
+    }
+
     /// The archived sessions that the user made, the newest first.
     pub fn archived(&self) -> Vec<&SessionInfo> {
         let is_archived = |s: &&SessionInfo| s.archived && s.parent.is_none();
@@ -261,17 +288,12 @@ impl List {
     pub fn rows(&self, filter: Filter, query: &str, closed: &HashSet<PathBuf>) -> Vec<Row> {
         let query = query.trim().to_lowercase();
         let fits = |session: &SessionInfo, mark: Mark| {
-            let is_wanted = match filter {
-                Filter::All => true,
-                Filter::NeedsYou => mark == Mark::NeedsYou,
-                Filter::Running => matches!(mark, Mark::NeedsYou | Mark::Running),
-            };
             let dir = session.cwd.to_string_lossy().to_lowercase();
             let project = session.project.to_string_lossy().to_lowercase();
             let has_query = title(session).to_lowercase().contains(&query)
                 || dir.contains(&query)
                 || project.contains(&query);
-            is_wanted && has_query
+            filter.takes(mark) && has_query
         };
         let mut tops: Vec<(&SessionInfo, Mark)> = Vec::new();
         for session in &self.sessions {
@@ -476,6 +498,15 @@ mod tests {
         assert_eq!(lines(&list, Filter::All, ""), expected);
         assert_eq!(lines(&list, Filter::NeedsYou, "").len(), 4);
         assert_eq!(lines(&list, Filter::Running, "").len(), 4);
+        let counts = [Filter::All, Filter::NeedsYou, Filter::Running].map(|f| list.count(f));
+        assert_eq!(counts, [3, 1, 1]);
+        let running = list.get(&SessionId::new("running")).unwrap();
+        assert_eq!(list.wants(running), "Approve");
+        let question = SessionInfo {
+            state: SessionState::WaitingAnswer,
+            ..session("question", 8)
+        };
+        assert_eq!(list.wants(&question), "Answer");
         // The search looks at the title and at the directory.
         assert_eq!(
             lines(&list, Filter::All, "SITE"),

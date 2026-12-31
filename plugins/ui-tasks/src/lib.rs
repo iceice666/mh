@@ -35,9 +35,9 @@ impl Plugin for UiTasks {
             let list = list.clone();
             async move { list.watch_sessions().await }
         });
-        let plugin = ctx.clone();
-        let view = ViewFactory::new(move |window, cx| {
-            Tasks::new(plugin, agent, shell, sessions, window, cx)
+        let (plugin, for_badge) = (ctx.clone(), views.clone());
+        let view = ViewFactory::new(move |_, cx| {
+            Tasks::new(plugin, agent, shell, for_badge, sessions, cx)
         });
         let info = ViewInfo::new(VIEW, "Tasks");
         views.add_view(&ctx, Slot::SidebarRight, info, view)?;

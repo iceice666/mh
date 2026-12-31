@@ -11,6 +11,7 @@
 
 - 外觀照 GPUI Kit 預設的淺色主題畫。介面的文字用英文，跟現在的視窗一樣。
 - 上面的文字和數字只是示意。跟 spec 不一樣的地方以 spec 為準。
+- 真的視窗可以畫成同樣內容的圖片來比對：`cargo run -p mh-cli --example screens -- target/screens`，後面加 `dark` 是深色主題，再加名稱只畫那幾張。
 - 改了 HTML 之後要重新截圖，用沒有視窗的 Chromium 或 Chrome：
 
 ```sh

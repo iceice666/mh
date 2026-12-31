@@ -119,6 +119,8 @@ pub enum Insert {
     Text(String),
     /// The path of a file.
     File(PathBuf),
+    /// The working directory for a new session, so `session` is `None` with it.
+    Directory(PathBuf),
     /// What the user says about some lines of a file.
     Comment {
         path: PathBuf,
@@ -146,6 +148,15 @@ pub enum AlertKind {
     NeedsYou,
     Done,
     Failed,
+}
+
+/// The model that a new session starts with. The names are the ones of the agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// Like `openai/gpt-6-luna`. `None` is the default model of the agent.
+    pub model: Option<String>,
+    /// The reasoning effort, like `medium`. `None` leaves it to the model.
+    pub effort: Option<String>,
 }
 
 /// The settings of the window, from `window.toml`. They belong to the machine of the
@@ -194,7 +205,7 @@ pub enum WhileBusy {
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
     pub theme: ThemeChoice,
-    /// In pixels. `None` is the size of the component library.
+    /// In pixels. `None` is the size of the theme.
     pub font_size: Option<f32>,
 }
 
@@ -284,6 +295,11 @@ pub trait UiShell: Send + Sync {
     /// Changes the settings and writes them to `window.toml`.
     fn set_prefs(&self, prefs: Prefs);
 
+    /// The model of the next new session: what the user chose last, in the conversation
+    /// or in the settings. The plugin of the conversation keeps it, and follows it.
+    fn model(&self) -> watch::Receiver<ModelChoice>;
+    fn set_model(&self, choice: ModelChoice);
+
     /// What a plugin keeps about the window between two starts, in `window.json`. Each
     /// plugin has one key. Each [`place`](Self::place) has its own state.
     fn state(&self, key: &str) -> Option<Value>;
@@ -296,6 +312,9 @@ pub trait UiShell: Send + Sync {
     /// gives what was kept for the new place. A plugin that keeps state reads it again
     /// then, and writes nothing of the place of before.
     fn place(&self) -> watch::Receiver<String>;
+    /// How the window calls the machine of [`place`](Self::place): `This Mac` for the
+    /// agent in this process, and the name of the server for another one.
+    fn machine(&self) -> String;
 
     /// Tells the user about a session. The window decides how: with a notification of
     /// the system when it is not in front, with one in the window when the user looks

@@ -21,23 +21,17 @@ use window::{Plugins, Test, says};
 
 /// What the view of the files says about itself.
 const PANEL: &str = "Files of the working directory";
-const NO_SESSION: &str = "This session does not exist yet";
 /// How the text of a call begins that had no connection to the server: the second one
 /// after the client has tried to connect again. The status bar has them too, after other
 /// words.
 const CUT: [&str; 2] = ["lost the connection to the server", "cannot connect to "];
 
-/// Brings the view of the files to the screen. A narrow window hides the side, the
-/// user can have closed it, and other views can be in front.
+/// Brings the view of the files to the screen: another view can be in front of it. The
+/// window has it only for a session that exists.
 fn show_files(screen: &mut Screen) {
-    screen.resize(1400.0, 900.0);
     screen.shows("the right sidebar");
-    if screen.has("Show the right sidebar") {
-        screen.click("Show the right sidebar");
-    }
-    screen.shows("Hide the right sidebar");
     if !screen.has(PANEL) {
-        screen.click("Files");
+        screen.click("Show Files");
     }
     screen.shows(PANEL);
 }
@@ -53,17 +47,26 @@ fn llm() -> FakeLlm {
 fn desktop(test: &mut Test, dir: &Path) -> Runtime {
     let (runtime, plugins) = test.plugins(dir, "desktop", &llm());
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
-    show_files(&mut test.screen);
+    // A narrow window hides the side.
+    test.screen.resize(1400.0, 900.0);
     runtime
 }
 
-/// The first message makes the session.
+/// The first message makes the session. Then its files are on the screen.
 fn send(test: &mut Test, message: &str) {
     test.screen.click("Message");
     test.screen.write(message);
     test.screen.press("enter");
     test.screen.shows(&format!("You: {message}"));
     test.screen.shows("Answer: Hello.");
+    show_files(&mut test.screen);
+}
+
+/// Goes to the start of a new session, which has no files.
+fn leave(test: &mut Test) {
+    test.screen.click("New session");
+    test.screen
+        .until("a window without files", |screen| !screen.has(PANEL));
 }
 
 /// The client of the profile `remote`, connected to `addr`.
@@ -108,11 +111,9 @@ fn the_tree_and_the_file_of_a_session() {
     let runtime = desktop(&mut test, work);
 
     // A session that does not exist has no files.
-    test.screen.shows(NO_SESSION);
-    assert!(!test.screen.has("notes.txt"));
+    assert!(!test.screen.has(PANEL) && !test.screen.has("notes.txt"));
     send(&mut test, "Hi");
     test.screen.shows("File notes.txt");
-    assert!(!test.screen.has(NO_SESSION));
     for row in [
         "Directory docs, closed",
         "Directory mh, closed",
@@ -176,8 +177,7 @@ fn the_tree_and_the_file_of_a_session() {
     assert!(says(&mut test.screen, "File docs/guide.md"));
 
     // A new session starts without files.
-    test.screen.click("New session");
-    test.screen.shows(NO_SESSION);
+    leave(&mut test);
     assert!(!test.screen.has("File notes.txt"));
     test.wait(async move { runtime.shutdown().await });
     assert_eq!(test.screen.windows(), 0);
@@ -315,9 +315,8 @@ fn a_server_that_does_not_offer_its_files() {
     std::fs::write(dir.join("work/there.txt"), "there").unwrap();
     let (runtime, plugins) = remote(&test, dir, addr);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
-    show_files(&mut test.screen);
+    test.screen.resize(1400.0, 900.0);
     test.screen.shows("Connected");
-    test.screen.shows(NO_SESSION);
 
     send(&mut test, "Hi");
     test.screen
@@ -364,7 +363,7 @@ fn the_files_of_a_server() {
     let proxy = test.wait(async move { Proxy::start(addr).await });
     let (runtime, plugins) = remote(&test, dir, proxy.addr);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
-    show_files(&mut test.screen);
+    test.screen.resize(1400.0, 900.0);
     test.screen.shows("Connected");
     send(&mut test, "Hi");
 
@@ -383,8 +382,7 @@ fn the_files_of_a_server() {
     test.screen.until("the failed call", is_cut);
     assert!(!test.screen.has("guide.md"));
     // A session that comes to the screen now has no tree, and a way to ask again.
-    test.screen.click("New session");
-    test.screen.shows(NO_SESSION);
+    leave(&mut test);
     test.screen.click("Hi");
     test.screen.shows("Try again");
     assert!(is_cut(&mut test.screen));
@@ -410,17 +408,16 @@ fn a_new_session_has_no_files() {
     std::fs::write(dir.path().join("notes.txt"), "notes").unwrap();
     let mut test = Test::new(Screen::new());
     let runtime = desktop(&mut test, dir.path());
-    test.screen.shows(NO_SESSION);
-    assert!(test.screen.has("after the first message"));
-    for nothing in ["notes.txt", "Loading the files", "Add to conversation"] {
+    test.screen.shows("What should the agent work on?");
+    // There is no switch for them either, and the shortcut of the side changes nothing.
+    test.screen.press("secondary-alt-b");
+    for nothing in [PANEL, "notes.txt", "Show Files", "the right sidebar"] {
         assert!(!test.screen.has(nothing), "{nothing}");
     }
     // The session of the first message has them, and a new one has none again.
     send(&mut test, "Hi");
     test.screen.shows("File notes.txt");
-    assert!(!test.screen.has(NO_SESSION));
-    test.screen.click("New session");
-    test.screen.shows(NO_SESSION);
+    leave(&mut test);
     assert!(!test.screen.has("notes.txt"));
     test.screen.click("Hi");
     test.screen.shows("File notes.txt");

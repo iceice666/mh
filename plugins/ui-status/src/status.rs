@@ -81,6 +81,7 @@ impl Status {
             SessionEvent::TurnEnded { usage, .. } => {
                 self.running_since = None;
                 self.asking.clear();
+                self.asked.clear();
                 self.total = match self.has_turns {
                     true => self.total.plus(usage),
                     false => usage,
@@ -102,19 +103,25 @@ impl Status {
         !self.asking.is_empty() || !self.asked.is_empty()
     }
 
-    /// The texts from left to right, at this time.
-    pub fn parts(&self, now: Timestamp) -> Vec<String> {
-        let mut parts = Vec::new();
-        // What the session does, and for how long. A call that waits for the user is
-        // what matters most.
+    /// What the session does at this time, and for how long. A call that waits for the
+    /// user is what matters most.
+    pub fn doing(&self, now: Timestamp) -> Option<String> {
         let since = |from: Timestamp| clock(now.0.saturating_sub(from.0) / 1000);
-        match (self.running_since, self.asking_since) {
-            (Some(_), Some(asked)) if self.waits() => {
-                parts.push(format!("Waits for you {}", since(asked)));
+        let started = self.running_since?;
+        Some(match self.asking_since {
+            Some(asked) if !self.asking.is_empty() => {
+                format!("Waiting for approval \u{b7} {}", since(asked))
             }
-            (Some(started), _) => parts.push(format!("Running {}", since(started))),
-            _ => {}
-        }
+            Some(asked) if !self.asked.is_empty() => {
+                format!("Waiting for an answer \u{b7} {}", since(asked))
+            }
+            _ => format!("Working \u{b7} {}", since(started)),
+        })
+    }
+
+    /// The model and what the session has used so far, from left to right.
+    pub fn used(&self) -> Vec<String> {
+        let mut parts = Vec::new();
         if let Some(model) = &self.model {
             parts.push(model.to_string());
         }
@@ -125,10 +132,7 @@ impl Status {
                 .find(|m| Some(&m.id) == self.model.as_ref());
             let used = short(self.context);
             parts.push(match info.and_then(|info| info.context_window) {
-                Some(window) if window > 0 => {
-                    let percent = self.context * 100 / window;
-                    format!("Context {used} of {} ({percent}%)", short(window))
-                }
+                Some(window) if window > 0 => format!("Context {used} of {}", short(window)),
                 _ => format!("Context {used}"),
             });
         }
@@ -136,7 +140,10 @@ impl Status {
         if self.has_turns
             && let Some(cost) = self.total.cost
         {
-            parts.push(format!("${:.3}", cost.usd));
+            parts.push(match cost.usd < 0.01 {
+                true => format!("${:.3} this session", cost.usd),
+                false => format!("${:.2} this session", cost.usd),
+            });
         }
         parts
     }
@@ -147,12 +154,15 @@ fn clock(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// A number of tokens, like `68.1k` or `200k`.
 fn short(tokens: u64) -> String {
-    match tokens {
-        0..1000 => tokens.to_string(),
-        1000..1_000_000 => format!("{:.1}k", tokens as f64 / 1e3),
-        _ => format!("{:.1}M", tokens as f64 / 1e6),
-    }
+    let (count, unit) = match tokens {
+        0..1000 => return tokens.to_string(),
+        1000..1_000_000 => (tokens as f64 / 1e3, "k"),
+        _ => (tokens as f64 / 1e6, "M"),
+    };
+    let count = format!("{count:.1}");
+    format!("{}{unit}", count.trim_end_matches(".0"))
 }
 
 pub fn link(link: &LinkChanged) -> String {
@@ -221,11 +231,12 @@ mod tests {
             });
         }
         assert_eq!(
-            status.parts(Timestamp(0)),
-            ["p/m", "Context 12.3k of 200.0k (6%)", "$0.750"]
+            status.used(),
+            ["p/m", "Context 12.3k of 200k", "$0.75 this session"]
         );
+        assert_eq!(status.doing(Timestamp(0)), None);
         status.apply(Followed::Start);
-        assert!(status.parts(Timestamp(0)).is_empty());
+        assert!(status.used().is_empty());
         assert_eq!(status.models.len(), 1);
     }
 
@@ -240,7 +251,8 @@ mod tests {
             };
             status.apply(Followed::Item(item));
         };
-        let now = |status: &Status, seconds: u64| status.parts(Timestamp(seconds * 1000));
+        let now = |status: &Status, seconds: u64| status.doing(Timestamp(seconds * 1000));
+        let says = |text: &str| Some(text.to_string());
         let turn = TurnId::new("t");
         let ask = |id: &str| SessionEvent::ApprovalRequested {
             approval: ApprovalId::new(id),
@@ -266,19 +278,19 @@ mod tests {
         at(&mut status, 120, ask("b"));
         at(&mut status, 125, answer("a"));
         // The oldest request counts, as long as one has no answer.
-        assert_eq!(now(&status, 152), ["Waits for you 0:42"]);
+        assert_eq!(now(&status, 152), says("Waiting for approval \u{b7} 0:42"));
         assert!(status.is_busy());
         at(&mut status, 153, answer("b"));
-        assert_eq!(now(&status, 225), ["Running 2:05"]);
+        assert_eq!(now(&status, 225), says("Working \u{b7} 2:05"));
         // A clock of the agent that is ahead does not make a time before zero.
-        assert_eq!(now(&status, 0), ["Running 0:00"]);
+        assert_eq!(now(&status, 0), says("Working \u{b7} 0:00"));
         let ended = SessionEvent::TurnEnded {
             turn,
             outcome: TurnOutcome::Completed,
             usage: Usage::default(),
         };
         at(&mut status, 230, ended);
-        assert!(now(&status, 231).is_empty());
+        assert_eq!(now(&status, 231), None);
         assert!(!status.is_busy());
     }
 }

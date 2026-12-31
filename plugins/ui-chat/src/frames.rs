@@ -16,7 +16,7 @@ use contract_llm::{Block, Cost};
 use contract_tools::ToolOutput;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    Styled as _, Window, div, px, size,
+    StyleRefinement, Styled as _, Window, div, px, size,
 };
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::{ActiveTheme as _, Root};
@@ -47,7 +47,7 @@ impl Conversation {
                 Change::Cleared => {}
                 Change::New => {
                     let entry = self.transcript.entries()[self.rows.len()].clone();
-                    self.rows.push(cx.new(|cx| Row::new(entry, cx)));
+                    self.rows.push(cx.new(|cx| Row::new(entry, None, cx)));
                     self.scroller.update(cx, |state, cx| state.append(1, cx));
                 }
                 Change::Changed(at) => {
@@ -71,6 +71,8 @@ impl Render for Conversation {
         let list = MessageScroller::new("chat", self.scroller.clone(), move |at, window, cx| {
             (rows.borrow_mut())(at, window, cx)
         });
+        let none = StyleRefinement::default().px(px(0.)).pb(px(0.));
+        let list = list.with_row_style(none);
         div()
             .size_full()
             .bg(cx.theme().background)

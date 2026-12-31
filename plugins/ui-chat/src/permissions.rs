@@ -7,10 +7,10 @@ use contract_agent::{AgentService, Mode, RuleId, StoredRule};
 use contract_ui::UiShell;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::ActiveTheme as _;
+use ui_native_api::look::{button, colors, segment, segments, settings, u};
 use ui_native_api::on_runtime;
 
 use crate::choice::Choices;
@@ -112,32 +112,16 @@ impl Permissions {
         let dir = stored.dir.to_string_lossy().into_owned();
         let id = stored.id.clone();
         let remove = cx.listener(move |page: &mut Self, _, _, cx| page.remove(id.clone(), cx));
-        let button = Button::new(("remove", at))
-            .label("Remove")
-            .outline()
-            .xsmall();
+        let label = format!("Rule: {what} in {dir}");
+        let button = button(("remove", at), "Remove").on_click(remove);
         let button = button.accessibility_label(format!("Remove the rule: {what} in {dir}"));
-        h_flex()
+        let mono = cx.theme().mono_font_family.clone();
+        let title = div().truncate().child(what);
+        let about = div().truncate().font_family(mono).child(dir);
+        settings::row(title, about, button, cx)
             .id(("rule", at))
             .role(Role::Group)
-            .aria_label(format!("Rule: {what} in {dir}"))
-            .w_full()
-            .gap_4()
-            .justify_between()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(what))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(dir),
-                    ),
-            )
-            .child(button.on_click(remove))
+            .aria_label(label)
             .into_any_element()
     }
 }
@@ -147,7 +131,6 @@ impl Render for Permissions {
         if self.asked_at.elapsed() > FRESH {
             self.load(cx);
         }
-        let muted = cx.theme().muted_foreground;
         let modes = [
             (
                 Mode::Ask,
@@ -163,69 +146,57 @@ impl Render for Permissions {
         ];
         let about = modes.iter().find(|(mode, ..)| *mode == self.mode);
         let about = about.map(|(_, _, about)| *about).unwrap_or_default();
-        let buttons = modes.iter().enumerate().map(|(at, (mode, label, _))| {
+        let choices = modes.iter().enumerate().map(|(at, (mode, label, _))| {
             let mode = *mode;
             let choose = cx.listener(move |page: &mut Self, _, _, _| {
                 page.choices.change(|choice| choice.mode = mode);
             });
-            let button = Button::new(("mode", at)).label(*label).outline().small();
-            button.selected(mode == self.mode).on_click(choose)
+            segment(("mode", at), *label, mode == self.mode, cx)
+                .child(div().text_size(u(12.)).child(*label))
+                .on_click(choose)
         });
-        let buttons: Vec<_> = buttons.collect();
-        let rules = self.rules.clone().unwrap_or_default();
-        let rows: Vec<AnyElement> = rules
-            .iter()
-            .enumerate()
-            .map(|(at, rule)| self.rule(at, rule, cx))
-            .collect();
-        let nothing = (self.rules.is_some() && rows.is_empty()).then(|| {
-            let text = "No rule is kept for a directory.";
-            let line = div().id("nothing").role(Role::Status).aria_label(text);
-            line.text_color(muted).child(text)
-        });
+        let choices = segments(cx).children(choices);
+        let start = settings::row("New sessions start with", about, choices, cx);
+
+        let mut rows = Vec::new();
+        for (at, rule) in self.rules.iter().flatten().enumerate() {
+            rows.push(self.rule(at, rule, cx));
+        }
+        if rows.is_empty() {
+            let text = match self.rules {
+                Some(_) => "No rule is kept for a directory.",
+                None => "Asking the agent",
+            };
+            rows.push(settings::empty_row(text, cx));
+        }
         let error = self.error.clone().map(|error| {
             let line = div()
                 .id("error")
                 .role(Role::Alert)
                 .aria_label(error.clone());
-            line.text_color(cx.theme().danger).child(error)
+            line.text_color(colors(cx).red).child(error)
         });
         let again = cx.listener(|page: &mut Self, _, _, cx| page.load(cx));
-        v_flex()
-            .id("permissions")
-            .role(Role::Group)
-            .aria_label("Permissions")
-            .w_full()
-            .max_w(px(720.))
-            .gap_4()
-            .p_6()
-            .child(div().text_xl().child("Permissions"))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child("New sessions start with")
-                    .child(h_flex().gap_1().children(buttons))
-                    .child(div().text_sm().text_color(muted).child(about)),
-            )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child("Rules for a directory")
-                    .child(
-                        Button::new("reload")
-                            .label("Read again")
-                            .ghost()
-                            .xsmall()
-                            .accessibility_label("Read the rules again")
-                            .on_click(again),
-                    ),
-            )
-            .child(div().text_sm().text_color(muted).child(
-                "An answer with \u{201c}always\u{201d} for a directory keeps a rule here. The \
-                 rules of one session are in that session, and end with it.",
-            ))
-            .children(error)
-            .children(nothing)
-            .children(rows)
+        let again = settings::link("reload", "Read again", cx)
+            .accessibility_label("Read the rules again")
+            .on_click(again);
+        let about = div().text_color(colors(cx).second).child(
+            "An answer with \u{201c}always\u{201d} for a directory keeps a rule here. The rules \
+             of one session are in that session, and end with it.",
+        );
+        settings::page(
+            "Permissions",
+            "What the agent may do without a question. The conversation shows the mode of its \
+             session, and can change it.",
+            &self.shell.machine(),
+            cx,
+        )
+        .children(error)
+        .child(settings::rows([start.into_any_element()], cx))
+        .child(
+            settings::section("Rules for a directory", Some(again.into_any_element()))
+                .child(about)
+                .child(settings::rows(rows, cx)),
+        )
     }
 }
