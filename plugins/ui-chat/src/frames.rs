@@ -23,7 +23,7 @@ use gpui_component::{ActiveTheme as _, Root};
 use serde_json::json;
 
 use crate::row::Row;
-use crate::transcript::{Change, Transcript};
+use crate::transcript::{Change, Entry, LayoutItem, Transcript};
 
 /// The limit for the slowest frame in twenty, in milliseconds.
 pub const LIMIT: f64 = 16.0;
@@ -37,6 +37,8 @@ println!(\"{text}\");\n}\n```\n\nAfter that, everything works as before.\n";
 struct Conversation {
     transcript: Transcript,
     rows: Vec<Entity<Row>>,
+    summaries: Vec<Entity<Row>>,
+    visible: Vec<LayoutItem>,
     scroller: Entity<MessageScrollerState>,
 }
 
@@ -46,15 +48,32 @@ impl Conversation {
             match change {
                 Change::Cleared => {}
                 Change::New => {
-                    let entry = self.transcript.entries()[self.rows.len()].clone();
+                    let at = self.rows.len();
+                    let entry = self.transcript.entries()[at].clone();
                     self.rows.push(cx.new(|cx| Row::new(entry, None, cx)));
+                    self.visible.push(LayoutItem::Entry(at));
                     self.scroller.update(cx, |state, cx| state.append(1, cx));
                 }
                 Change::Changed(at) => {
                     let entry = self.transcript.entries()[at].clone();
                     self.rows[at].update(cx, |row, cx| row.set(entry, cx));
-                    self.scroller
-                        .update(cx, |state, cx| state.remeasure_items(at..at + 1, cx));
+                    let pos = self
+                        .visible
+                        .iter()
+                        .position(|item| *item == LayoutItem::Entry(at));
+                    if let Some(pos) = pos {
+                        self.scroller
+                            .update(cx, |state, cx| state.remeasure_items(pos..pos + 1, cx));
+                    }
+                }
+                Change::Work(group) => {
+                    let seconds = self.transcript.works()[group].seconds;
+                    let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
+                    self.summaries.push(row);
+                    let items = self.transcript.layout(|_| false);
+                    let len = items.len();
+                    self.visible = items;
+                    self.scroller.update(cx, |state, cx| state.reset(len, cx));
                 }
             }
         }
@@ -65,7 +84,12 @@ impl Render for Conversation {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = RefCell::new(
             cx.processor(|all: &mut Self, at: usize, _, _| -> AnyElement {
-                div().children(all.rows.get(at).cloned()).into_any_element()
+                let row = match all.visible.get(at) {
+                    Some(LayoutItem::Entry(entry)) => all.rows.get(*entry).cloned(),
+                    Some(LayoutItem::Work(group)) => all.summaries.get(*group).cloned(),
+                    None => None,
+                };
+                div().children(row).into_any_element()
             }),
         );
         let list = MessageScroller::new("chat", self.scroller.clone(), move |at, window, cx| {
@@ -193,6 +217,8 @@ pub fn measure() -> (f64, f64) {
                 let mut all = Conversation {
                     transcript: Transcript::default(),
                     rows: Vec::new(),
+                    summaries: Vec::new(),
+                    visible: Vec::new(),
                     scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
                 };
                 let (mut n, mut at) = (0, 0);
@@ -210,7 +236,7 @@ pub fn measure() -> (f64, f64) {
         .unwrap();
     let view = view.unwrap();
     cx.run_until_parked();
-    let rows = cx.update(|cx| view.read(cx).rows.len());
+    let rows = cx.update(|cx| view.read(cx).visible.len());
     println!("open with {rows} rows: {:?}", start.elapsed());
 
     let mut frame = |change: &mut dyn FnMut(&mut App)| {

@@ -75,8 +75,29 @@ pub enum Entry {
     Divider(String),
     /// The end of a turn.
     Footer(Footer),
+    /// The row that opens and closes the work of a finished turn, with the seconds
+    /// that the turn took. It is made by the view, not by the events.
+    Work(u64),
     /// A row that is not needed any more. It takes no room.
     Gone,
+}
+
+/// The work of a finished turn, folded under one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkGroup {
+    /// The entries of the turn that belong to its work, in order.
+    entries: Vec<usize>,
+    /// How long the turn took, in seconds.
+    pub seconds: u64,
+}
+
+/// One row of what the view shows, when the work of finished turns can be folded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutItem {
+    /// The entry at this place in `Transcript::entries`.
+    Entry(usize),
+    /// The summary row of this finished turn's work.
+    Work(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,6 +233,9 @@ pub enum Change {
     /// There is a new entry at the end.
     New,
     Changed(usize),
+    /// The work of a finished turn is now one group: the summary row that opens and
+    /// closes it is there, and the work is folded by default.
+    Work(usize),
     /// All entries are gone.
     Cleared,
 }
@@ -238,6 +262,10 @@ struct Place {
 #[derive(Default)]
 pub struct Transcript {
     entries: Vec<Entry>,
+    /// The work of each finished turn, in the order in which the turns ended.
+    works: Vec<WorkGroup>,
+    /// The group of work that each entry belongs to, if any.
+    work_of: Vec<Option<usize>>,
     /// The number of the event that is taken in now.
     seq: Seq,
     /// The numbers of the messages of the user and of the model, each with the entry
@@ -257,6 +285,8 @@ pub struct Transcript {
     /// The turn that runs.
     pub turn: Option<TurnId>,
     turn_started: Option<Timestamp>,
+    /// The entry where the work of the running turn starts.
+    turn_from: Option<usize>,
     /// The time of the last event of the turn. A reply took the time since then.
     last_at: Option<Timestamp>,
     /// The last text of the model in the turn.
@@ -648,6 +678,11 @@ pub fn thought_title(seconds: Option<u64>) -> String {
     }
 }
 
+/// What the summary of a finished turn's work says: `Worked for 2m 05s`.
+pub fn worked_title(seconds: u64) -> String {
+    format!("Worked for {}", duration(seconds))
+}
+
 /// The same for a thought and the calls after it: `Thought for 6s · read 5 files`.
 pub fn looked_title(thought: Option<u64>, tools: &[Tool]) -> String {
     let reads = reads_headline(tools);
@@ -663,6 +698,40 @@ pub fn looked_title(thought: Option<u64>, tools: &[Tool]) -> String {
 impl Transcript {
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// The work of the turns that have ended.
+    pub fn works(&self) -> &[WorkGroup] {
+        &self.works
+    }
+
+    /// The work group that the entry at this place belongs to.
+    pub fn work_of(&self, at: usize) -> Option<usize> {
+        self.work_of.get(at).copied().flatten()
+    }
+
+    /// What the conversation shows, when the work of a finished turn is folded
+    /// until `is_open` says that the user opened it.
+    pub fn layout(&self, is_open: impl Fn(usize) -> bool) -> Vec<LayoutItem> {
+        let mut items = Vec::new();
+        for at in 0..self.entries.len() {
+            if matches!(self.entries[at], Entry::Gone | Entry::Work(_)) {
+                continue;
+            }
+            match self.work_of(at) {
+                None => items.push(LayoutItem::Entry(at)),
+                Some(group) => {
+                    let work = &self.works[group];
+                    if work.entries.first() == Some(&at) {
+                        items.push(LayoutItem::Work(group));
+                    }
+                    if is_open(group) {
+                        items.push(LayoutItem::Entry(at));
+                    }
+                }
+            }
+        }
+        items
     }
 
     /// The entry with the text of the message that the event `seq` is.
@@ -690,7 +759,7 @@ impl Transcript {
                             Some(next - 1)
                         }
                         Change::Changed(at) => Some(*at),
-                        Change::Cleared => None,
+                        Change::Work(_) | Change::Cleared => None,
                     });
                     let has_text = |at: &usize| {
                         let entry = self.entries.get(*at);
@@ -762,6 +831,7 @@ impl Transcript {
 
     fn push(&mut self, entry: Entry, changes: &mut Vec<Change>) -> usize {
         self.entries.push(entry);
+        self.work_of.push(None);
         changes.push(Change::New);
         self.entries.len() - 1
     }
@@ -934,6 +1004,7 @@ impl Transcript {
             SessionEvent::TurnStarted { turn, .. } => {
                 self.turn = Some(turn);
                 self.turn_started = Some(at);
+                self.turn_from = Some(self.entries.len());
                 self.last_at = Some(at);
                 self.last_text.clear();
                 self.names.clear();
@@ -1098,16 +1169,38 @@ impl Transcript {
                         (Some(readable(&format!("Failed: {reason}"))), true)
                     }
                 };
+                let seconds = seconds_between(self.turn_started.take(), at);
+                let from = self.turn_from.take().unwrap_or_else(|| {
+                    self.entries
+                        .iter()
+                        .rposition(|entry| matches!(entry, Entry::Footer(_)))
+                        .map_or(0, |at| at + 1)
+                });
+                let to = self.entries.len();
+                // The last reply of the turn is the answer. Everything else that the
+                // turn did is its work.
+                let mut answer = None;
+                for at in (from..to).rev() {
+                    match &self.entries[at] {
+                        Entry::Gone => continue,
+                        Entry::Assistant(_) => {
+                            answer = Some(at);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
                 let footer = Footer {
                     seq: self.seq,
                     turn,
-                    seconds: seconds_between(self.turn_started.take(), at),
+                    seconds,
                     usage,
                     problem,
                     is_error,
                     reply: std::mem::take(&mut self.last_text),
                 };
                 self.push(Entry::Footer(footer), changes);
+                self.fold_work(from, to, answer, seconds, changes);
                 self.last_at = None;
             }
             SessionEvent::Compacted { summary, .. } => {
@@ -1118,6 +1211,41 @@ impl Transcript {
                 }
             }
         }
+    }
+
+    /// Folds the work of the turn from `from` up to `to` under one row. The `answer`
+    /// entry stays outside, and so do the user's messages, pictures and dividers.
+    fn fold_work(
+        &mut self,
+        from: usize,
+        to: usize,
+        answer: Option<usize>,
+        seconds: u64,
+        changes: &mut Vec<Change>,
+    ) {
+        let entries: Vec<usize> = (from..to)
+            .filter(|at| Some(*at) != answer)
+            .filter(|at| {
+                !matches!(
+                    self.entries[*at],
+                    Entry::User(_)
+                        | Entry::Pictures(_)
+                        | Entry::Divider(_)
+                        | Entry::Footer(_)
+                        | Entry::Work(_)
+                        | Entry::Gone
+                )
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let group = self.works.len();
+        for &at in &entries {
+            self.work_of[at] = Some(group);
+        }
+        self.works.push(WorkGroup { entries, seconds });
+        changes.push(Change::Work(group));
     }
 
     /// The turn is over. A call without a result will not get one, and the plan stays as
@@ -1862,6 +1990,211 @@ mod tests {
             Some("Failed: the provider said no")
         );
         assert!(footer.is_error && footer.reply.is_empty());
+    }
+
+    #[test]
+    fn the_work_of_a_finished_turn_folds() {
+        let mut all = Transcript::default();
+        all.apply(at(10, user("go", None)));
+        all.apply(at(10, started()));
+        let reasoning = Block::Reasoning {
+            data: json!(1),
+            summary: "I look first.".into(),
+        };
+        let first = message(vec![
+            reasoning,
+            text("I look."),
+            call("c", "shell", json!({"command": "ls"})),
+        ]);
+        all.apply(at(13, first));
+        all.apply(at(14, result("c", ToolOutput::ok("a.txt\n"))));
+        all.apply(at(16, message(vec![text("All done.")])));
+        let ended = SessionEvent::TurnEnded {
+            turn: TurnId::new("t"),
+            outcome: TurnOutcome::Completed,
+            usage: Usage::default(),
+        };
+        assert!(all.apply(at(17, ended)).contains(&Change::Work(0)));
+        let entries = all.entries();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(all.work_of(0), None, "the user's message stays outside");
+        assert_eq!(all.work_of(1), Some(0), "the thought is work");
+        assert_eq!(all.work_of(2), Some(0), "an earlier reply is work");
+        assert_eq!(all.work_of(3), Some(0), "a tool call is work");
+        assert_eq!(all.work_of(4), None, "the last reply is the answer");
+        assert_eq!(all.work_of(5), None, "the footer stays outside");
+        let work = &all.works()[0];
+        assert_eq!(work.entries, [1, 2, 3]);
+        assert_eq!(work.seconds, 7);
+        assert_eq!(worked_title(work.seconds), "Worked for 7s");
+
+        let folded: Vec<LayoutItem> = all.layout(|_| false);
+        assert_eq!(
+            folded,
+            [
+                LayoutItem::Entry(0),
+                LayoutItem::Work(0),
+                LayoutItem::Entry(4),
+                LayoutItem::Entry(5),
+            ]
+        );
+        let opened: Vec<LayoutItem> = all.layout(|_| true);
+        let all_entries: Vec<LayoutItem> = (0..entries.len()).map(LayoutItem::Entry).collect();
+        assert_eq!(
+            opened,
+            std::iter::once(LayoutItem::Entry(0))
+                .chain(std::iter::once(LayoutItem::Work(0)))
+                .chain(all_entries[1..].iter().copied())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_turn_without_work_has_no_summary() {
+        let mut all = Transcript::default();
+        all.apply(at(1, user("hi", None)));
+        all.apply(at(1, started()));
+        all.apply(at(2, message(vec![text("Hello.")])));
+        all.apply(at(
+            3,
+            SessionEvent::TurnEnded {
+                turn: TurnId::new("t"),
+                outcome: TurnOutcome::Completed,
+                usage: Usage::default(),
+            },
+        ));
+        assert!(all.works().is_empty());
+        let shown: Vec<LayoutItem> = all.layout(|_| false);
+        let all_entries: Vec<LayoutItem> =
+            (0..all.entries().len()).map(LayoutItem::Entry).collect();
+        assert_eq!(shown, all_entries);
+    }
+
+    #[test]
+    fn a_failed_turn_folds_its_work_without_an_answer() {
+        let mut all = Transcript::default();
+        all.apply(at(1, user("go", None)));
+        all.apply(at(1, started()));
+        all.apply(at(
+            2,
+            message(vec![
+                text("I try."),
+                call("c", "shell", json!({"command": "ls"})),
+            ]),
+        ));
+        all.apply(at(
+            5,
+            SessionEvent::TurnEnded {
+                turn: TurnId::new("t"),
+                outcome: TurnOutcome::Failed {
+                    reason: "no".into(),
+                },
+                usage: Usage::default(),
+            },
+        ));
+        assert_eq!(all.works()[0].entries, [1, 2]);
+        let shown: Vec<LayoutItem> = all.layout(|_| false);
+        assert_eq!(
+            shown,
+            [
+                LayoutItem::Entry(0),
+                LayoutItem::Work(0),
+                LayoutItem::Entry(3),
+            ]
+        );
+        let Some(Entry::Footer(footer)) = all.entries().last() else {
+            panic!("no footer");
+        };
+        assert!(footer.is_error);
+        assert_eq!(footer.seconds, 4);
+    }
+
+    #[test]
+    fn questions_and_children_are_part_of_the_work() {
+        let mut all = Transcript::default();
+        all.apply(at(1, user("go", None)));
+        all.apply(at(1, started()));
+        let ask = Question {
+            text: "Which?".into(),
+            options: Vec::new(),
+            multiple: false,
+        };
+        all.apply(at(
+            2,
+            SessionEvent::QuestionAsked {
+                question: QuestionId::new("q"),
+                turn: TurnId::new("t"),
+                ask,
+            },
+        ));
+        all.apply(at(
+            3,
+            SessionEvent::ChildSessionStarted {
+                session: SessionId::new("child"),
+                agent: contract_agent::AgentId::new("explore"),
+                turn: TurnId::new("t"),
+            },
+        ));
+        all.apply(at(
+            4,
+            SessionEvent::ChildSessionEnded {
+                session: SessionId::new("child"),
+                outcome: SubsessionOutcome::Unused,
+            },
+        ));
+        all.apply(at(
+            5,
+            SessionEvent::TurnEnded {
+                turn: TurnId::new("t"),
+                outcome: TurnOutcome::Completed,
+                usage: Usage::default(),
+            },
+        ));
+        assert_eq!(all.works()[0].entries, [1, 2]);
+        let shown: Vec<LayoutItem> = all.layout(|_| false);
+        assert_eq!(
+            shown,
+            [
+                LayoutItem::Entry(0),
+                LayoutItem::Work(0),
+                LayoutItem::Entry(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_steer_stays_outside_the_work_of_its_turn() {
+        let mut all = Transcript::default();
+        all.apply(at(1, user("go", None)));
+        all.apply(at(1, started()));
+        all.apply(at(
+            2,
+            message(vec![call("c", "shell", json!({"command": "ls"}))]),
+        ));
+        all.apply(at(3, user("and this", None)));
+        all.apply(at(4, result("c", ToolOutput::ok("a.txt\n"))));
+        all.apply(at(5, message(vec![text("Done.")])));
+        all.apply(at(
+            6,
+            SessionEvent::TurnEnded {
+                turn: TurnId::new("t"),
+                outcome: TurnOutcome::Completed,
+                usage: Usage::default(),
+            },
+        ));
+        let work = &all.works()[0];
+        assert_eq!(work.entries, [1], "the steer message is not work");
+        let shown: Vec<LayoutItem> = all.layout(|_| false);
+        assert_eq!(
+            shown,
+            [
+                LayoutItem::Entry(0),
+                LayoutItem::Work(0),
+                LayoutItem::Entry(2),
+                LayoutItem::Entry(3),
+                LayoutItem::Entry(4),
+            ]
+        );
     }
 
     #[test]

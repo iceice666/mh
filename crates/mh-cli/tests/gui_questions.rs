@@ -78,10 +78,26 @@ fn the_user_answers_the_agent() {
     test.screen.shows("Question: Are you sure?");
     assert_eq!(result(&llm), "orders");
     test.screen.click("Skip the question");
-    test.screen
-        .shows("Question, left to the agent: Are you sure?");
     test.screen.shows("Answer: All set.");
     assert!(result(&llm).contains("decide by yourself"));
+    // The turn is over: its questions are part of its work and are folded.
+    test.screen.shows("Worked for ");
+    assert!(!test.screen.has("Question: Which database?"));
+    assert!(
+        !test
+            .screen
+            .has("Question, left to the agent: Are you sure?")
+    );
+    let summary = test
+        .screen
+        .text()
+        .into_iter()
+        .find(|text| text.starts_with("Worked for "))
+        .expect("the summary of the turn");
+    test.screen.click(&summary);
+    test.screen
+        .shows("Question, left to the agent: Are you sure?");
+    test.screen.shows("Question: Which database? You: Postgres");
     // The keys are for the next message again.
     test.screen.write("thanks");
     test.screen.until("the text in the input", |screen| {

@@ -40,7 +40,9 @@ use crate::directory::{Directory, Done};
 use crate::machine::Machine;
 use crate::row::{Changed, Row, RowEvent};
 use crate::send::{self, Prompt, Start, answer, respond};
-use crate::transcript::{Change, Returned, Transcript, Waiting, readable, tokens};
+use crate::transcript::{
+    Change, Entry, LayoutItem, Returned, Transcript, Waiting, readable, tokens,
+};
 use crate::tree::Tree;
 
 /// How many events are applied before the next frame.
@@ -90,7 +92,16 @@ pub struct Chat {
     /// `None` is a new session.
     session: Option<SessionId>,
     transcript: Transcript,
+    /// One row for each entry of the transcript, in the order of the entries.
     rows: Vec<Entity<Row>>,
+    /// One row for the summary of each finished turn's work.
+    summaries: Vec<Entity<Row>>,
+    /// What the conversation shows: entries and the summaries of finished work.
+    visible: Vec<LayoutItem>,
+    /// Where each entry is in `visible`, when it is shown.
+    entry_at: Vec<Option<usize>>,
+    /// Where each work summary is in `visible`.
+    work_at: Vec<Option<usize>>,
     scroller: Entity<MessageScrollerState>,
     input: Entity<TextareaState>,
     /// What the user has typed in the sessions that are not on the screen.
@@ -327,6 +338,10 @@ impl Chat {
             session: None,
             transcript: Transcript::default(),
             rows: Vec::new(),
+            summaries: Vec::new(),
+            visible: Vec::new(),
+            entry_at: Vec::new(),
+            work_at: Vec::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             input,
             drafts: kept,
@@ -863,17 +878,35 @@ impl Chat {
             return;
         };
         if let Some(at) = self.transcript.message(seq) {
-            self.scroller
-                .update(cx, |state, cx| state.scroll_to_item(at, cx));
-            cx.notify();
+            // A message in the work of a finished turn is folded: open it first.
+            if self.entry_at.get(at).copied().flatten().is_none()
+                && let Some(group) = self.transcript.work_of(at)
+                && let Some(row) = self.summaries.get(group).cloned()
+            {
+                row.update(cx, |row, cx| row.set_open(true, cx));
+                self.relayout(cx);
+            }
+            if let Some(pos) = self.entry_at.get(at).copied().flatten() {
+                self.scroller
+                    .update(cx, |state, cx| state.scroll_to_item(pos, cx));
+                cx.notify();
+            }
         }
+    }
+
+    fn clear_rows(&mut self, cx: &mut Context<Self>) {
+        self.rows.clear();
+        self.summaries.clear();
+        self.visible.clear();
+        self.entry_at.clear();
+        self.work_at.clear();
+        self.scroller.update(cx, |state, cx| state.reset(0, cx));
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.ended = None;
         self.transcript = Transcript::default();
-        self.rows.clear();
-        self.scroller.update(cx, |state, cx| state.reset(0, cx));
+        self.clear_rows(cx);
     }
 
     fn apply(
@@ -931,31 +964,110 @@ impl Chat {
         cx.notify();
     }
 
+    /// Rebuilds what the conversation shows from the transcript and the open work
+    /// summaries, and tells the scroller how the list changed.
+    fn relayout(&mut self, cx: &mut Context<Self>) {
+        let open: Vec<bool> = self
+            .summaries
+            .iter()
+            .map(|row| row.read(cx).is_open())
+            .collect();
+        let items = self
+            .transcript
+            .layout(|group| open.get(group).copied().unwrap_or(false));
+        let old = std::mem::replace(&mut self.visible, items);
+        self.entry_at = vec![None; self.transcript.entries().len()];
+        self.work_at = vec![None; self.summaries.len()];
+        for (pos, item) in self.visible.iter().enumerate() {
+            match item {
+                LayoutItem::Entry(at) => {
+                    if let Some(slot) = self.entry_at.get_mut(*at) {
+                        *slot = Some(pos);
+                    }
+                }
+                LayoutItem::Work(group) => {
+                    if let Some(slot) = self.work_at.get_mut(*group) {
+                        *slot = Some(pos);
+                    }
+                }
+            }
+        }
+        let old_len = old.len();
+        let new_len = self.visible.len();
+        let mut prefix = 0;
+        while prefix < old_len && prefix < new_len && old[prefix] == self.visible[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < old_len - prefix
+            && suffix < new_len - prefix
+            && old[old_len - 1 - suffix] == self.visible[new_len - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let old_range = prefix..old_len - suffix;
+        let new_end = new_len - suffix;
+        let count = new_end - prefix;
+        if old_range.is_empty() && count == 0 {
+            return;
+        }
+        self.scroller.update(cx, |state, cx| {
+            if old_range.start == old_range.end && old_range.start == state.item_count() {
+                state.append(count, cx);
+            } else if state.splice(old_range, count, cx) {
+                if new_end > prefix {
+                    state.remeasure_items(prefix..new_end, cx);
+                }
+            } else {
+                state.reset(new_len, cx);
+            }
+        });
+        cx.notify();
+    }
+
     fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
-        let entries = self.transcript.entries();
         let at = match change {
             Change::Cleared => {
-                self.rows.clear();
-                self.scroller.update(cx, |state, cx| state.reset(0, cx));
+                self.clear_rows(cx);
                 return;
             }
             Change::New => {
                 // Several changes of one event: the entry can be complete by now.
-                let entry = entries[self.rows.len()].clone();
+                let at = self.rows.len();
+                let entry = self.transcript.entries()[at].clone();
                 let place = self.cwd();
                 let row = cx.new(|cx| Row::new(entry, place, cx));
                 cx.subscribe_in(&row, window, Self::on_row).detach();
                 self.rows.push(row);
+                self.entry_at.push(None);
+                let pos = self.visible.len();
+                self.visible.push(LayoutItem::Entry(at));
+                self.entry_at[at] = Some(pos);
                 self.scroller.update(cx, |state, cx| state.append(1, cx));
-                self.rows.len() - 1
+                at
             }
             Change::Changed(at) => {
                 // It comes after the change that made the row.
-                let entry = entries[at].clone();
+                let entry = self.transcript.entries()[at].clone();
                 self.rows[at].update(cx, |row, cx| row.set(entry, cx));
-                self.scroller
-                    .update(cx, |state, cx| state.remeasure_items(at..at + 1, cx));
+                if let Some(pos) = self.entry_at.get(at).copied().flatten() {
+                    self.scroller
+                        .update(cx, |state, cx| state.remeasure_items(pos..pos + 1, cx));
+                }
                 at
+            }
+            Change::Work(group) => {
+                let seconds = self.transcript.works()[group].seconds;
+                let row = cx.new(|cx| Row::new(Entry::Work(seconds), None, cx));
+                cx.subscribe_in(&row, window, Self::on_row).detach();
+                self.summaries.push(row);
+                let following = self.scroller.read(cx).is_following_tail();
+                self.relayout(cx);
+                if following {
+                    self.scroller
+                        .update(cx, |state, cx| state.scroll_to_end(cx));
+                }
+                return;
             }
         };
         // A question gets the keys, so that Enter and Escape answer it. Not while the
@@ -1006,11 +1118,20 @@ impl Chat {
                 self.input.update(cx, |input, cx| input.focus(window, cx));
             }
             RowEvent::Resized => {
-                if let Some(at) = self.rows.iter().position(|other| other == row) {
+                let pos = match self.rows.iter().position(|other| other == row) {
+                    Some(at) => self.entry_at.get(at).copied().flatten(),
+                    None => self
+                        .summaries
+                        .iter()
+                        .position(|other| other == row)
+                        .and_then(|group| self.work_at.get(group).copied().flatten()),
+                };
+                if let Some(pos) = pos {
                     self.scroller
-                        .update(cx, |state, cx| state.remeasure_items(at..at + 1, cx));
+                        .update(cx, |state, cx| state.remeasure_items(pos..pos + 1, cx));
                 }
             }
+            RowEvent::WorkToggled => self.relayout(cx),
             RowEvent::Answer(approval, answer) => {
                 self.answer(approval.clone(), answer.clone());
                 // The question had the keys. They go back to the text.
@@ -2122,9 +2243,12 @@ impl Render for Chat {
             return view.child(self.start_screen(window, cx));
         }
         let rows = RefCell::new(cx.processor(|chat: &mut Self, at: usize, _, _| {
-            div()
-                .children(chat.rows.get(at).cloned())
-                .into_any_element()
+            let row = match chat.visible.get(at) {
+                Some(LayoutItem::Entry(entry)) => chat.rows.get(*entry).cloned(),
+                Some(LayoutItem::Work(group)) => chat.summaries.get(*group).cloned(),
+                None => None,
+            };
+            div().children(row).into_any_element()
         }));
         let list = MessageScroller::new("chat", self.scroller.clone(), move |at, window, cx| {
             (rows.borrow_mut())(at, window, cx)

@@ -511,6 +511,77 @@ fn the_rows_of_a_conversation() {
 }
 
 #[test]
+fn the_work_of_a_turn_folds() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "two\n").unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let read = |id: &str, path: &str| call(id, "read_file", json!({"path": path}));
+    let reasoning = contract_llm::Block::Reasoning {
+        data: json!(1),
+        summary: "Let me look.".into(),
+    };
+    llm.push([
+        Step::Think(
+            "Let me look.",
+            vec![reasoning, read("1", "a.txt"), read("2", "b.txt")],
+        ),
+        Step::Reply(vec![text("I look."), read("3", "b.txt")]),
+        Step::Reply(vec![text("All done.")]),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.write("Change the file");
+    test.screen.press("enter");
+    test.screen.shows("Answer: All done.");
+    // The turn is over: its work is folded, and only the answer and the turn's end
+    // stay out.
+    let summary = row(&mut test.screen, "Worked for ");
+    test.screen.shows(&summary);
+    assert!(!test.screen.has("Let me look."));
+    assert!(!test.screen.has("Answer: I look."));
+    assert!(!test.screen.has("Read b.txt"));
+    test.screen.shows("You: Change the file");
+    test.screen.shows("Answer: All done.");
+
+    // Clicking the summary opens the whole work in its order.
+    test.screen.click(&summary);
+    test.screen.shows("Let me look.");
+    test.screen.shows("Answer: I look.");
+    test.screen.shows("Read b.txt");
+    test.screen.shows("Answer: All done.");
+
+    // And clicking it again folds it back.
+    test.screen.click(&summary);
+    test.screen
+        .until("the folded work", |screen| !screen.has("Answer: I look."));
+    assert!(!test.screen.has("Let me look."));
+    assert!(test.screen.has("Answer: All done."));
+
+    // A message from inside the folded work opens the work when the user finds it.
+    test.screen.click("Search the sessions");
+    test.screen.write("I look");
+    test.screen.shows("In the conversations");
+    test.screen.click("The model in Change the file: I look.");
+    test.screen.shows("Answer: I look.");
+    test.screen.shows("Let me look.");
+    test.wait(async move { runtime.shutdown().await });
+
+    // A new window opens the session with the finished turn folded again.
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.shows("Change the file");
+    test.screen.click("Change the file");
+    test.screen.shows("Answer: All done.");
+    test.screen.shows("Worked for ");
+    assert!(!test.screen.has("Answer: I look."));
+    assert!(!test.screen.has("Let me look."));
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
 fn messages_while_a_turn_runs() {
     let dir = tempfile::tempdir().unwrap();
     let mut test = Test::new(Screen::new());

@@ -25,7 +25,7 @@ use ui_native_api::look::{
 
 use crate::transcript::{
     self, Entry, Footer, Kind, Sign, StepState, Tool, ToolState, clock, diff_lines, duration,
-    last_lines, looked_title, thought_title, tokens, took,
+    last_lines, looked_title, thought_title, tokens, took, worked_title,
 };
 
 /// The most lines of a change that a row shows.
@@ -52,6 +52,8 @@ pub enum RowEvent {
     UndoRestore(SnapshotId),
     /// The user wants to see what the turn changed.
     Review,
+    /// The user opened or closed the work of a finished turn.
+    WorkToggled,
     /// The row has another height now.
     Resized,
 }
@@ -326,6 +328,36 @@ impl Row {
             let _ = row.update(cx, |row, cx| {
                 row.is_open = Some(!is_open);
                 cx.emit(RowEvent::Resized);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Whether the work of a finished turn is open.
+    pub fn is_open(&self) -> bool {
+        self.shows_all(false)
+    }
+
+    /// Opens or closes the work of a finished turn, without going through the user.
+    pub fn set_open(&mut self, is_open: bool, cx: &mut Context<Self>) {
+        if self.is_open != Some(is_open) {
+            self.is_open = Some(is_open);
+            cx.notify();
+        }
+    }
+
+    /// Opens or closes the work of a finished turn. The conversation shows or hides
+    /// the rows of the work.
+    fn toggle_work(
+        &self,
+        is_open: bool,
+        cx: &Context<Self>,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static + use<> {
+        let row = cx.weak_entity();
+        move |_, _, cx| {
+            let _ = row.update(cx, |row, cx| {
+                row.is_open = Some(!is_open);
+                cx.emit(RowEvent::WorkToggled);
                 cx.notify();
             });
         }
@@ -1093,6 +1125,36 @@ impl Row {
             .child(div().min_w_0().truncate().child(title))
     }
 
+    /// The line that opens and closes the work of a finished turn.
+    fn work(&self, seconds: u64, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let is_open = self.shows_all(false);
+        let title = worked_title(seconds);
+        let start = match is_open {
+            true => icon(IconName::ChevronDown, 13.).into_any_element(),
+            false => icon(IconName::ChevronRight, 13.).into_any_element(),
+        };
+        Button::new("work")
+            .ghost()
+            .w_full()
+            .min_w_0()
+            .h(u(20.))
+            .px(u(0.))
+            .justify_start()
+            .text_color(c.muted)
+            .aria_expanded(is_open)
+            .accessibility_label(title.clone())
+            .on_click(self.toggle_work(is_open, cx))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap(u(6.))
+                    .child(start)
+                    .child(div().min_w_0().truncate().child(title)),
+            )
+            .into_any_element()
+    }
+
     /// Calls that only look: one line, which opens to one line for each.
     fn reads(
         &self,
@@ -1516,6 +1578,7 @@ impl Row {
                     .into_any_element()
             }
             Entry::Footer(footer) => self.footer(footer, cx),
+            Entry::Work(seconds) => self.work(*seconds, cx),
             Entry::Asked {
                 question,
                 ask,
@@ -1702,6 +1765,8 @@ fn label(entry: &Entry) -> (Role, String) {
             };
             (Role::Note, format!("{what}. {}", footer_line(footer)))
         }
+        // The summary itself is the button that opens and closes the work.
+        Entry::Work(_) => (Role::Note, String::new()),
         Entry::Asked { ask, reply, .. } => {
             let label = match reply {
                 None => format!("Question: {}", ask.text),
