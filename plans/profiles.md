@@ -7,6 +7,29 @@
 | `desktop` | Agent 全套加 UI 全套 | 單機使用 |
 | `server` | Agent 全套加 `rpc-server` | 跑在遠端機器上，沒有視窗 |
 | `remote` | `rpc-client` 加 UI 全套 | 連到一台 server |
+| `native` | `desktop` 加 `ui-inbox` 和原生風格視窗 | 單機，啟動時顯示 Needs You |
+| `native-remote` | `remote` 加同一組視窗設定 | 在本機處理遠端代理的請求 |
+
+### 試用新版視窗
+
+macOS 上執行 `just native` 會建置並打開 `target/mh-native.app`。原本的 `just app` 和
+`target/mh.app` 維持不變。兩個版本共用本機資料、憑證與 `window.toml`，請先退出
+正在使用同一個本機資料庫的視窗，再啟動另一版。新版把版面、草稿、稍後提醒與
+已讀進度存到 `native-window.json`，舊版沿用 `window.json`。
+
+也可以用 `mh --profile native` 或 `mh --profile native-remote`。自訂 profile 需加入
+`ui-inbox` 並設定 `[plugin.ui-shell]` 的 `native = true`。選單列與浮動視窗需要
+macOS 新版 app 內的 `mh-island`。從選單列的 mh 選擇 Show Agent Island 可開啟浮窗。
+全域快捷鍵 ⌃⌥⌘Space 在可註冊時開啟新對話輸入框。
+
+- ⌘I 顯示 Needs You。J 和 K 切換請求，授權按鈕只處理當次呼叫。Snooze 讓請求
+  暫時離開清單 15 分鐘，代理仍會等待。Snoozed 可提前取回。
+- Mission Control 顯示各對話和子任務的進度、連續失敗與長時間沒有事件的提示。
+  預設隱藏已讀、未釘選且成功完成超過七天的對話，可隨時展開。
+  Mark done 只會從這裡隱藏已結束的工作，有新事件時會再次列出。
+- While You Were Away 依各對話的事件進度列出未讀結果，第一次開啟時略過舊紀錄。
+  摘要取自最近一輪的回覆與工具執行結果，無需額外呼叫模型。
+- 原有的對話、檔案、Review、終端與設定仍可使用。新版預設收起右側面板。
 
 ```toml
 # profiles/desktop.toml

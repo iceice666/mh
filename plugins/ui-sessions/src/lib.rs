@@ -63,8 +63,9 @@ impl Plugin for UiSessions {
             agent: agent.clone(),
             shell: shell.clone(),
         };
+        let workspace = views.workspace();
         let list = ViewFactory::new(move |window, cx| {
-            Sessions::new(calls, servers, items, searches, window, cx)
+            Sessions::new(calls, servers, items, searches, workspace, window, cx)
         });
         views.add_view(
             &ctx,

@@ -5,6 +5,7 @@
 //! theme and the text size of the user reach all of it.
 
 mod colors;
+mod native;
 mod parts;
 pub mod settings;
 
@@ -13,6 +14,7 @@ use gpui_component::{Theme, ThemeRegistry};
 pub use gpui_kit_assets::IconName;
 
 pub use self::colors::{Colors, colors};
+pub use self::native::set_native;
 pub use self::parts::{
     Busy, button, card, card_head, counts, dot, field, icon, icon_button, keys, notice, pill,
     radio, row, segment, segments, short_path, shortcut, small_button, tick,
@@ -31,14 +33,40 @@ pub fn u(px: f32) -> Rems {
     rems(px / TEXT_SIZE)
 }
 
-struct HeadingFont(Option<&'static str>);
-impl Global for HeadingFont {}
+struct Typography {
+    serif: Option<&'static str>,
+    native: bool,
+}
+impl Global for Typography {}
 
-/// Conversation titles use an installed serif face. If the machine has none of
-/// these, keep the UI font and distinguish the title by weight instead.
+struct SidebarVisible(bool);
+impl Global for SidebarVisible {}
+
+/// Whether navigation fits beside the current workspace. A workspace can show
+/// its own page controls when the sidebar is closed or the window is narrow.
+pub fn sidebar_visible(cx: &App) -> bool {
+    cx.try_global::<SidebarVisible>().is_some_and(|side| side.0)
+}
+
+/// Set by the shell once it knows the panes in the current frame.
+pub fn set_sidebar_visible(visible: bool, cx: &mut App) {
+    if sidebar_visible(cx) != visible {
+        cx.set_global(SidebarVisible(visible));
+    }
+}
+
+/// Whether this application uses the system-style profile.
+pub fn is_native(cx: &App) -> bool {
+    cx.try_global::<Typography>()
+        .is_some_and(|style| style.native)
+}
+
+/// The native profile keeps the system font at every level. The desktop profile
+/// uses an installed serif face for titles when available.
 pub fn headline(size: f32, cx: &App) -> Div {
     let title = div().text_size(u(size)).line_height(u(size * 1.3));
-    match cx.global::<HeadingFont>().0 {
+    let style = cx.global::<Typography>();
+    match style.serif.filter(|_| !style.native) {
         Some(name) => title.font_family(name).font_weight(FontWeight::NORMAL),
         None => title.font_weight(FontWeight::SEMIBOLD),
     }
@@ -52,7 +80,10 @@ pub(crate) fn install(cx: &mut App) {
     let heading = ["Georgia", "Noto Serif", "Liberation Serif", "DejaVu Serif"]
         .into_iter()
         .find(|face| fonts.iter().any(|name| name == face));
-    cx.set_global(HeadingFont(heading));
+    cx.set_global(Typography {
+        serif: heading,
+        native: false,
+    });
     let registry = ThemeRegistry::global_mut(cx);
     let read = registry.load_themes_from_str(THEMES);
     read.expect("themes.json has themes");
@@ -86,30 +117,33 @@ mod tests {
     #[gpui::test]
     fn the_components_have_the_colours_of_the_window(cx: &mut TestAppContext) {
         cx.update(install);
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            cx.update(|cx| {
-                Theme::change(mode, None, cx);
-                let (c, theme) = (colors(cx), cx.theme());
-                assert_eq!(theme.font_size.as_f32(), TEXT_SIZE);
-                assert_eq!(theme.mono_font_size.as_f32(), CODE_SIZE);
-                let same = [
-                    ("primary", theme.primary, c.accent),
-                    ("primary foreground", theme.primary_foreground, c.ground),
-                    ("background", theme.background, c.ground),
-                    ("foreground", theme.foreground, c.text),
-                    ("muted_foreground", theme.muted_foreground, c.muted),
-                    ("border", theme.border, c.line),
-                    ("input", theme.input, c.edge),
-                    ("sidebar", theme.sidebar, c.panel),
-                    ("status_bar", theme.status_bar, c.panel),
-                    ("red", theme.red, c.red),
-                    ("green", theme.green, c.green),
-                ];
-                for (what, of_theme, of_window) in same {
-                    let (a, b) = (of_theme.to_rgb(), of_window.to_rgb());
-                    assert_eq!(u32::from(a), u32::from(b), "{mode:?}: {what}");
-                }
-            });
+        for native in [false, true, false] {
+            cx.update(|cx| set_native(native, cx));
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                cx.update(|cx| {
+                    Theme::change(mode, None, cx);
+                    let (c, theme) = (colors(cx), cx.theme());
+                    assert_eq!(theme.font_size.as_f32(), TEXT_SIZE);
+                    assert_eq!(theme.mono_font_size.as_f32(), CODE_SIZE);
+                    let same = [
+                        ("primary", theme.primary, c.accent),
+                        ("primary foreground", theme.primary_foreground, c.ground),
+                        ("background", theme.background, c.ground),
+                        ("foreground", theme.foreground, c.text),
+                        ("muted_foreground", theme.muted_foreground, c.muted),
+                        ("border", theme.border, c.line),
+                        ("input", theme.input, c.edge),
+                        ("sidebar", theme.sidebar, c.panel),
+                        ("status_bar", theme.status_bar, c.panel),
+                        ("red", theme.red, c.red),
+                        ("green", theme.green, c.green),
+                    ];
+                    for (what, of_theme, of_window) in same {
+                        let (a, b) = (of_theme.to_rgb(), of_window.to_rgb());
+                        assert_eq!(u32::from(a), u32::from(b), "{mode:?}: {what}");
+                    }
+                });
+            }
         }
     }
 }

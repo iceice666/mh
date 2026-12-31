@@ -16,6 +16,7 @@ gui = [
     "dep:ui-auth",
     "dep:ui-chat",
     "dep:ui-files",
+    "dep:ui-inbox",
     "dep:ui-native-api",
     "dep:ui-review",
     "dep:ui-sessions",
@@ -72,6 +73,7 @@ workspace-git = { path = "../../plugins/workspace-git" }
 ui-auth = { path = "../../plugins/ui-auth", optional = true }
 ui-chat = { path = "../../plugins/ui-chat", optional = true }
 ui-files = { path = "../../plugins/ui-files", optional = true }
+ui-inbox = { path = "../../plugins/ui-inbox", optional = true }
 ui-native-api = { workspace = true, optional = true }
 ui-review = { path = "../../plugins/ui-review", optional = true }
 ui-sessions = { path = "../../plugins/ui-sessions", optional = true }
@@ -124,6 +126,10 @@ required-features = ["gui"]
 
 [[test]]
 name = "gui_images"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_inbox"
 required-features = ["gui"]
 
 [[test]]

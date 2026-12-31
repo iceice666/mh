@@ -44,7 +44,15 @@ const SESSION: &str = "shell.session";
 /// How many things for the input a slow conversation can be behind.
 const INSERTS: usize = 64;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default)]
+    pub native: bool,
+}
+
 pub struct UiShellPlugin {
+    native: bool,
     ui: UiThread,
     closed: mpsc::UnboundedSender<()>,
     files: Files,
@@ -61,11 +69,21 @@ impl UiShellPlugin {
         state: &Path,
     ) -> Self {
         Self {
+            native: false,
             notifier: alert::system(&ui),
             ui,
             closed,
             files: Files::new(config, state),
         }
+    }
+
+    /// Share preferences but keep the two window layouts independent.
+    pub fn with_settings(mut self, settings: Settings) -> Self {
+        self.native = settings.native;
+        if self.native {
+            self.files.state.set_file_name("native-window.json");
+        }
+        self
     }
 
     /// Shows the notifications in another way than the system does, for a test.
@@ -77,6 +95,8 @@ impl UiShellPlugin {
 
 /// What the window and the plugins on tokio both use.
 pub(crate) struct Shared {
+    pub native: bool,
+    pub workspace: watch::Sender<String>,
     pub ui: UiThread,
     files: Files,
     state: Mutex<Map<String, Value>>,
@@ -104,6 +124,7 @@ impl Shared {
     /// so that a window without a server and a window for one server keep the same.
     fn placed(&self, key: &str) -> String {
         match self.place.borrow().as_str() {
+            "" if self.native && self.is_remote => format!("{key}@{}", ConnectionName::DEFAULT),
             "" => key.to_string(),
             place => format!("{key}@{place}"),
         }
@@ -210,12 +231,14 @@ impl Plugin for UiShellPlugin {
         // The session of the last time, if the user wants to go on there.
         let last = state.get(SESSION).cloned();
         let last = last.and_then(|id| serde_json::from_value::<SessionId>(id).ok());
-        let last = last.filter(|_| prefs.general.restore_session);
+        let last = last.filter(|_| !self.native && prefs.general.restore_session);
         // Only the client of a server answers.
         let (answer, mut answers) = mpsc::unbounded_channel();
         ctx.emit(LinkWatch { answer }).await;
         let is_remote = answers.try_recv().is_ok();
         let shared = Arc::new(Shared {
+            native: self.native,
+            workspace: watch::Sender::new(if self.native { "inbox" } else { "chat" }.into()),
             ui: ui.clone(),
             files: self.files.clone(),
             state: Mutex::new(state),
@@ -563,6 +586,10 @@ impl UiShell for Host {
 }
 
 impl ViewHost for Host {
+    fn workspace(&self) -> watch::Receiver<String> {
+        self.shared.workspace.subscribe()
+    }
+
     fn add_view(
         &self,
         ctx: &Context,

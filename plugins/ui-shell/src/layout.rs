@@ -91,6 +91,22 @@ pub fn title(slot: Slot) -> &'static str {
 }
 
 impl Layout {
+    /// Keep explicit pane choices, and start with the workspace clear for the inbox.
+    pub fn initial(native: bool, saved: Option<Self>) -> Self {
+        let mut layout = saved.unwrap_or_else(|| {
+            let mut layout = Self::default();
+            if native {
+                layout.right.open = false;
+            }
+            layout
+        });
+        // The session is restored separately. The workspace follows that session.
+        if native {
+            layout.tabs.remove(name(Slot::WorkspaceTabs));
+        }
+        layout
+    }
+
     pub fn pane(&self, slot: Slot) -> Option<&Pane> {
         match slot {
             Slot::SidebarLeft => Some(&self.left),
@@ -128,6 +144,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_native_workspace_starts_on_its_own_and_respects_saved_panes() {
+        let mut layout = Layout::initial(true, None);
+        assert!(!layout.right.open);
+        layout.right.open = true;
+        layout.tabs.insert("workspace".into(), "chat".into());
+        layout.tabs.insert("right".into(), "files".into());
+        let saved = Layout::initial(true, Some(layout));
+        assert!(saved.right.open);
+        assert_eq!(saved.tabs["right"], "files");
+        assert!(!saved.tabs.contains_key("workspace"));
+        assert_eq!(Layout::initial(false, None), Layout::default());
+    }
 
     #[test]
     fn a_narrow_window_hides_the_right_side_first() {

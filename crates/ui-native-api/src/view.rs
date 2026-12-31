@@ -5,6 +5,9 @@ use tokio::sync::oneshot;
 /// The places in the window for views. `ui-shell` provides it. The other contracts are
 /// in `contracts/`, but this one has types of gpui.
 pub trait ViewHost: Send + Sync {
+    /// The front workspace view. Re-selecting it also asks it to take focus.
+    fn workspace(&self) -> tokio::sync::watch::Receiver<String>;
+
     /// The view is removed when the scope of `ctx` ends. The scope waits until the view
     /// and everything that it holds are dropped.
     fn add_view(
