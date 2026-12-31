@@ -978,10 +978,14 @@ Fork：
 
 內建的 `desktop` 和 `server` 已加入 `tool-web`。OpenAI Responses 和 Anthropic Messages 可各自開啟原生搜尋。見[設定方式](profiles.md#網頁搜尋)。
 
+## 下一階段提案：增強 agent 執行能力
+
+見[執行計畫](execution.md)。先驗證背景命令的啟動、取消和回收，再做本機工具、使用者控制與遠端支援。接著是 MCP、跨 turn 的子 agent 和長任務的上下文。尚未實作。
+
 ## 之後
 
-這八步之後才考慮：描述式 UI、TUI、WASM 插件、JS binding 的巨集、插件自己宣告的 slot、父 turn 結束後還能繼續對話的子 agent。
+這八步之後才考慮：描述式 UI、TUI、WASM 插件、JS binding 的巨集、插件自己宣告的 slot。
 
 主流有、但[決定先不做](decisions.md#2026-12-30-重新設計-gui-之後)的：內建瀏覽器、排程、分割檢視和多視窗、語音、手機遙控、PR 和 CI 的整合。
 
-對照時看到、還沒排進去的：MCP、`shell` 的 sandbox、agent 留在背景的命令、釘選、把好幾台機器的 session 列在同一個清單、逐個 hunk 的 stage、通用的設定寫回。
+對照時看到、還沒排進去的：釘選、把好幾台機器的 session 列在同一個清單、逐個 hunk 的 stage、通用的設定寫回。
