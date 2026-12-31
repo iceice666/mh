@@ -100,6 +100,8 @@ pub struct Chat {
     error: Option<String>,
     models: Vec<ModelInfo>,
     agents: Vec<AgentInfo>,
+    /// The agent has said which models and agents it has.
+    is_listed: bool,
     machine: Machine,
     /// What a new session starts with.
     choices: Choices,
@@ -309,6 +311,7 @@ impl Chat {
             error: None,
             models: Vec::new(),
             agents: Vec::new(),
+            is_listed: false,
             machine,
             choice: choices.get(),
             choices,
@@ -346,6 +349,8 @@ impl Chat {
         }
         self.place = place;
         self.home = None;
+        // Another server has other ones.
+        (self.models, self.agents, self.is_listed) = (Vec::new(), Vec::new(), false);
         self.choices.load_again();
         self.drafts = drafts(&self.shell);
         let new = self.drafts.remove(&None).unwrap_or_default();
@@ -1211,6 +1216,7 @@ impl Chat {
                 // Without an answer, what is known stays.
                 chat.models = models.unwrap_or(std::mem::take(&mut chat.models));
                 chat.agents = agents.unwrap_or(std::mem::take(&mut chat.agents));
+                chat.is_listed = true;
                 cx.notify();
             });
         });
@@ -1314,6 +1320,15 @@ impl Chat {
         }
     }
 
+    /// A menu keeps the items that it opens with. So one with the models or the agents
+    /// waits until the agent has said what they are.
+    fn when_listed(&self, button: Button, cx: &gpui::App) -> Button {
+        match self.is_listed {
+            true => button,
+            false => button.disabled(true).text_color(colors(cx).faint),
+        }
+    }
+
     /// The agent of the session on the screen, or of the next new one. One that is gone
     /// since the last time cannot start a session.
     fn agent_of_now(&self) -> AgentId {
@@ -1336,7 +1351,7 @@ impl Chat {
             return shown.px(u(7.)).into_any_element();
         }
         let (chat, agents) = (cx.weak_entity(), self.agents.clone());
-        let button = chooser("agent", label, shown, cx);
+        let button = self.when_listed(chooser("agent", label, shown, cx), cx);
         let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
             for agent in &agents {
                 let (chat, id) = (chat.clone(), agent.id.clone());
@@ -1439,6 +1454,7 @@ impl Chat {
             true => chooser("model", label(&current), shown, cx),
             false => chooser_without_arrow("model", label(&current), shown, cx).pr(u(2.)),
         };
+        let button = self.when_listed(button, cx);
         let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
             let item = |model: Option<ModelId>| {
                 let (chat, new, effort) = (chat.clone(), model.clone(), effort.clone());

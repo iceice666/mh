@@ -799,6 +799,46 @@ fn the_model_and_the_mode_of_a_session() {
     test.wait(async move { runtime.shutdown().await });
 }
 
+/// A menu keeps the items that it opens with. So nobody can open the ones with the models
+/// and the agents before the agent has said what they are.
+#[test]
+fn the_menus_wait_for_their_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    *llm.models.lock().unwrap() = vec![contract_agent::ModelInfo {
+        id: "fake/late".parse().unwrap(),
+        context_window: None,
+        efforts: Vec::new(),
+        images: Vec::new(),
+    }];
+    let held = llm.hold_models.clone().try_lock_owned().unwrap();
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.shows("No session yet.");
+    test.screen.shows("Default model");
+    assert!(!test.screen.can_click("Default model"));
+    assert!(!test.screen.can_click("Agent default"));
+    // The mode has nothing to wait for.
+    assert!(test.screen.can_click("Ask before changes"));
+    // The page of the settings has the same menu.
+    test.screen.click("Settings");
+    test.screen.click("Models and accounts");
+    test.screen.shows("Default of the agent");
+    assert!(!test.screen.can_click("Choose the default model"));
+
+    drop(held);
+    test.screen.click("Choose the default model");
+    test.screen.click("fake/late");
+    test.screen.press("escape");
+    test.screen.click("fake/late");
+    test.screen.click("Default model");
+    test.screen.click("Agent default");
+    test.screen.shows("Agent explore");
+    test.wait(async move { runtime.shutdown().await });
+}
+
 /// The agent `explore` can only look.
 #[test]
 fn a_session_with_another_agent() {

@@ -73,6 +73,8 @@ pub struct FakeLlm {
     pub no_default_model: bool,
     /// What `models` returns.
     pub models: Arc<Mutex<Vec<ModelInfo>>>,
+    /// `models` gives no answer while a test holds this.
+    pub hold_models: Arc<tokio::sync::Mutex<()>>,
     /// The keys that were set, the newest last.
     pub keys: Arc<Mutex<Vec<SetKey>>>,
 }
@@ -178,6 +180,7 @@ impl Llm for FakeLlm {
     }
 
     async fn models(&self) -> Vec<ModelInfo> {
+        let _held = self.hold_models.lock().await;
         self.models.lock().unwrap().clone()
     }
 

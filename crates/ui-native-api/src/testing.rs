@@ -293,7 +293,14 @@ impl Screen {
         window.update(|window, cx| control(window, cx, label))
     }
 
-    /// Waits for a button, an input or an item of a menu, and clicks on it.
+    /// Whether there is a button, an input or an item of a menu with this label that
+    /// takes a click now.
+    pub fn can_click(&mut self, label: &str) -> bool {
+        self.place_of(label).is_some()
+    }
+
+    /// Waits for a button, an input or an item of a menu, and clicks on it. One that is
+    /// off does not count: a user has to wait for it too.
     pub fn click(&mut self, label: &str) {
         let mut at = None;
         self.until(label, |screen| {
@@ -403,7 +410,8 @@ fn control(window: &mut Window, cx: &mut App, label: &str) -> Option<Point<Pixel
     let is_it = |element: &ElementSnapshot| {
         let role = element.role();
         let is_control = role.is_some_and(|role| controls.contains(&role));
-        is_control && element.label() == Some(label) && element.visible()
+        let is_off = element.disabled() == Some(true);
+        is_control && !is_off && element.label() == Some(label) && element.visible()
     };
     let found = snapshots(window).into_iter().find(is_it);
     found.map(|element| element.bounds().center())

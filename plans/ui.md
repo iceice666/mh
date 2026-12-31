@@ -403,6 +403,7 @@ pub struct Alert {
 - 打 `/` 列出 Command，跟 `secondary-shift-p` 是同一份清單。
 - 輸入框底下有一排：agent 定義、模型和推理強度、[模式](agent.md#模式和記住的規則)、context 用了多少、Stop 或 Send。Agent 定義只有新的 session 可以改。
 - 模型選單可以搜尋，照 provider 分組，最近用過的排在最上面。設定頁可以隱藏用不到的模型。不能調強度的模型不顯示強度。
+- 選單的內容在打開的那一刻就定了。所以 agent 定義和模型的選單，要等 agent 說過它有哪些之後才能按，設定頁上的那一個也一樣。
 - 新的 session 是一個置中的大輸入框，底下選目錄，選法跟[第一版](#第一版的-ui-插件)一樣。步驟 7 加上機器、分支和「開一個新的 worktree」。Agent 在同一個 process 時，機器只是寫著 This Mac；連到 server 時可以從那裡切到另一台，跟側欄底下的那一個一樣。
 - 步驟 7：打 `@` 列出[名稱相符的檔案](workspace.md#workspaceservice)，選了之後在文字裡留下路徑。
 - 步驟 8：可以貼上或拖進[圖片](agent.md#圖片)。模型不收圖片時，送出之前就說明。
@@ -442,7 +443,7 @@ GUI 用 gpui，從 crates.io 上的 0.3.0 開始。
 
 ## 測試
 
-`ui-native-api` 的 `test-support` feature 提供 `Screen`：一個沒有顯示伺服器的 gpui app，跑在測試的執行緒上。測試從無障礙樹讀畫面上的文字，用按鍵和按鈕的位置操作。所以每個有意義的元素都要有無障礙標籤，沒有標籤的東西測試看不到，螢幕報讀器也看不到。
+`ui-native-api` 的 `test-support` feature 提供 `Screen`：一個沒有顯示伺服器的 gpui app，跑在測試的執行緒上。測試從無障礙樹讀畫面上的文字，用按鍵和按鈕的位置操作。所以每個有意義的元素都要有無障礙標籤，沒有標籤的東西測試看不到，螢幕報讀器也看不到。停用的按鈕不能點，測試跟使用者一樣要等它可以按。
 
 - `crates/mh-cli/tests/gui.rs` 用整個 profile 的插件測完成條件。
 - 無障礙樹看不出排版和顏色。`cargo run -p mh-cli --example screens -- <目錄> [dark]` 把真的視窗畫成圖片，模型照劇本回答，內容跟 [mockup](mockups/README.md) 一樣，讓人拿來對照。改了外觀之後跑一次。

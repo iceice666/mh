@@ -16,7 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, h_flex};
+use gpui_component::{ActiveTheme as _, Disableable as _, h_flex};
 use ui_native_api::look::{
     IconName, button, colors, field, icon, segment, segments, settings, tick, u,
 };
@@ -388,6 +388,8 @@ impl Accounts {
             .px(u(10.))
             .bg(colors(cx).ground)
             .accessibility_label("Choose the default model")
+            // A menu keeps the items that it opens with, so it waits for them.
+            .disabled(self.loaded.is_none() && self.error.is_none())
             .child(shown)
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                 let all = std::iter::once(None).chain(ids.iter().cloned().map(Some));
