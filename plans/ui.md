@@ -185,7 +185,7 @@ Mockup 在 [`mockups/`](mockups/)，每張有一個可以直接用瀏覽器打�
 | `statusbar` | 連線、session 的狀態、模型、context、花費，以及插件的 StatusItem | `ui-status` | 6 |
 | `settings` | 設定頁，見[視窗的設定和狀態](#視窗的設定和狀態) | 好幾個 | 6 |
 
-- `sidebar.left`、`sidebar.right` 和 `panel.bottom` 可以收合，也可以拖邊界改大小。預設是左 264、右 440、底部 280 像素，可以拖到 200 到 640（建議值）。
+- `sidebar.left`、`sidebar.right` 和 `panel.bottom` 可以收合，也可以拖邊界改大小。預設是左 264、右 440、底部 280 像素，可以拖到 200 到 640（建議值）。底部的面板一開始是收合的，因為它的高度是從對話那裡拿的；左右兩邊一開始是打開的。
 - 一個 slot 有好幾個 view 時顯示成分頁，`workspace.tabs`、`sidebar.right` 和 `panel.bottom` 都一樣。沒有 view 的 slot 不佔位置，它的開關也不顯示。
 - 收合的狀態、大小和選中的分頁存在[視窗的狀態](#視窗的設定和狀態)裡。
 - `ui-shell` 替每個可以收合的 slot 註冊一個 Command，預設的快捷鍵是 `secondary-b`（左）、`secondary-alt-b`（右）和 `secondary-j`（底部）。
@@ -248,8 +248,12 @@ fn prefs(&self) -> watch::Receiver<Prefs>;
 /// 改設定並寫回 `window.toml`。設定頁用它，哪個插件的頁都一樣。
 fn set_prefs(&self, prefs: Prefs);
 /// `window.json` 裡 `key` 這一塊。一個插件用一個 key。
+/// 步驟 7：每個 `place` 各有一份。
 fn state(&self, key: &str) -> Option<serde_json::Value>;
 fn set_state(&self, key: &str, value: serde_json::Value);
+/// 步驟 7：視窗現在看的是哪一台機器，見[切換機器](remote.md#切換機器)。變了之後，有記
+/// 東西的插件重讀自己的 state。
+fn place(&self) -> watch::Receiver<String>;
 ```
 
 - `window.toml` 裡不認識的欄位是錯誤，跟 [profile](profiles.md) 一樣。但它讀不了時視窗照常打開，用預設值，並顯示錯在哪一行，因為這個檔案是設定頁寫的。

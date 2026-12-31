@@ -21,8 +21,8 @@
 | SIWC 搬憑證 | [要實測的事](llm-auth.md#要實測的事)列的三件事 | `AuthService` 的形狀 | 步驟 2b 一開始 | 三件事都成立，見[結果](#siwc-的結果)；真的換機器還沒測 |
 | 系統通知 | 沒有打包成 app 的 binary 在 macOS 上發得出通知嗎？Linux 上沒有通知服務時會怎樣？點了通知能把視窗帶到前面嗎？ | `UiShell::alert`，見[系統通知](ui.md#系統通知) | 步驟 6 之前 | 前兩個問題有答案，見[結果](#系統通知的結果)；點通知還沒有人實際點過 |
 | 推理的強度和摘要 | 三種協定各用什麼參數設強度？摘要在串流裡是哪些事件？方案額度收不收這些參數？清單說不能中途改強度的模型，改了會怎樣？ | `LlmRequest` 和 `LlmEvent`，見[推理的強度和顯示](llm-auth.md#推理的強度和顯示) | 步驟 6 之前 | 透過 OpenCode Go 做完了，見[結果](#推理的強度和摘要的結果)；方案額度這次沒有重測 |
-| 終端機的元件 | `alacritty_terminal` 解析、gpui 畫，全螢幕的程式畫得對嗎？大量輸出時 frame time 多少？輸入法和滑鼠能用嗎？ | `ui-terminal` 和 `TerminalService` 的串流，見 [TerminalService](workspace.md#terminalservice) | 步驟 7 之前 | 還沒做 |
-| 影子 git 目錄的快照 | 大的 repo 第一次要多久，之後每次要多久？`.gitignore` 和全域的排除規則有沒有照做？使用者的 `.git` 和 index 真的沒被動到嗎？不是 repo 的目錄能用嗎？ | 「上一個 turn」的 diff 和步驟 8 的還原，見[快照](workspace.md#快照) | 步驟 7 之前 | 還沒做 |
+| 終端機的元件 | `alacritty_terminal` 解析、gpui 畫，全螢幕的程式畫得對嗎？大量輸出時 frame time 多少？輸入法和滑鼠能用嗎？ | `ui-terminal` 和 `TerminalService` 的串流，見 [TerminalService](workspace.md#terminalservice) | 步驟 7 之前 | 做完了，見[結果](#終端機的元件的結果)；輸入法沒有測，只在 macOS 上做過 |
+| 影子 git 目錄的快照 | 大的 repo 第一次要多久，之後每次要多久？`.gitignore` 和全域的排除規則有沒有照做？使用者的 `.git` 和 index 真的沒被動到嗎？不是 repo 的目錄能用嗎？ | 「上一個 turn」的 diff 和步驟 8 的還原，見[快照](workspace.md#快照) | 步驟 7 之前 | 做完了，見[結果](#影子-git-目錄的快照的結果)；只在 macOS 上量過 |
 | 圖片輸入 | 三種協定各怎麼送圖片？經過 gateway 轉換的模型收得到嗎？方案額度收嗎？ | `UserInput` 和 `Message` 的形狀，見[圖片](agent.md#圖片) | 步驟 8 之前 | 還沒做 |
 
 ### gpui 加 tokio 的結果
@@ -408,6 +408,70 @@ rquickjs 自己的 `AsyncRuntime` 也試過，它讓 future 和 Promise 互轉�
 
 寫進了[系統通知](ui.md#系統通知)。
 
+### 影子 git 目錄的快照的結果
+
+2026-12-31 做，程式是 `probes/git-snapshot`，git 2.54.0，macOS 的 APFS。快照是 `git --git-dir=<影子> --work-tree=<目錄> add --all` 再 `write-tree`。實驗自己造一個 repo：每個檔案約 1 KB，另外有被各種規則排除的檔案、一筆 staged 的修改和一個 stash。
+
+| 問題 | 結果 |
+| --- | --- |
+| 第一次要多久 | 50,000 個檔案 16.4 秒，影子目錄 208 MB：每個檔案變成一個鬆散的物件，時間花在建檔案 |
+| 讓第一次變快 | 影子目錄設 `core.bigFileThreshold = 1`，新的內容全部寫進一個 pack：4.1 秒，19 MB。讓影子借用使用者 repo 的物件（`alternates`）是 3.2 秒，但使用者的 `git gc` 之後快照可能缺物件，所以不用 |
+| 之後每次要多久 | 沒有變動時 0.11 秒；改了 13 個檔案 0.12 秒。兩個 tree 的 diff 約 10 毫秒，讀出一個舊檔案約 6 毫秒 |
+| 真的 repo | mh 自己，298 個檔案：第一次 0.11 秒，之後 15 毫秒 |
+| 不是 repo 的大目錄 | cargo 的原始碼目錄，約 119,000 個檔案、2.9 GB：第一次 40 秒，之後每次 0.55 秒，影子目錄 420 MB |
+| `.gitignore` | 照做，目錄和樣式都是 |
+| 全域的排除規則 | 照做：`core.excludesFile` 來自使用者的設定，影子目錄也讀得到 |
+| 使用者 repo 自己的 `.git/info/exclude` | 不會照做，因為它跟著 git 目錄走。每次快照之前把它抄到影子目錄的 `info/exclude` 就照做了 |
+| 使用者的 `.git` 有沒有被動到 | 沒有。快照前後 index 的內容和修改時間、每個 ref、stash、物件的數量和 `.git` 裡的檔案清單都一樣；staged 的修改還在 |
+| 只在 index 或 stash 裡的東西 | 快照記的是工作目錄：staged 的新檔案在裡面，只在 stash 裡的不在 |
+| 不是 repo 的目錄 | 能用，目錄裡的 `.gitignore` 也照做，沒有多出 `.git` |
+| 目錄裡面另一個 repo | 只記成一個指到它的 commit 的項目，裡面的檔案不在快照裡。那個 repo 裡沒提交的修改就看不到 |
+| 大檔案 | 11 MB 的檔案照樣進了快照。git 沒有照大小略過的設定，要自己擋 |
+
+- 設了 `core.bigFileThreshold = 1` 之後，git 把每個檔案都當成 binary，diff 沒有內容。所以它只寫在影子目錄的設定裡給 `add` 用，讀 diff 的命令要用 `-c core.bigFileThreshold=512m` 蓋過去。
+- 使用者的 repo 在 commit 之後會在背景跑 `git gc --auto`，它跟快照沒有關係，但實驗一開始因此誤以為 `.git` 被動到了。測試要先把那個 repo 的 `gc.auto` 關掉。
+- 沒有在 Linux 上量。沒有試過 submodule、LFS、sparse checkout，也沒有試過檔案在快照途中被改。
+
+寫進了[快照](workspace.md#快照)。
+
+### 終端機的元件的結果
+
+2026-12-31 做，程式是 `probes/gpui-terminal`，用 `alacritty_terminal` 0.26.0 和 `portable-pty` 0.9.0。程式在真的 PTY 裡開 `/bin/sh`，gpui 不開視窗，畫進 texture 再存成圖片。格子是 110 欄 34 行，在 macOS 上用 release build。
+
+| 問題 | 結果 |
+| --- | --- |
+| 全螢幕的程式畫得對嗎 | 對。vim（語法上色、行號、左右分割）、`less` 和 `top` 的圖片都看過，文字、顏色和游標的位置正確 |
+| 顏色和樣式 | 16 色、256 色、true color、粗體、斜體、底線、反白、變暗都對 |
+| 寬的字元 | 中日韓的字和 emoji 各佔兩格，後面的字沒有跑掉。做法是寬的字元自己一段，畫在格子的位置上；跟窄的字合在一段裡畫的話，後備字型的寬度會把後面推歪 |
+| 組合字元 | `e` 加重音符號畫成一格 |
+| 畫格線的字元 | 橫的接得上，直的有縫，因為行高 18 比字高 14 大。要接起來得自己畫這些字元 |
+| 改大小 | PTY 和 `Term` 一起改，vim 重畫之後正確 |
+| 程式結束後原本的畫面回來嗎 | 回來。vim 結束後，之前 `ls` 的輸出還在 |
+| 解析的速度 | 39 MB 帶顏色的輸出 0.16 秒，每秒 238 MB |
+| 大量輸出時的 frame time | 每格送進 64 KB：中位數 4.6 毫秒，第 95 百分位 6.3 毫秒。最壞的情況是每一格顏色都不同，3,740 段文字：第 95 百分位 8.5 毫秒。門檻是 16 毫秒，包含 GPU 畫完並讀回圖片的時間 |
+| 滑鼠 | 程式要求回報點擊之後，`Term` 的模式看得出來；把點擊照 SGR 的格式寫進 PTY，程式收到了。從滑鼠的位置算出是哪一格，這次沒有做 |
+| 輸入法 | 沒有測。這需要一個人在真的視窗裡打字 |
+
+[`TerminalService`](workspace.md#terminalservice) 的快照也試了：把 `Term` 的格子寫成一串位元組，餵給另一個新的 `Term`，再比對每一格的字元、顏色和旗標，以及游標和模式。
+
+| 情況 | 結果 |
+| --- | --- |
+| 一般的畫面 | 一樣。1 KB，43 微秒 |
+| vim、`less`、`top` 開著的時候 | 一樣。3 到 9 KB，0.1 到 0.2 毫秒 |
+| 快照之後繼續收輸出 | 晚連上的那個 `Term` 收到快照、再收到跟第一個一樣的位元組：多按幾個鍵、改大小、程式結束之後，兩邊的畫面、回捲和模式都一樣 |
+| 捲走的 3,000 行 | 一樣。18 KB，0.6 毫秒 |
+| 回捲滿 10,000 行 | 1.0 MB，15 毫秒，放得進一則訊息 |
+| 拿快照會不會改到原本的 `Term` | 不會，前後比對過 |
+
+- 程式在另一個畫面（alternate screen）時，原本的畫面也要進快照，不然程式結束後晚連上的那一邊是空的。`Term` 不給另一個畫面的內容，所以先複製現在的格子、換到原本的畫面寫出來、換回去、再把格子放回去；換回去的那一下會把它清掉。
+- 快照要跟格子的大小一起送。新的 `Term` 大小不同的話，行會在別的地方折。
+- 程式會問終端機問題，例如游標在哪裡，`Term` 用事件把答案交出來。只有 agent 那一端的 `Term` 可以回答；視窗這一端的也回答的話，程式每個答案收到兩次。
+- 快照帶不走的狀態：捲動的範圍、tab 的位置、字元集和 kitty 的鍵盤模式，`Term` 沒有給讀它們的方法。全螢幕的程式通常每次重畫都自己設，這次試的三個都沒有出問題。
+- `portable-pty` 在 macOS 上能用：開 shell、讀寫、改大小都正常。
+- 沒有在 Linux 上做。沒有試過選取、捲動回捲、超連結和 OSC 52 的剪貼簿。
+
+寫進了 [TerminalService](workspace.md#terminalservice)。
+
 ## 1. Runtime 核心
 
 `mh-core` 的 primitive、生命週期、事件和 `Runtime`，加上 CI 的依賴檢查和釘住的 Rust 版本。
@@ -632,23 +696,55 @@ Review、Files 和終端機三塊面板，以及它們需要的兩個可遠端 c
 
 規格：[workspace.md](workspace.md)、[remote.md](remote.md)、[ui.md](ui.md)
 
-開工先做[終端機的元件、影子 git 目錄的快照](#開工前的實驗)兩個實驗，再照 [contracts.md](contracts.md#rpc-的巨集) 的規則寫 `#[service(remote)]`。
+開工先做[終端機的元件、影子 git 目錄的快照](#開工前的實驗)兩個實驗，再照 [contracts.md](contracts.md#rpc-的巨集) 的規則寫 RPC 的巨集。
 
 範圍：`contracts/workspace`、`contracts/terminal`、`contracts/remote`、`contracts/session`、`contracts/agent`、`crates/fs-confine`、`tool-fs`、`agent-default`、`workspace-git`、`terminal-pty`、`rpc-server`、`rpc-client`、`ui-review`、`ui-files`、`ui-terminal`、`ui-chat`、`ui-sessions`、`ui-status`。
 
 完成條件：
 
-- [ ] Review 面板列出未提交的修改和整個分支的修改，內容跟 `git diff` 一致。工作目錄不是 git repo 時顯示說明，不出錯。
-- [ ] 「上一個 turn」的範圍包含 `shell` 改的檔案。記快照之後，使用者的 `.git` 裡沒有多出 ref、物件，index 也沒有變。
-- [ ] 還原一個檔案和還原一段 hunk 之後，內容跟修改之前一致。Commit 只包含選的檔案。
-- [ ] Review 裡的行內留言跟下一則訊息一起送出，模型收到檔案、行號和留言。
-- [ ] Files 面板能瀏覽目錄和讀檔。`cwd` 以外的路徑、經過 symlink 離開 `cwd` 的路徑和 mh 自己的目錄被拒絕，跟 `tool-fs` 用的是同一套檢查。
-- [ ] 在輸入框打 `@` 列出名稱相符的檔案，照 `.gitignore` 略過。
-- [ ] 新 session 選了新的 worktree 時，agent 開出一個 worktree 和新的分支，session 在那裡跑，清單把它歸在原本的 repo 底下。
-- [ ] 終端機在 `desktop` 和 `remote` 都能用：打字、改大小、跑全螢幕的程式。斷線重連後畫面接得上，shell 沒有被關掉。
-- [ ] Server 沒有匯出 `workspace.service` 或 `terminal.service` 時，對應的面板顯示說明，其他功能照常。
-- [ ] 在 `remote` 的視窗切到另一台 server：清單換成那一台的，原本那一台上的 turn 繼續跑；切回來時對話沒有缺少也沒有重複。
-- [ ] Mac 上的 client 對 Linux 上的 server 用過檔案、Review 和終端機。
+- [x] Review 面板列出未提交的修改和整個分支的修改，內容跟 `git diff` 一致。工作目錄不是 git repo 時顯示說明，不出錯。
+- [x] 「上一個 turn」的範圍包含 `shell` 改的檔案。記快照之後，使用者的 `.git` 裡沒有多出 ref、物件，index 也沒有變。
+- [x] 還原一個檔案和還原一段 hunk 之後，內容跟修改之前一致。Commit 只包含選的檔案。
+- [x] Review 裡的行內留言跟下一則訊息一起送出，模型收到檔案、行號和留言。
+- [x] Files 面板能瀏覽目錄和讀檔。`cwd` 以外的路徑、經過 symlink 離開 `cwd` 的路徑和 mh 自己的目錄被拒絕，跟 `tool-fs` 用的是同一套檢查。
+- [x] 在輸入框打 `@` 列出名稱相符的檔案，照 `.gitignore` 略過。
+- [x] 新 session 選了新的 worktree 時，agent 開出一個 worktree 和新的分支，session 在那裡跑，清單把它歸在原本的 repo 底下。
+- [x] 終端機在 `desktop` 和 `remote` 都能用：打字、改大小、跑全螢幕的程式。斷線重連後畫面接得上，shell 沒有被關掉。
+- [x] Server 沒有匯出 `workspace.service` 或 `terminal.service` 時，對應的面板顯示說明，其他功能照常。
+- [x] 在 `remote` 的視窗切到另一台 server：清單換成那一台的，原本那一台上的 turn 繼續跑；切回來時對話沒有缺少也沒有重複。
+- [x] Mac 上的 client 對 Linux 上的 server 用過檔案、Review 和終端機。
+
+2026-12-31 的結果：
+
+- 每一項都由測試檢查，用的是真的插件、真的 `git`、真的 shell 和假的模型。
+  - Agent 這一端：`crates/mh-cli/tests/workspace.rs`（檔案、三種範圍、還原、commit、worktree、`watch`，以及記快照前後使用者的 `.git` 逐檔比對）和 `plugins/terminal-pty/tests/shell.rs`。
+  - 經過 RPC：`tests/remote_files.rs`，連線可以切斷。終端機斷線時打的字不會補送，重連後收到一份新的快照，shell 是同一個；斷線期間被關掉的終端機，訂閱會結束。
+  - 視窗：`tests/gui_review.rs`、`gui_files.rs`、`gui_terminal.rs` 和 `gui_servers.rs`，一樣是沒有顯示伺服器的 gpui app。Review 的檔案和增減行數跟 `git diff --numstat` 比對過；行內留言送出後，檢查的是模型收到的請求裡有 `a.txt:2-2: …`。
+  - 切換機器：`tests/remote.rs` 的 `a_switch_to_another_server` 檢查事件的順序和對話的完整，`gui_servers.rs` 檢查視窗：清單換掉、原本那一台的 turn 跑完、切回來對話只有一份、沒送出的草稿還在。
+- 最後一項是這樣做的：在這台 Mac 的 OrbStack 裡用 `rust:1.100` 的容器（Linux，aarch64）編出不含視窗的 `mh`，跑內建的 `server`，把埠轉到本機。Mac 這一端跑兩個平常不跑的測試：`remote_files.rs` 的 `a_server_on_another_machine`（`rpc-client` 直接用三個 Service）和 `gui_servers.rs` 的 `a_window_for_a_server_on_another_machine`（視窗讀檔、開終端機、在 Review 還原）。終端機裡的 `uname -s` 回答 `Linux`。兩個測試的註解寫了怎麼再跑一次。這是程式操作視窗，沒有人坐在視窗前面用過，也沒有試過 x86 的 Linux 或真的另一台機器。
+- 順便在同一個容器裡跑了 Linux 上的測試，這是之前幾步一直沒做的：`mh-cli` 不含視窗的測試全部通過（包含 `workspace.rs`、`remote.rs`、`remote_files.rs`），`terminal-pty`、`workspace-git`、`fs-confine` 和三個 RPC 的 crate 也是。有兩件事只跟容器有關：用 root 跑時 `/bin/sh` 的提示字元是 `#`，等 `$` 的終端機測試要換成一般使用者才會過；容器沒有 init 時 `a_daemon` 會卡住，因為沒有人回收結束的行程，加 `--init` 就過。沒有在 Linux 上跑視窗的測試，也沒有跑整份 `ci/check.sh`。
+- 打開 gpui-component 的 `syntect` 之後重量了 frame time：5,005 列時，回覆逐字進來第 95 百分位 6.54 毫秒，一次捲一列 5.58 毫秒，門檻 16 毫秒。
+- 把視窗畫成圖片看過：`cargo run -p mh-cli --example screens -- target/screens` 多了 Review、Files 和 Worktrees 那一頁，底部有一個真的終端機。三欄的版面、檔案的增減行數、turn 結尾的「1 file changed」、終端機的字和程式碼的上色都是對的。Diff 打開的樣子、Connections 那一頁和新 session 的 worktree 選項沒有畫成圖片看過。
+- 測試找到四個會傷到使用者的問題，都修了：
+  - Session 清單的快照沒有開始的記號。斷線期間被刪掉的 session 如果在上一份快照之後變動過，重連後會一直留在清單上；切換機器時整份舊清單都會留著。現在重新訂閱的那一方補上 `Removed`，見 [remote.md](remote.md#切換機器)。
+  - 工作目錄不是 repo、mh 自己的目錄又在它底下時（例如 session 開在家目錄），快照會把 session 的資料庫和快照自己都記進去。現在快照略過 mh 的目錄。
+  - 核准請求如果在視窗訂閱之前就發出，卡片拿不到按鍵，Enter 沒有反應。打開一個正在等核准的 session 也一樣。現在歷史讀完時，還在等的那張卡片會拿到按鍵。
+  - 底部面板原本預設打開，加了終端機之後對話只剩一半高。現在預設收合。
+- 跟規格不一樣的地方：
+  - RPC 的巨集是宣告式的 `remote_service!`，不是 `#[service(remote)]`，見 [contracts.md](contracts.md#rpc-的巨集)。
+  - `Scope` 多了 `LastTurn`；`TermItem` 多了 `Resized`，`Snapshot` 帶著大小；`UiShell` 多了 `place`；`LinkChanged` 拆成連線名稱和 `LinkState`；`Connections` 的錯誤是 `ConnectionsError`。
+  - `ui-chat` 現在 `require` `WorkspaceService`，因為 `@`、worktree 和 turn 結尾的檔案數都要問它。三份內建的 profile 都有人提供；自己的 profile 拿掉 `workspace-git` 的話，`ui-chat` 會停在 Pending。
+  - 新 session 還沒有 session id，所以它的輸入框打 `@` 沒有清單。清單只能用滑鼠選，還不能用鍵盤。
+  - Turn 結尾的檔案數只問兩種 turn：打開 session 時的最後一個，和看著的時候結束的。更早的 turn 沒有。
+  - 被刪掉的 session 的快照在下次啟動時才清掉，不是刪除的當下。
+  - 每次開視窗都從 `default` 那一台開始。
+  - Review 的留言送出後直接接在輸入框的文字後面，跟[步驟 6](#6-視窗和對話) 的 `insert` 一樣還不是小卡片。Commit 的檔案是用每一列的按鈕勾選。
+  - 回覆裡的程式碼有上色，圖片上看到了。Files 的內容和 diff 用同一個上色器，但沒有畫成圖片看過；終端機的 16 個 ANSI 顏色是固定的 xterm 色，淺色主題下白色的字看不清楚；方框字元的直線有縫，跟[實驗](#終端機的元件的結果)看到的一樣。
+- 還沒解決、要決定的事：
+  - 不是 macOS 時 `secondary` 是 Ctrl。`ui-shell` 在任何元件之前攔下自己的快捷鍵，所以終端機有焦點時 Ctrl-N、Ctrl-B、Ctrl-K 和 Ctrl-J 到不了 shell，Ctrl-J 還會把面板收起來。這台是 Mac，沒有遇到。
+  - 工作目錄超過 50,000 個檔案時沒有快照，但每個 turn 還是會先數一次檔案。很大的目錄會讓第一個有副作用的呼叫等這一次。
+  - 視窗內的通知蓋在右側欄的上面，錯誤的那一種不會自己消失。
+- IME、滑鼠滾輪和真的螢幕上的終端機都沒有人試過。
 
 ## 8. Agent 的能力
 

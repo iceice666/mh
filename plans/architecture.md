@@ -55,6 +55,7 @@ mh/
 │   ├── llm-testkit/             # 協定插件的測試用的假 server
 │   ├── data-lock/               # 資料目錄的檔案鎖；session-sqlite 和 auth-siwc 共用
 │   ├── fs-confine/              # 步驟 7：路徑的限制，從 tool-fs 搬出來；workspace-git 也用
+│   ├── term-screen/             # 步驟 7：終端機的畫面，包著 alacritty_terminal；terminal-pty 和 ui-terminal 共用
 │   ├── js-engine/               # 一條執行緒上的 QuickJS 和它的上限；js-host 和 ptc-quickjs 共用
 │   ├── rpc-protocol/            # rpc-server 和 rpc-client 共用的訊息、方法和 token 檔案
 │   ├── siwc/                    # Sign in with ChatGPT 的登入流程；是函式庫，不是插件

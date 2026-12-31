@@ -24,6 +24,8 @@ plugins = [
     "ptc-quickjs",
     "agent-default",
     "approval-default",
+    "workspace-git", # 步驟 7
+    "terminal-pty",  # 步驟 7
     "contrib-core",
     "host-admin",
     "js-host",
@@ -32,6 +34,9 @@ plugins = [
     "ui-sessions",
     "ui-status",
     "ui-auth",
+    "ui-review",   # 步驟 7
+    "ui-files",    # 步驟 7
+    "ui-terminal", # 步驟 7
 ]
 
 [plugin.llm-core]
@@ -50,7 +55,10 @@ await_timeout_ms = 30000 # 等一個 Promise
 ```toml
 # profiles/remote.toml
 [profile]
-plugins = ["rpc-client", "ui-shell", "ui-chat", "ui-sessions", "ui-status", "ui-auth"]
+plugins = [
+    "rpc-client", "ui-shell", "ui-chat", "ui-sessions", "ui-status", "ui-auth",
+    "ui-review", "ui-files", "ui-terminal", # 步驟 7
+]
 
 [plugin.rpc-client]
 url = "ws://127.0.0.1:7400" # 經過 SSH tunnel 連到 server
@@ -100,11 +108,11 @@ allow_remote_credential_import = false
 - 設定型別的每個 struct 都要寫 `#[serde(deny_unknown_fields)]`，而且不用 `#[serde(flatten)]`，不然不認識的欄位會被默默接受。`mh-profile` 提供一個測試來檢查這件事，有設定的插件都要跑。
 - `export` 用的是 [Service 的名稱](contracts.md#service-的名稱)。
 
-上面的埠號和數值是示意，還沒定。內建的 profile 只列已經做好的插件，所以上面沒有[步驟 6 到 8 的插件](#步驟-6-到-8-加的插件和檔案)。內建的 `server` 和 `remote` 也不寫 `token_file`，用設定目錄下的 `token`。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
+上面的埠號和數值是示意，還沒定。內建的 profile 只列已經做好的插件，所以上面沒有[步驟 8 的插件](#步驟-6-到-8-加的插件和檔案)。內建的 `server` 和 `remote` 也不寫 `token_file`，用設定目錄下的 `token`。`server` 預設只綁 `127.0.0.1`，所以 `remote` 的範例連的是 tunnel 在本機的那一端；用 Tailscale 直接連時，兩邊的位址都要改。
 
 ## 步驟 6 到 8 加的插件和檔案
 
-這一節還沒實作。插件做好之後才加進內建的 profile。
+插件做好之後才加進內建的 profile。步驟 7 的已經加進去了，內建的 `server` 也匯出 `workspace.service` 和 `terminal.service`；步驟 8 的還沒實作。
 
 | 插件 | `desktop` | `server` | `remote` | 步驟 |
 | --- | --- | --- | --- | --- |

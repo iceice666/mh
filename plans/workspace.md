@@ -47,6 +47,7 @@ pub enum Scope {
     Branch,            // 這個分支分出來的地方，對現在的工作目錄
     Turn(TurnId),      // 那個 turn 開始之前，對它結束的時候；turn 還在跑就對現在
     SinceTurn(TurnId), // 那個 turn 開始之前，對現在的工作目錄
+    LastTurn,          // 最近一個有改到檔案的 turn 的 `Turn`；Review 的「Last turn」用它
 }
 
 pub enum Revert {
@@ -90,8 +91,11 @@ git：
 - 每個 `cwd` 一個這樣的 git 目錄。Ref 是 `refs/mh/<session>/<turn>/before` 和 `after`。
 - 不是 git repo 的目錄也能用，因為快照不靠使用者的 repo。
 - `.gitignore` 照做：被排除的檔案不進快照，所以 `target/` 這種目錄不會被複製，也不會被還原。Agent 改了被排除的檔案時，Review 看不到。
-- 單一檔案超過 10 MB 就跳過；檔案超過 50,000 個時放棄這次快照，Review 的「Last turn」顯示原因（都是建議值）。不是 repo 的大目錄，例如家目錄，就會這樣。
-- 第一次要讀整個工作目錄，之後只處理變動的檔案。各要多久見[實驗](milestones.md#開工前的實驗)。
+- 單一檔案超過 10 MB 就跳過；檔案超過 50,000 個時放棄這次快照，Review 的「Last turn」顯示原因（都是建議值）。不是 repo 的大目錄，例如家目錄，就會這樣。git 沒有照大小略過的設定，所以 `workspace-git` 先列出檔案、自己看大小，把太大的寫進影子目錄的 `info/exclude`。
+- 第一次要讀整個工作目錄，之後只處理變動的檔案。[實測](milestones.md#影子-git-目錄的快照的結果)：50,000 個小檔案第一次 4 秒，之後每次 0.1 秒；mh 自己的 repo 第一次 0.1 秒。
+- 影子目錄設 `core.bigFileThreshold = 1`，新的內容寫進一個 pack，不然第一次要 16 秒。讀 diff 的命令要把這個設定蓋回去，不然每個檔案都被當成 binary。
+- 使用者 repo 的 `.git/info/exclude` 跟著 git 目錄走，影子目錄讀不到。每次快照之前把它抄過去。
+- 工作目錄裡面另一個 repo 只記成一個指到 commit 的項目，它裡面沒提交的修改看不到。Submodule 也是這樣。
 - 快照在 mh 自己的資料目錄裡，`tool-fs` 碰不到，所以模型改不了它。
 - Session 刪掉時，它的 ref 跟著刪掉。沒有 ref 指到的物件由 `git gc` 清掉，`workspace-git` 啟動時跑一次。
 
@@ -142,8 +146,11 @@ pub trait TerminalService: Send + Sync {
 }
 
 pub enum TermItem {
-    Snapshot(Bytes), // 一串能重畫出目前畫面和回捲內容的位元組
+    /// 一串能重畫出目前畫面和回捲內容的位元組，以及它是照什麼大小寫的。
+    Snapshot { size: TermSize, data: Bytes },
     Output(Bytes),
+    /// 另一個 client 改了大小。
+    Resized(TermSize),
     Exited(Option<i32>),
 }
 ```
@@ -152,10 +159,13 @@ pub enum TermItem {
 - 它等於給連得上的人一個 shell。能連上的人本來就能叫 agent 跑命令再自己核准，所以權限沒有變多；但 `terminal.service` 要明確寫在[匯出清單](remote.md#兩個插件)裡才有。
 - 終端機屬於 agent 那一端的 process，不屬於連線。斷線或關掉視窗之後它還在，重連後用 `list` 找回來。mh 結束時全部關掉。同時最多 16 個（建議值）。
 - 輸出沒有 `seq`。每次訂閱先送一份快照，跟 [`UiFeed`](remote.md#訊息格式) 一樣。`terminal-pty` 自己留著終端機的狀態來產生快照，回捲留 10,000 行（建議值）。
+- 快照帶著格子的大小，因為同一串位元組在別的大小下會折在別的地方。Client 先把自己的格子改成那個大小再餵進去。[實測](milestones.md#終端機的元件的結果)：回捲全滿時快照是 1 MB，產生要 15 毫秒。
+- 程式問終端機的問題由 `terminal-pty` 這一端回答。視窗那一端解析同一串輸出時也會得到答案，要丟掉，不然程式收到兩次。
+- 捲動的範圍、tab 的位置和字元集進不了快照。
 - Client 太慢、送出佇列滿了時，中間的輸出丟掉，改送一份新的快照。
 - `Bytes` 在 JSON 裡是 base64。
 - 兩個 client 可以訂閱同一個終端機，都看得到輸出，也都能打字。大小以最後一次 `resize` 為準。
-- PTY 用 `portable-pty`，終端機的狀態用 `alacritty_terminal`（都是建議）。Windows 跟[其他地方](profiles.md#檔案位置)一樣不支援。
+- PTY 用 `portable-pty`，終端機的狀態用 `alacritty_terminal`，兩個都[試過](milestones.md#終端機的元件的結果)了。Windows 跟[其他地方](profiles.md#檔案位置)一樣不支援。
 
 ## 三個 UI 插件
 
@@ -178,7 +188,7 @@ pub enum TermItem {
 `ui-terminal`，在 `panel.bottom`：
 
 - 一個終端機一個分頁。新的終端機開在正在看的 session 的 `cwd`。
-- 用 `alacritty_terminal` 解析輸出，自己用 gpui 畫。這樣行不行見[實驗](milestones.md#開工前的實驗)。
+- 用 `alacritty_terminal` 解析輸出，自己用 gpui 畫，[實驗](milestones.md#終端機的元件的結果)說這樣行。寬的字元要自己一段、畫在格子的位置上。
 - 選取的文字可以用 `insert` 送進輸入框。
 - Shell 結束後分頁留著，顯示結束的狀態。
 - Server 沒有匯出 `terminal.service` 時，面板顯示說明。`ui-review` 和 `ui-files` 遇到沒有 `workspace.service` 也一樣。

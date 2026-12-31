@@ -358,7 +358,7 @@ LLM：
 | 終端機的串流 | 輸出沒有 `seq`；重新訂閱時先送一份畫面的快照 | 建議 |
 | 終端機的元件 | `alacritty_terminal` 解析，自己用 gpui 畫；PTY 用 `portable-pty` | 建議 |
 | 切換機器 | `rpc-client` 用 `remote.connections` 事件交出 local 的 `Connections`；清單存在 client。`desktop` 的 agent 在同一個 process，沒有切換 | 建議 |
-| RPC 的巨集 | 第四個可遠端的 contract 出現了，照[原本的規則](contracts.md#rpc-的巨集)寫 `#[service(remote)]` | 建議 |
+| RPC 的巨集 | 第四個可遠端的 contract 出現了。寫成 `rpc-protocol` 裡的宣告式巨集 `remote_service!`，不是 proc macro，見 [contracts.md](contracts.md#rpc-的巨集) | 做了，跟原本的建議不同 |
 | 內建的 `server` 匯出什麼 | 兩個新的都列。能連上的人本來就能叫 agent 跑命令再自己核准，所以終端機沒有多給權限 | 建議 |
 
 步驟 8，agent 的能力：
@@ -406,7 +406,6 @@ LLM：
 
 步驟 6 到 8 還沒有答案的事：
 
-- `#[service(remote)]` 產生的程式放在哪個 crate。Contract 在 `crates/` 底下只能依賴 `mh-core`，而 stub 和 dispatcher 要用 `rpc-protocol` 的型別。
 - 模型清單的 `capabilities.effort_updates` 是 `false` 時，對話中途改強度會怎樣。
 - 直接連 OpenAI 和 Anthropic 時，推理強度的等級和價格從哪裡來。兩個 gateway 的清單有，這兩家沒有清單可讀。
 - `Full` 模式下 `shell` 不再詢問，而它的環境變數裡可能有 API key。上面「`shell` 的環境變數」那一列還是未定。

@@ -46,7 +46,15 @@ Rust 插件之間不用這個名稱。Manifest 用的是從 trait 型別來的 [
 
 第一版不寫 proc macro。可遠端的 contract 有三個，其中 `AuthService` 和 `UiFeed` 很小，所以 client stub 和 server dispatcher 先手寫。等第四個可遠端的 contract 出現，再把重複的部分抽成 `#[service(remote)]`。巨集的形狀可以參考 remoc 的 `#[rtc::remote]`。
 
-步驟 7 的 [`WorkspaceService`](workspace.md#workspaceservice) 就是第四個。所以步驟 7 開工先寫這個巨集，用它寫兩個新的 contract，原本手寫的三個之後再換過去。產生的程式放在哪個 crate 還沒定，見[未決問題](decisions.md#未決問題)。
+步驟 7 的 [`WorkspaceService`](workspace.md#workspaceservice) 就是第四個。所以步驟 7 寫了這個巨集，用它寫兩個新的 contract，原本手寫的三個之後再換過去。
+
+寫出來的跟原本想的不一樣，是一個宣告式的巨集 `remote_service!`，不是 proc macro：
+
+- 它在 `crates/rpc-protocol`。Contract 的 crate 只能依賴 `mh-core`，而 stub 和 dispatcher 要用 `rpc-protocol` 的型別，所以產生的程式只能放在這裡。「放在哪個 crate」這個未決問題就這樣定了。
+- 用法是在 `rpc-protocol` 裡把方法列一次：`call "名稱" 參數的型別 => 方法(參數) -> 回傳值;`，沒有 `seq` 的訂閱寫 `stream`。它產生每個方法的參數 struct、`Method` 的實作、server 用的 `serve(&dyn Trait, method, params)`，以及 `impl Trait for Remote<C: Caller>`。
+- 方法的清單因此寫兩次：trait 一次，巨集一次。兩邊不一致時編譯不過，因為產生的 `impl` 對不上 trait。Proc macro 可以只寫一次，代價是多一個 crate 和 `syn`。四個 contract 還不值得。
+- `Caller` 由 `rpc-client` 實作：`call` 送一個請求，`follow` 是斷線後會自己重新訂閱的串流。
+- 沒有 `seq` 的訂閱在 server 那一端的串流結束時跟著結束，例如終端機的 shell 結束了。有 `seq` 的訂閱，也就是 session 的事件，還是手寫的。
 
 ## 版本
 

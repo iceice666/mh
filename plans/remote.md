@@ -125,9 +125,9 @@ pub trait Connections: Send + Sync {
     fn list(&self) -> Vec<Connection>;
     fn current(&self) -> watch::Receiver<ConnectionName>;
     /// 斷開現在的連線，連到另一台。
-    async fn switch(&self, name: ConnectionName) -> Result<()>;
-    fn add(&self, connection: Connection) -> Result<()>;
-    fn remove(&self, name: &ConnectionName) -> Result<()>;
+    async fn switch(&self, name: ConnectionName) -> Result<(), ConnectionsError>;
+    fn add(&self, connection: Connection) -> Result<(), ConnectionsError>;
+    fn remove(&self, name: &ConnectionName) -> Result<(), ConnectionsError>;
 }
 
 pub struct Connection {
@@ -146,3 +146,13 @@ pub struct Connection {
 - 原本那一台上的 turn 繼續跑，跟斷線時一樣。切回去時從頭訂閱，對話沒有缺少。
 - `remote.link` 的事件多帶連線的名稱。新的那一台版本不符時，狀態列照常顯示，可以切回去。
 - 握手、token 和重連的規則都不變。
+
+做出來之後補上的細節：
+
+- `switch` 設好目標就回傳，不等連上。連線怎麼樣了看 `remote.link`。沒有 token 檔案的那一筆切不過去，原本的連線留著。`default` 和正在用的那一筆不能移除。
+- `LinkChanged` 變成 `{ connection, state }`，原本的三種狀態搬到 `LinkState`。切換時 `rpc-client` 先送一則新連線名稱的 `Reconnecting`，等所有 handler 跑完才開始連新的那一台。`ui-shell` 就在這個 handler 裡換掉視窗的狀態，所以新機器的東西到的時候，舊機器的狀態已經收起來了。
+- 版本不符不再結束所有的訂閱。以前它們永遠結束，因為沒有別台可以換；現在它們等到使用者切到另一台。
+- 每次開視窗都從 `default` 開始，不記上次切到哪一台。`mh run --profile remote` 也用同一份 profile，記住的話它會默默連到別台。
+- Session 清單的快照沒有「開始」的記號，訂閱的人分不出哪些 session 屬於新的一份。所以重新訂閱之後，`rpc-client` 在第一份快照結束之前，替不在裡面的 session 補上 `Removed`；`agent-default` 落後重送快照時也一樣。這修掉了斷線期間被刪掉的 session 留在清單上的問題，切換機器時也靠它把清單換掉。協定沒有改。
+- `connections.toml` 讀不懂時，清單只有 `default`，而且不寫回去，免得蓋掉使用者的內容。
+- 視窗的狀態照「地點」分開存：`UiShell::place()` 是連線的名稱，`default` 和本機都是空字串，用原本的 key；其他連線的 key 後面加 `@名稱`。有記東西的插件在地點變了之後重讀一次。
