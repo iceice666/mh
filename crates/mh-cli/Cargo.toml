@@ -36,6 +36,8 @@ contract-auth.workspace = true
 contract-session.workspace = true
 mh-core.workspace = true
 mh-profile.workspace = true
+notify.workspace = true
+toml.workspace = true
 rustix = { workspace = true, features = ["process"] }
 siwc.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
@@ -154,4 +156,8 @@ required-features = ["gui"]
 
 [[test]]
 name = "gui_terminal"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_profile"
 required-features = ["gui"]

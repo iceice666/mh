@@ -4684,6 +4684,7 @@ dependencies = [
  "llm-openai-responses",
  "mh-core",
  "mh-profile",
+ "notify",
  "ptc-quickjs",
  "reqwest 0.13.6",
  "rpc-client",
@@ -4700,6 +4701,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
  "tool-ask",
  "tool-fs",
  "tool-plan",
@@ -4747,6 +4749,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
 ]
 
 [[package]]
@@ -8617,6 +8620,7 @@ dependencies = [
  "indexmap",
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 
@@ -9075,6 +9079,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "mh-core",
+ "mh-profile",
  "notify-rust",
  "serde",
  "serde_json",

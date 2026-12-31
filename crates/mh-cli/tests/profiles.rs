@@ -123,3 +123,84 @@ fn settings_for_a_plugin_without_settings() {
     let errors = errors.err().unwrap();
     assert_eq!((errors.len(), errors[0].line), (1, 4));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hot_reload_waits_for_the_whole_turn_queue() {
+    use common::{FnPlugin, Step, input, key, opts, soon};
+    use contract_agent::{AgentService, WhenBusy};
+    use tokio::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::under(dir.path());
+    paths.create().unwrap();
+    let file = paths.config.join("busy.toml");
+    let base =
+        "[profile]\nplugins=['session-sqlite','tools-core','fake-llm','agent-default','observe']";
+    std::fs::write(&file, base).unwrap();
+    let mut app = mh_cli::Launch::new(paths, "busy".into());
+    let llm = FakeLlm::default();
+    let (first, a) = mpsc::unbounded_channel();
+    let (second, b) = mpsc::unbounded_channel();
+    llm.push([Step::Slow(a), Step::Slow(b)]);
+    let fake = llm.clone();
+    app.table.add("fake-llm", move |_| fake.clone());
+    let (ready, mut agent) = mpsc::unbounded_channel();
+    app.table.add("observe", move |_| {
+        let ready = ready.clone();
+        FnPlugin {
+            manifest: Manifest::new("observe").requires::<dyn AgentService>(),
+            apply: move |ctx: Context| {
+                let ready = ready.clone();
+                async move {
+                    ready.send(ctx.require::<dyn AgentService>()?).unwrap();
+                    Ok(())
+                }
+            },
+        }
+    });
+    let (added, mut changes) = mpsc::unbounded_channel();
+    app.table.add("extra", move |_| {
+        let added = added.clone();
+        FnPlugin {
+            manifest: Manifest::new("extra"),
+            apply: move |_: Context| {
+                added.send(()).unwrap();
+                async { Ok(()) }
+            },
+        }
+    });
+    let (close, closed) = mpsc::unbounded_channel();
+    let serving = tokio::spawn(mh_cli::serve(app, Some(closed)));
+    let agent = soon(agent.recv()).await.unwrap();
+    let session = agent.create_session(opts(), key("session")).await.unwrap();
+    for message in ["first", "second"] {
+        agent
+            .prompt(
+                session.clone(),
+                input(message),
+                key(message),
+                WhenBusy::Queue,
+            )
+            .await
+            .unwrap();
+    }
+    std::fs::write(&file, base.replace("'observe'", "'observe','extra'")).unwrap();
+    let pending = || changes.is_empty();
+    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+    assert!(pending());
+    first.send("first done".to_string()).unwrap();
+    drop(first);
+    soon(async {
+        while llm.requests.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(pending());
+    second.send("second done".to_string()).unwrap();
+    drop(second);
+    soon(changes.recv()).await.unwrap();
+    close.send(()).unwrap();
+    assert_eq!(soon(serving).await.unwrap().unwrap(), 0);
+}

@@ -22,6 +22,8 @@ use crate::plugin::{Manifest, Plugin, PluginState, PluginStatus};
 use crate::scope::{Scope, drop_guarded, lock, panic_message};
 use crate::service::{ServiceEntry, ServiceKey};
 
+mod reconfigure;
+
 /// The time limits of a runtime. The defaults are the values in `plans/decisions.md`.
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -63,6 +65,8 @@ pub struct Runtime {
 }
 
 pub(crate) struct RuntimeInner {
+    /// Changes to the plugin graph exclude other changes and enable/disable commands.
+    graph: tokio::sync::RwLock<()>,
     limits: Limits,
     state: Mutex<State>,
     pub(crate) handlers: Handlers,
@@ -136,6 +140,7 @@ impl Runtime {
     pub fn with_limits(limits: Limits) -> Self {
         Self {
             inner: Arc::new(RuntimeInner {
+                graph: tokio::sync::RwLock::new(()),
                 limits,
                 state: Mutex::new(State {
                     phase: Phase::Building,
@@ -211,6 +216,7 @@ impl Runtime {
     /// The plugins that require its Services are disposed first and wait in `Pending`.
     /// Returns [`Error::Unclean`] when the plugin did not end cleanly.
     pub async fn disable(&self, name: &str) -> Result<()> {
+        let _graph = self.inner.graph.read().await;
         {
             let mut state = lock(&self.inner.state);
             if state.phase == Phase::ShutDown {
@@ -246,6 +252,7 @@ impl Runtime {
     /// Like [`start`](Self::start), this does not report a failure of `apply`.
     /// Returns [`Error::Unclean`] for a plugin that did not end cleanly.
     pub async fn enable(&self, name: &str) -> Result<()> {
+        let _graph = self.inner.graph.read().await;
         {
             let mut state = lock(&self.inner.state);
             if state.phase == Phase::ShutDown {

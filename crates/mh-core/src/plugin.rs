@@ -8,9 +8,9 @@ use crate::service::ServiceKey;
 /// A plugin gets its configuration in its own constructor. The core has no
 /// configuration interface.
 #[async_trait]
-pub trait Plugin: Send + Sync + 'static {
-    /// The name and the Services of this plugin. The runtime reads it once, in
-    /// [`Runtime::add`](crate::Runtime::add).
+pub trait Plugin: Send + Sync + std::any::Any {
+    /// The name and the Services of this plugin. Must be stable across validation
+    /// and installation of the plugin.
     fn manifest(&self) -> Manifest;
 
     /// Sets the plugin up. The runtime calls it when all of `requires` are available.

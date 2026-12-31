@@ -5,6 +5,7 @@ pub mod app;
 mod daemon;
 pub mod log;
 pub mod plugins;
+mod reload;
 mod run;
 
 pub use crate::daemon::{Request as DaemonRequest, daemon};

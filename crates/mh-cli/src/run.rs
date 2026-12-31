@@ -16,6 +16,7 @@ use crate::daemon;
 #[cfg(feature = "gui")]
 use crate::plugins::Window;
 use crate::plugins::{BUILT_IN_PROFILES, Host, Table, build};
+use crate::reload::Reload;
 
 /// What the shell expects of a program that a signal ended: 128 and the number.
 const INTERRUPTED: u8 = 130;
@@ -90,9 +91,21 @@ impl Launch {
     /// Also returns the runtime that has to get the plugins.
     pub fn plugins(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Launched> {
         let profile = self.read()?;
+        let host = self.host()?;
+        #[cfg(feature = "gui")]
+        let host = if self.window.is_some() {
+            crate::reload::with_editor(self, host, tokio::sync::watch::channel("Applied".into()).1)
+        } else {
+            host
+        };
+        let plugins = build(&self.table, &profile, &host, wanted).map_err(all)?;
+        Ok((host.runtime, plugins))
+    }
+
+    pub(crate) fn host(&self) -> anyhow::Result<Host> {
         let cwd = std::env::current_dir().context("cannot find the working directory")?;
         let runtime = Runtime::new();
-        let host = Host::new(self.paths.clone(), cwd, runtime.clone());
+        let host = Host::new(self.paths.clone(), cwd, runtime);
         let host = host.short_lived(self.short_lived);
         let host = match self.no_directory {
             true => host.without_directory(),
@@ -100,8 +113,7 @@ impl Launch {
         };
         #[cfg(feature = "gui")]
         let host = host.with_window(self.window.clone());
-        let plugins = build(&self.table, &profile, &host, wanted).map_err(all)?;
-        Ok((runtime, plugins))
+        Ok(host)
     }
 }
 
@@ -173,10 +185,10 @@ pub async fn serve(
     mut closed: Option<mpsc::UnboundedReceiver<()>>,
 ) -> anyhow::Result<u8> {
     let mut signals = Signals::new()?;
-    let (runtime, plugins) = launch_.plugins(|_| true)?;
+    let mut reload = Reload::prepare(&launch_)?;
     // A signal during the start drops the runtime, and the process ends.
     let runtime = tokio::select! {
-        runtime = launch(runtime, plugins) => runtime.map_err(|e| launch_.explain(e))?,
+        runtime = launch(reload.host.runtime.clone(), reload.plugins.clone()) => runtime.map_err(|e| launch_.explain(e))?,
         code = signals.recv() => return Ok(code),
     };
     let closed = async {
@@ -188,6 +200,7 @@ pub async fn serve(
     tokio::select! {
         _ = signals.recv() => {}
         _ = closed => {}
+        _ = reload.watch() => {}
     }
     stop(&runtime).await;
     Ok(0)

@@ -6,7 +6,7 @@
 
 ```rust
 #[async_trait]
-pub trait Plugin: Send + Sync + 'static {
+pub trait Plugin: Send + Sync + std::any::Any {
     fn manifest(&self) -> Manifest;
     async fn apply(&self, ctx: Context) -> anyhow::Result<()>;
 }
@@ -54,6 +54,9 @@ impl Runtime {
 
     /// 檢查 manifest（循環、重複的提供者），再啟動全部插件。
     pub async fn start(&self) -> Result<()>;
+    /// 檢查完整的候選插件集合，包括是否缺少必要的服務。
+    pub fn validate_plugins(plugins: &[Arc<dyn Plugin>]) -> Result<()>;
+    pub async fn reconfigure(&self, plugins: Vec<Arc<dyn Plugin>>) -> Result<()>;
 
     /// dispose 一個插件，並讓它停在 Disabled。
     pub async fn disable(&self, name: &str) -> Result<()>;
@@ -81,6 +84,10 @@ pub struct Limits {
 }
 ```
 
+- `reconfigure` 接收完整的插件集合。host 先確認相關工作已結束，未修改的實例沿用原本的
+  `Arc`。核心與手動開關插件的操作互斥，先停用被替換或移除的插件和消費者，等啟停任務
+  結束後再更換清單並更新服務索引。手動停用狀態依名稱保留。若新插件啟動失敗，嘗試回復
+  原本的插件集合。已經清理逾時的插件需要重啟。設定差異與視窗、RPC 的重啟界線由 host 判斷。
 - `start`、`enable`、`disable` 都等 runtime 靜止才回傳，也就是沒有插件在 Applying 或 Disposing。測試和 `mh-cli` 不用另外輪詢。
 - `start` 和 `enable` 不回報 `apply` 的失敗。有插件落到 Failed，或停在 Pending 等一個沒人提供的 Service，它們仍然回傳 `Ok`，host 要自己看 `status`。`start` 的錯誤只有 manifest 的問題：重複的提供者和循環。
 - `disable` 的插件沒有乾淨結束時回傳錯誤，插件停在 Unclean，不是 Disabled。對已經 Unclean 的插件呼叫 `disable` 也回傳錯誤。

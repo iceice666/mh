@@ -86,7 +86,7 @@ impl Service {
     /// such work is set: the model of the session is too much for it.
     pub fn wants_title(&self, session: &Session) -> bool {
         let data = session.data();
-        self.small_model.is_some()
+        self.small_model.borrow().is_some()
             && session.parent.is_none()
             && data.name.is_none()
             && data.last_outcome.is_none()
@@ -100,7 +100,12 @@ impl Service {
             let data = session.data();
             data.name.is_none() && data.last_outcome == Some(TurnOutcome::Completed)
         };
-        let Some(model) = self.small_model.clone().filter(|_| is_done(session)) else {
+        let Some(model) = self
+            .small_model
+            .borrow()
+            .clone()
+            .filter(|_| is_done(session))
+        else {
             return;
         };
         let Ok(events) = read_log(&*self.store, &session.id, 0).await else {
@@ -187,7 +192,11 @@ impl Service {
             .filter(|(seq, _)| *seq <= covers)
             .collect();
         let mut messages = history(&part);
-        let model = self.small_model.clone().unwrap_or_else(|| model.clone());
+        let model = self
+            .small_model
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| model.clone());
         self.keep_seen_pictures(&mut messages, &model).await;
         messages.push(Message::user(ASK));
         let request = LlmRequest {

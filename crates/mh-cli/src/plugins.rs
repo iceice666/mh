@@ -25,6 +25,7 @@ pub fn worktrees(paths: &Paths) -> PathBuf {
 }
 
 /// What the constructors of the plugins can need.
+#[derive(Clone)]
 pub struct Host {
     pub paths: Paths,
     /// The working directory of sessions that do not name one.
@@ -35,9 +36,11 @@ pub struct Host {
     pub short_lived: bool,
     /// The runtime that will get the plugins.
     pub runtime: Runtime,
-    keep: Arc<OnceLock<BTreeSet<String>>>,
+    pub(crate) keep: Arc<OnceLock<BTreeSet<String>>>,
     #[cfg(feature = "gui")]
     window: Option<Window>,
+    #[cfg(feature = "gui")]
+    pub(crate) editor: Option<ui_shell::ProfileEditor>,
 }
 
 /// What `ui-shell` needs from the program.
@@ -61,6 +64,8 @@ impl Host {
             keep: Arc::default(),
             #[cfg(feature = "gui")]
             window: None,
+            #[cfg(feature = "gui")]
+            editor: None,
         }
     }
 
@@ -105,9 +110,10 @@ fn keep(plugins: &[Arc<dyn Plugin>]) -> BTreeSet<String> {
 }
 
 type Make =
-    Box<dyn Fn(&Host, &PluginConfig<'_>) -> Result<Arc<dyn Plugin>, ConfigError> + Send + Sync>;
+    Arc<dyn Fn(&Host, &PluginConfig<'_>) -> Result<Arc<dyn Plugin>, ConfigError> + Send + Sync>;
 
 /// All plugins that a profile can name.
+#[derive(Clone)]
 pub struct Table(Vec<(&'static str, Make)>);
 
 impl Table {
@@ -215,6 +221,10 @@ impl Table {
             let (config, state) = (&host.paths.config, &host.paths.state);
             let shell = ui_shell::UiShellPlugin::new(window.ui, window.closed, config, state)
                 .with_settings(settings);
+            let shell = match &host.editor {
+                Some(editor) => shell.with_profile(editor.clone()),
+                None => shell,
+            };
             Ok(match window.notifier {
                 Some(notifier) => shell.with_notifier(notifier),
                 None => shell,
@@ -241,7 +251,7 @@ impl Table {
             "ui-terminal",
         ];
         for name in names {
-            let make: Make = Box::new(|_, config| {
+            let make: Make = Arc::new(|_, config| {
                 Err(config.error("this mh was built without the window (feature `gui`)"))
             });
             self.0.push((name, make));
@@ -270,7 +280,7 @@ impl Table {
         name: &'static str,
         make: impl Fn(&Host, &PluginConfig<'_>) -> Result<P, ConfigError> + Send + Sync + 'static,
     ) {
-        let make: Make = Box::new(move |host, config| Ok(Arc::new(make(host, config)?)));
+        let make: Make = Arc::new(move |host, config| Ok(Arc::new(make(host, config)?)));
         self.0.push((name, make));
     }
 }

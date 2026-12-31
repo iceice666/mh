@@ -20,10 +20,26 @@ const FIRST_WAIT: Duration = Duration::from_secs(1);
 /// A provider that asks for a longer wait does not get another request.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
+pub struct Models {
+    pub providers: Vec<(Provider, Catalog)>,
+    default_model: Option<ModelId>,
+}
+
+impl Models {
+    pub fn new(providers: Vec<Provider>, default_model: Option<ModelId>) -> Self {
+        Self {
+            providers: providers
+                .into_iter()
+                .map(|p| (p, Catalog::default()))
+                .collect(),
+            default_model,
+        }
+    }
+}
+
 pub struct Service {
     http: reqwest::Client,
-    providers: Vec<(Provider, Catalog)>,
-    default_model: Option<ModelId>,
+    models: tokio::sync::watch::Receiver<Arc<Models>>,
     /// Only when a provider uses Sign in with ChatGPT.
     credentials: Option<Arc<dyn Credentials>>,
     protocols: Arc<Mutex<BTreeMap<Protocol, ProtocolFn>>>,
@@ -35,8 +51,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Service {
     pub fn new(
-        providers: Vec<Provider>,
-        default_model: Option<ModelId>,
+        models: tokio::sync::watch::Receiver<Arc<Models>>,
         credentials: Option<Arc<dyn Credentials>>,
     ) -> reqwest::Result<Self> {
         let http = reqwest::Client::builder()
@@ -47,11 +62,7 @@ impl Service {
             .build()?;
         Ok(Self {
             http,
-            providers: providers
-                .into_iter()
-                .map(|provider| (provider, Catalog::default()))
-                .collect(),
-            default_model,
+            models,
             credentials,
             protocols: Arc::default(),
         })
@@ -70,10 +81,15 @@ impl Service {
     }
 
     /// One attempt.
-    async fn attempt(&self, request: &LlmRequest, sink: &LlmSink) -> Result<Reply, LlmError> {
+    async fn attempt(
+        &self,
+        models: &Models,
+        request: &LlmRequest,
+        sink: &LlmSink,
+    ) -> Result<Reply, LlmError> {
         let id = &request.model;
         let unavailable = |message| LlmError::new(LlmErrorKind::Unavailable, message);
-        let provider = self.providers.iter().find(|(p, _)| p.id == id.provider);
+        let provider = models.providers.iter().find(|(p, _)| p.id == id.provider);
         let (provider, catalog) = provider
             .ok_or_else(|| unavailable(format!("the provider `{}` is not enabled", id.provider)))?;
         let model = catalog.find(&self.http, provider, &id.model).await?;
@@ -214,9 +230,10 @@ fn without_foreign_reasoning(messages: &[Message], origin: &Origin) -> Vec<Messa
 #[async_trait]
 impl Llm for Service {
     async fn call(&self, request: LlmRequest, sink: LlmSink) -> Result<Reply, LlmError> {
+        let models = self.models.borrow().clone();
         let mut wait = FIRST_WAIT;
         for left in (0..=RETRIES).rev() {
-            let error = match self.attempt(&request, &sink).await {
+            let error = match self.attempt(&models, &request, &sink).await {
                 Err(error) if error.kind == LlmErrorKind::Temporary && left > 0 => error,
                 result => return result,
             };
@@ -237,7 +254,8 @@ impl Llm for Service {
 
     async fn models(&self) -> Vec<ModelInfo> {
         let mut all = Vec::new();
-        for (provider, catalog) in &self.providers {
+        let models = self.models.borrow().clone();
+        for (provider, catalog) in &models.providers {
             let token = match provider.auth {
                 AuthKind::ApiKey => None,
                 AuthKind::Siwc => match self.secret(provider).await {
@@ -266,7 +284,7 @@ impl Llm for Service {
     }
 
     fn default_model(&self) -> Option<ModelId> {
-        self.default_model.clone()
+        self.models.borrow().default_model.clone()
     }
 
     fn providers(&self) -> Vec<ProviderInfo> {
@@ -275,12 +293,13 @@ impl Llm for Service {
             auth: provider.auth,
             key: provider.key_source(),
         };
-        self.providers.iter().map(info).collect()
+        self.models.borrow().providers.iter().map(info).collect()
     }
 
     async fn set_api_key(&self, id: ProviderId, key: Option<Secret>) -> Result<(), LlmError> {
         let refused = |message: String| LlmError::new(LlmErrorKind::Refused, message);
-        let provider = self.providers.iter().find(|(p, _)| p.id == id);
+        let models = self.models.borrow().clone();
+        let provider = models.providers.iter().find(|(p, _)| p.id == id);
         let (provider, _) =
             provider.ok_or_else(|| refused(format!("the provider `{id}` is not enabled")))?;
         if provider.auth != AuthKind::ApiKey {

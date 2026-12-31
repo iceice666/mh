@@ -40,7 +40,8 @@ pub struct Service {
     /// What the user allowed for whole directories.
     pub rules: Arc<Rules>,
     /// For summaries and titles. `None` uses the model of the session.
-    pub small_model: Option<ModelId>,
+    pub small_model: tokio::sync::watch::Receiver<Option<ModelId>>,
+    activity: Arc<tokio::sync::RwLock<()>>,
     default_cwd: Option<PathBuf>,
     state: Mutex<State>,
     /// One `create_session` at a time, so that two with the same key make one session.
@@ -77,7 +78,8 @@ impl Service {
         ctx: &Context,
         default_cwd: Option<PathBuf>,
         data_dir: PathBuf,
-        small_model: Option<ModelId>,
+        small_model: tokio::sync::watch::Receiver<Option<ModelId>>,
+        activity: Arc<tokio::sync::RwLock<()>>,
         gone: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
         let store = ctx.require::<dyn SessionStore>()?;
@@ -148,6 +150,7 @@ impl Service {
             changes: broadcast::Sender::new(LIST_CAPACITY),
             rules: Arc::new(rules),
             small_model,
+            activity,
             default_cwd,
             state: Mutex::new(state),
             creating: tokio::sync::Mutex::new(()),
@@ -678,6 +681,11 @@ impl Service {
         key: RequestKey,
         busy: WhenBusy,
     ) -> Result<Prompted> {
+        let activity = self
+            .activity
+            .clone()
+            .try_read_owned()
+            .map_err(|_| internal("profile is reloading"))?;
         let log = session.log.lock().await;
         if let Some(prompted) = self.prompted(&session, &input, &key).await? {
             return Ok(prompted);
@@ -761,7 +769,10 @@ impl Service {
         drop(log);
         // When the plugin is stopping, the next start writes the end of the turn.
         let service = self.clone();
-        let started = self.ctx.spawn(async move { service.run(turn).await });
+        let started = self.ctx.spawn(async move {
+            let _lease = activity;
+            service.run(turn).await
+        });
         started.map_err(internal)?;
         Ok(Prompted::Turn(id))
     }

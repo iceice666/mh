@@ -57,6 +57,7 @@ tokio = { version = "1", default-features = false }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.2.3"
+toml_edit = "0.25"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
 uuid = { version = "1", features = ["v4", "v7"] }

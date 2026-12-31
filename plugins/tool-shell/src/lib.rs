@@ -36,17 +36,24 @@ struct Settings {
 
 #[derive(Default)]
 pub struct ToolShell {
+    activity: Arc<tokio::sync::RwLock<()>>,
     data_dir: Option<PathBuf>,
     background: bool,
 }
 
 impl ToolShell {
+    /// A running operation holds a read lease until it has ended.
+    pub fn idle(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.activity.clone().try_write_owned().ok()
+    }
+
     /// `data_dir` keeps the small record that lets a failed start be marked unknown
     /// after a restart. Without one nothing is written.
     pub fn new(data_dir: impl Into<Option<PathBuf>>) -> Self {
         Self {
             data_dir: data_dir.into(),
             background: false,
+            activity: Arc::default(),
         }
     }
 
@@ -73,7 +80,11 @@ impl Plugin for ToolShell {
     }
 
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
-        let jobs = Jobs::new(self.background, self.data_dir.clone());
+        let jobs = Jobs::new(
+            self.background,
+            self.data_dir.clone(),
+            self.activity.clone(),
+        );
         let registry = ctx.require::<dyn ToolRegistry>()?;
 
         let launch_ctx = ctx.clone();

@@ -68,6 +68,15 @@ pub enum Error {
     #[error("the runtime has already started")]
     AlreadyStarted,
 
+    #[error("the runtime has not started")]
+    NotStarted,
+
+    #[error("plugin `{plugin}` failed to start: {reason}")]
+    ApplyFailed { plugin: String, reason: String },
+
+    #[error("cannot reconfigure: {0}")]
+    Reconfigure(String),
+
     /// `Runtime::shutdown` was called.
     #[error("the runtime has shut down")]
     ShutDown,

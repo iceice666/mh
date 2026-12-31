@@ -43,17 +43,29 @@ struct Settings {
 pub struct AgentDefault {
     default_cwd: Option<PathBuf>,
     data_dir: PathBuf,
-    small_model: Option<ModelId>,
+    small_model: tokio::sync::watch::Sender<Option<ModelId>>,
+    activity: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl AgentDefault {
+    /// A running operation holds a read lease until it has ended.
+    pub fn idle(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.activity.clone().try_write_owned().ok()
+    }
+
+    pub fn update_model(&self, next: &Self) {
+        self.small_model
+            .send_replace(next.small_model.borrow().clone());
+    }
+
     /// `default_cwd` is for sessions that do not name a working directory. Without one,
     /// they have to. `data_dir` gets the rules that the user keeps for a directory.
     pub fn new(default_cwd: impl Into<Option<PathBuf>>, data_dir: PathBuf) -> Self {
         Self {
             default_cwd: default_cwd.into(),
             data_dir,
-            small_model: None,
+            small_model: tokio::sync::watch::channel(None).0,
+            activity: Arc::default(),
         }
     }
 
@@ -61,7 +73,7 @@ impl AgentDefault {
     /// summary of a long history, and the title of a session. Without one, the model
     /// of the session does it.
     pub fn with_small_model(mut self, model: Option<ModelId>) -> Self {
-        self.small_model = model;
+        self.small_model = tokio::sync::watch::channel(model).0;
         self
     }
 
@@ -101,8 +113,9 @@ impl Plugin for AgentDefault {
             async move { gone.cancel() }
         })?;
         let (cwd, data_dir) = (self.default_cwd.clone(), self.data_dir.clone());
-        let small = self.small_model.clone();
-        let service = Service::load(&ctx, cwd, data_dir, small, gone).await?;
+        let small = self.small_model.subscribe();
+        let service =
+            Service::load(&ctx, cwd, data_dir, small, self.activity.clone(), gone).await?;
         let service = Handle(service);
         service.repair().await;
         service.register(

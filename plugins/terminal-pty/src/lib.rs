@@ -27,10 +27,16 @@ const BEHIND: usize = 256;
 #[derive(Default)]
 pub struct TerminalPty {
     shell: Option<PathBuf>,
+    activity: Arc<tokio::sync::RwLock<()>>,
     env: Vec<(String, String)>,
 }
 
 impl TerminalPty {
+    /// A running operation holds a read lease until it has ended.
+    pub fn idle(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.activity.clone().try_write_owned().ok()
+    }
+
     /// Starts this program in place of the shell of the user. A test uses it, because
     /// the shell of a person has a prompt and settings of its own.
     pub fn with_shell(mut self, shell: PathBuf) -> Self {
@@ -152,6 +158,7 @@ type Child = Box<dyn portable_pty::Child + Send + Sync>;
 #[derive(Default)]
 struct Terminals {
     shell: Option<PathBuf>,
+    activity: Arc<tokio::sync::RwLock<()>>,
     env: Vec<(String, String)>,
     open: Mutex<HashMap<TerminalId, Arc<Terminal>>>,
     /// The keys of the requests that opened them.
@@ -175,6 +182,11 @@ impl Terminals {
                 cwd.display()
             )));
         }
+        let lease = self
+            .activity
+            .clone()
+            .try_read_owned()
+            .map_err(|_| internal("profile is reloading"))?;
         let pty = native_pty_system()
             .openpty(pty_size(size))
             .map_err(|e| spawn(&e))?;
@@ -211,7 +223,10 @@ impl Terminals {
         let reading = terminal.clone();
         let thread = std::thread::Builder::new().name("terminal".into());
         thread
-            .spawn(move || reading.read(reader, child))
+            .spawn(move || {
+                let _lease = lease;
+                reading.read(reader, child)
+            })
             .map_err(|e| spawn(&e))?;
         Ok(terminal)
     }
@@ -226,6 +241,7 @@ impl Plugin for TerminalPty {
     async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
         let terminals = Arc::new(Terminals {
             shell: self.shell.clone(),
+            activity: self.activity.clone(),
             env: self.env.clone(),
             ..Terminals::default()
         });

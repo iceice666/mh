@@ -10,6 +10,74 @@
 | `native` | `desktop` 加 `ui-inbox` 和原生風格視窗 | 單機，啟動時顯示 Needs You |
 | `native-remote` | `remote` 加同一組視窗設定 | 在本機處理遠端代理的請求 |
 
+## 在視窗裡修改
+
+開啟 Settings → Profile，查看這次啟動使用的本機 profile、來源和檔案位置。
+General 可切換插件、編輯 provider 清單、預設模型和小模型。TOML 可直接編輯完整設定。
+兩個頁籤共用草稿。Save 會檢查插件與相依性，Discard 會重新讀取磁碟上的版本。
+若另一個程式已改過檔案，先複製想保留的草稿，再用 Discard 載入新版。
+
+第一次修改內建的 `desktop` 時，編輯器會以 `[profile]` 和 `extends = "desktop"`
+建立本機覆寫。遠端視窗編輯的是本機的 client profile。
+要改遠端的模型和工具，請在 server 主機上修改它使用的 profile。
+
+## 使用 Home Manager
+
+把 mh flake 當成 input，並把 `inputs` 傳給 Home Manager module。例如在 home.nix 寫入
+
+```nix
+{ inputs, ... }:
+{
+  imports = [ inputs.mh.homeManagerModules.default ];
+  programs.mh = {
+    enable = true;
+    profiles = {
+      desktop = {
+        profile = {
+          extends = "desktop";
+          remove = [ "tool-web" ];
+        };
+        plugin.llm-core = {
+          providers = [ "openai" "anthropic" ];
+          default_model = "openai/example-model";
+        };
+      };
+      remote = {
+        profile.extends = "remote";
+        plugin.rpc-client = {
+          url = "ws://127.0.0.1:7400";
+          token_file = "~/.config/mh/token";
+        };
+      };
+    };
+  };
+}
+```
+
+替換範例的模型名稱。模組只管理設定，mh 程式需另行安裝。每個屬性名稱對應
+`$XDG_CONFIG_HOME/mh/<名稱>.toml`。若已有同名檔案，先將設定移到 Nix，
+備份原檔並移出該路徑後再執行 `home-manager switch`。設定值會進入 Nix store，
+金鑰請使用環境變數或外部檔案，避免寫入 Nix。
+
+只有受管的 profile 會顯示 Managed by Nix。其他符號連結與唯讀檔案也只供檢視。
+要交還給 app 管理，從 `programs.mh.profiles` 移除該項並重新 switch。
+若需要保留內容，先另存一份，switch 後再放回原路徑作為普通檔案。
+
+## 熱載入
+
+視窗與 daemon 會監看目前的 profile。Save、外部編輯器儲存和 Home Manager 切換後
+都會重新讀取。刪除本機覆寫會回到同名內建設定。一次性命令只在啟動時讀取。
+
+- **Applied** 表示已套用。模型請求和重試沿用送出時的設定，新請求取用新設定。
+  指定模型的 session 保留選擇。若該 provider 已移除，下次呼叫會回報無法使用。
+- **Pending** 表示插件變更正在等待相關工作結束。進行中的對話、排隊的輸入、背景
+  shell 工作和互動終端可繼續執行。等待時再修改會採用最新版本。
+- **Reloading** 表示正在增減插件或重建受影響的服務及其依賴者。
+- **Restart required** 表示變更涉及視窗本身、RPC 連線或必須停止它們的依賴。
+  獨立的模型更新仍可生效，其餘插件變更等重新啟動。daemon 可用 `mh daemon restart`。
+- **Reload failed** 表示設定無效或套用失敗。修正磁碟上的設定即可重試。插件啟動
+  失敗時會嘗試恢復原插件，若清理或回復失敗，請修正設定後重新啟動。
+
 ### 試用新版視窗
 
 macOS 上執行 `just native` 會建置並打開 `target/mh-native.app`。原本的 `just app` 和
@@ -203,7 +271,7 @@ BRAVE_SEARCH_API_KEY=...
 
 ## 網頁搜尋
 
-在跑 agent 的機器上設定。單機用 `~/.config/mh/desktop.toml`，遠端連線用 server 上的 `~/.config/mh/server.toml`，改完重新啟動 mh。以下範例同時啟用兩家原生搜尋，已有 profile 時只合併需要的欄位。Server 的 `extends` 改成 `"server"`。
+在跑 agent 的機器上設定。單機用 `~/.config/mh/desktop.toml`，遠端連線用 server 上的 `~/.config/mh/server.toml`，儲存後自動載入。以下範例同時啟用兩家原生搜尋，已有 profile 時只合併需要的欄位。Server 的 `extends` 改成 `"server"`。
 
 ```toml
 [profile]
@@ -280,7 +348,7 @@ default_model = "<provider>/<model>"
 - `start` 先檢查 profile：有視窗的、沒有 `rpc-server` 的、設定寫錯的都直接拒絕，埠號被別的程式佔用也一樣。接著等到真的連得上才算成功。啟動失敗時印出原因並移除服務，不會留下一個一直重試的服務。
 - 服務檔是 `~/Library/LaunchAgents/dev.mh.daemon.plist` 或 `~/.config/systemd/user/mh.service`。有這個檔案就是有 daemon，`stop` 會刪掉它。一個使用者只有一個 daemon。
 - Daemon 不綁在某個目錄上，沒有預設的工作目錄：視窗裡[選一個](ui.md#第一版的-ui-插件)，`mh run --profile remote` 要加 `--cwd`。服務檔裡的 `--no-directory` 就是這個意思，`mh --profile <name>` 也可以加。
-- 服務檔記下 `mh` 的路徑，以及 `HOME`、`PATH`、`SHELL`、語言、`MH_LOG` 和 XDG 的環境變數。這些要改就 `stop` 再 `start`；換了 `mh` 的 binary 或改了 profile 只要 `restart`。
+- 服務檔記下 `mh` 的路徑，以及 `HOME`、`PATH`、`SHELL`、語言、`MH_LOG` 和 XDG 的環境變數。這些要改就 `stop` 再 `start`；換了 `mh` 的 binary 或改到需重啟的設定只要 `restart`。
 - API key 不會寫進服務檔。只放在啟動指令環境裡的 key，daemon 看不到，可以放進設定目錄的 `.env` 或個別金鑰檔。
 - 不正常結束時會自動重新啟動，systemd 等 5 秒，launchd 大約 10 秒。
 - Linux 上使用者登出後服務會停，除非執行過 `loginctl enable-linger`。沒有的話，`start` 會提醒。

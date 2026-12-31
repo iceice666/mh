@@ -18,6 +18,7 @@ futures-util.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 mh-core.workspace = true
+mh-profile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

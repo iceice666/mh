@@ -33,6 +33,7 @@ impl Plugin for Probe {
 
 struct Setup {
     dir: tempfile::TempDir,
+    plugin: Arc<TerminalPty>,
     runtime: Runtime,
     terminals: Arc<dyn TerminalService>,
 }
@@ -56,12 +57,14 @@ async fn setup() -> Setup {
         .with_env(env.into());
     let cell = Cell::default();
     let runtime = Runtime::new();
-    runtime.add(Arc::new(plugin)).unwrap();
+    let plugin = Arc::new(plugin);
+    runtime.add(plugin.clone()).unwrap();
     runtime.add(Arc::new(Probe(cell.clone()))).unwrap();
     runtime.start().await.unwrap();
     let terminals = cell.lock().unwrap().clone().expect("the plugin runs");
     Setup {
         dir,
+        plugin,
         runtime,
         terminals,
     }
@@ -146,6 +149,36 @@ async fn write(terminals: &Arc<dyn TerminalService>, id: &TerminalId, text: &str
         .write(id.clone(), Bytes::from(text))
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_holds_off_reload_until_the_shell_exits() {
+    let s = setup().await;
+    let cwd = s.dir.path().to_path_buf();
+    let reload = s.plugin.idle().unwrap();
+    assert!(
+        s.terminals
+            .open(cwd.clone(), SIZE, key("busy"))
+            .await
+            .is_err()
+    );
+    drop(reload);
+    let id = s.terminals.open(cwd, SIZE, key("pty")).await.unwrap();
+    assert!(s.plugin.idle().is_none());
+    let mut window = Window::open(&s.terminals, &id).await;
+    write(&s.terminals, &id, "exit 0\n").await;
+    window.until("the end", |w| w.exited.is_some()).await;
+    // The PTY reader drops its lease after sending the exit event.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while s.plugin.idle().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an exited shell releases its lease even with a window open");
+    s.terminals.close(id).await.unwrap();
+    drop((s.terminals, window));
+    s.runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -39,31 +40,48 @@ impl Profiles {
     /// Reads the files of a profile. The file of the user wins over the built-in
     /// profile with the same name.
     pub fn read(&self, name: &str) -> Result<Profile, ConfigError> {
-        let mut sources = Sources::default();
-        // The name becomes a file name, so it must not lead out of the directory.
-        let is_plain = !name.is_empty() && !name.contains(['/', '\\']) && !name.starts_with('.');
-        let path = self.dir.join(format!("{name}.toml"));
+        let path = self.path(name)?;
         let shown = path.display().to_string();
-        let text = if is_plain {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => Some(text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(no_position(shown, format!("cannot read the profile: {e}"))),
+        match std::fs::read_to_string(&path) {
+            Ok(text) => self.parse_source(shown, text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.parse_source(builtin_name(name), self.builtin_or_error(name)?)
             }
-        } else {
-            None
-        };
-        let main = match (text, self.builtin(name)) {
-            (Some(text), _) => sources.add(shown, text),
-            (None, Some(text)) => sources.add(builtin_name(name), text),
-            (None, None) => {
-                let message = format!(
+            Err(e) => Err(no_position(shown, format!("cannot read the profile: {e}"))),
+        }
+    }
+
+    pub(crate) fn path(&self, name: &str) -> Result<PathBuf, ConfigError> {
+        let path = self.dir.join(format!("{name}.toml"));
+        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
+            return Err(no_position(
+                path.display().to_string(),
+                "invalid profile name".into(),
+            ));
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn builtin_or_error(&self, name: &str) -> Result<&'static str, ConfigError> {
+        self.builtin(name).ok_or_else(|| {
+            no_position(
+                self.dir.join(format!("{name}.toml")).display().to_string(),
+                format!(
                     "there is no profile `{name}`: no such file, and the built-in ones are {}",
                     self.builtin_names()
-                );
-                return Err(no_position(shown, message));
-            }
-        };
+                ),
+            )
+        })
+    }
+
+    /// Parses the draft against the same built-in profiles as a file read at startup.
+    pub fn parse(&self, name: &str, text: &str) -> Result<Profile, ConfigError> {
+        self.parse_source(self.path(name)?.display().to_string(), text)
+    }
+
+    fn parse_source(&self, shown: String, text: impl Into<String>) -> Result<Profile, ConfigError> {
+        let mut sources = Sources::default();
+        let main = sources.add(shown, text);
 
         // The built-in profile below it has to be in `sources` before anything borrows
         // from there.
@@ -106,7 +124,7 @@ fn builtin_name(name: &str) -> String {
     format!("<built-in>/{name}.toml")
 }
 
-fn no_position(file: String, message: String) -> ConfigError {
+pub(crate) fn no_position(file: String, message: String) -> ConfigError {
     ConfigError {
         file,
         line: 1,
@@ -131,6 +149,31 @@ pub struct Enabled<'a> {
 }
 
 impl Profile {
+    /// Effective settings of all enabled plugins, including inherited fields.
+    pub fn settings(
+        &self,
+        known: &[&str],
+    ) -> Result<BTreeMap<String, toml::Value>, Vec<ConfigError>> {
+        self.plugins(known)?
+            .into_iter()
+            .map(|plugin| {
+                plugin
+                    .config
+                    .parse()
+                    .map(|value| (plugin.name, value))
+                    .map_err(|e| vec![e])
+            })
+            .collect()
+    }
+
+    pub(crate) fn base_plugins(&self) -> Result<Option<Vec<String>>, ConfigError> {
+        let Some(base) = self.base else {
+            return Ok(None);
+        };
+        let list = split(&self.sources, base)?.list(&self.sources)?;
+        Ok(Some(list.into_iter().map(Spanned::into_inner).collect()))
+    }
+
     /// The plugins in the order of the profile. `known` are the plugins of this build.
     /// Every mistake in the lists is reported, not only the first.
     pub fn plugins(&self, known: &[&str]) -> Result<Vec<Enabled<'_>>, Vec<ConfigError>> {

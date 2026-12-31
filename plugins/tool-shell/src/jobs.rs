@@ -62,8 +62,13 @@ impl Jobs {
     /// `data_dir` is where the small record of the jobs is kept, so that a job that was
     /// running when the process died can be marked unknown after a restart. Without
     /// one, nothing is written.
-    pub fn new(background: bool, data_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        background: bool,
+        data_dir: Option<PathBuf>,
+        activity: Arc<tokio::sync::RwLock<()>>,
+    ) -> Self {
         let inner = Arc::new(Inner {
+            activity,
             background,
             store: data_dir,
             state: Mutex::new(State::default()),
@@ -111,6 +116,11 @@ impl Jobs {
         if !inner.background {
             return Err(StartError::Disabled);
         }
+        let lease = inner
+            .activity
+            .clone()
+            .try_read_owned()
+            .map_err(|_| StartError::Disabled)?;
         let job = {
             let mut state = lock(&inner.state);
             let active: Vec<_> = state
@@ -186,7 +196,7 @@ impl Jobs {
                 .send((job.session.clone(), JobsItem::Changed(info)));
             inner.save(&state);
         }
-        inner.spawn_driver(job.clone(), child, pipe);
+        inner.spawn_driver(job.clone(), child, pipe, lease);
         inner.spawn_deadline(job.clone());
         Ok(started)
     }
@@ -334,6 +344,7 @@ impl std::fmt::Display for StartError {
 impl std::error::Error for StartError {}
 
 struct Inner {
+    activity: Arc<tokio::sync::RwLock<()>>,
     background: bool,
     store: Option<PathBuf>,
     state: Mutex<State>,
@@ -569,9 +580,16 @@ impl Inner {
         }
     }
 
-    fn spawn_driver(self: &Arc<Self>, job: Arc<Job>, mut child: Child, pipe: Receiver) {
+    fn spawn_driver(
+        self: &Arc<Self>,
+        job: Arc<Job>,
+        mut child: Child,
+        pipe: Receiver,
+        lease: tokio::sync::OwnedRwLockReadGuard<()>,
+    ) {
         let inner = self.clone();
         tokio::spawn(async move {
+            let _lease = lease;
             let mut buffer = vec![0u8; 64 * 1024];
             let mut is_open = true;
             loop {
@@ -879,12 +897,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_background_job_holds_off_reload_until_reaped() {
+        let shell = crate::ToolShell::default().with_background(true);
+        let jobs = Jobs::new(shell.background, None, shell.activity.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionId::new("s");
+        let start = || {
+            jobs.start(
+                session.clone(),
+                "sleep 30".into(),
+                dir.path().to_path_buf(),
+                60,
+                None,
+            )
+        };
+        let reload = shell.idle().unwrap();
+        assert!(matches!(start().await, Err(StartError::Disabled)));
+        drop(reload);
+        let job = start().await.unwrap();
+        assert_eq!(job.state, JobState::Running);
+        assert!(shell.idle().is_none());
+        jobs.stop(session.clone(), job.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), shell.activity.write())
+            .await
+            .map(drop)
+            .expect("the job releases its lease after it exits");
+        assert!(shell.idle().is_some());
+        jobs.shutdown().await;
+    }
+
     /// A1: a start that is cancelled after the process started and before the id is
     /// handed out reclaims the process group and leaves no job behind.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_start_before_the_id_is_returned_is_reclaimed() {
         let dir = tempfile::tempdir().unwrap();
-        let jobs = Jobs::new(true, None);
+        let jobs = Jobs::new(true, None, Arc::default());
         let pid_file = dir.path().join("pid");
         let command = format!("echo $$ > {}; sleep 30", pid_file.display());
         let started = jobs

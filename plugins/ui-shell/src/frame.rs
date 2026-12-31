@@ -640,7 +640,7 @@ impl Shell {
                     .px(u(10.))
                     .text_size(u(12.))
                     .text_color(c.second)
-                    .child("Plugins and providers are set in the profile."),
+                    .child("Open Profile to review plugins and providers."),
             );
         v_flex()
             .id("settings")

@@ -14,6 +14,8 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      homeManagerModules.default = import ./packaging/home-manager.nix;
+
       devShells = forAllSystems (
         pkgs:
         let

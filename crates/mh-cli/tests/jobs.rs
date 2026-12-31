@@ -447,11 +447,42 @@ async fn the_direnv_launcher_wraps_foreground_and_background_alike() {
         eprintln!("skipping: direnv is not installed");
         return;
     }
+    // direnv does not promise to set DIRENV_IN_ENVRC in the launched shell.
+    // Give this test a private approval database and verify an actual export.
+    // A child process keeps the environment changes out of concurrent tests.
+    if std::env::var_os("MH_TEST_DIRENV_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_direnv_launcher_wraps_foreground_and_background_alike",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("DIRENV_LOG_FORMAT", "")
+            .env("MH_TEST_DIRENV_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let llm = FakeLlm::default();
     let mut more = plugins(dir.path());
     more.push(Arc::new(workspace_direnv::WorkspaceDirenv));
     let a = app(dir.path(), llm.clone(), more).await;
+    let work = dir.path().join("work");
+    std::fs::write(work.join(".envrc"), "export MH_TEST_WRAPPED=1\n").unwrap();
+    let allow = std::process::Command::new("direnv")
+        .arg("allow")
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert!(allow.status.success(), "{allow:?}");
     let session = a.session("s").await;
 
     // Turn 1: the foreground command goes through the same launcher.
@@ -459,7 +490,7 @@ async fn the_direnv_launcher_wraps_foreground_and_background_alike() {
         Step::Reply(vec![call(
             "fg",
             "shell",
-            json!({"command": "printf '%s:%s' \"${DIRENV_IN_ENVRC:-none}\" \"${PWD##*/}\""}),
+            json!({"command": "printf '%s:%s' \"${MH_TEST_WRAPPED:-none}\" \"${PWD##*/}\""}),
         )]),
         Step::Reply(vec![text("Ran.")]),
     ]);
@@ -473,7 +504,7 @@ async fn the_direnv_launcher_wraps_foreground_and_background_alike() {
         Step::Reply(vec![call(
             "bg",
             "shell_start",
-            json!({"command": "printf '%s:%s' \"${DIRENV_IN_ENVRC:-none}\" \"${PWD##*/}\"; sleep 30"}),
+            json!({"command": "printf '%s:%s' \"${MH_TEST_WRAPPED:-none}\" \"${PWD##*/}\"; sleep 30"}),
         )]),
         Step::Reply(vec![text("Started.")]),
     ]);
@@ -482,18 +513,29 @@ async fn the_direnv_launcher_wraps_foreground_and_background_alike() {
     let started = results(&a.log(&session).await).pop().unwrap();
     let id = job_id(&started);
 
-    // Turn 3: read what it printed.
-    llm.push([
-        Step::Reply(vec![call(
-            "read",
-            "shell_read",
-            json!({"id": id, "cursor": 0}),
-        )]),
-        Step::Reply(vec![text("Read.")]),
-    ]);
-    let (outcome, _) = run_turn(&a, &session, "Show it", None).await;
-    assert_eq!(outcome, TurnOutcome::Completed);
-    let bg = results(&a.log(&session).await).pop().unwrap();
+    // shell_start can return before direnv has launched the shell.
+    let bg = soon(async {
+        for attempt in 0.. {
+            let read = format!("read-{attempt}");
+            llm.push([
+                Step::Reply(vec![call(
+                    &read,
+                    "shell_read",
+                    json!({"id": id, "cursor": 0}),
+                )]),
+                Step::Reply(vec![text("Read.")]),
+            ]);
+            let (outcome, _) = run_turn(&a, &session, &read, None).await;
+            assert_eq!(outcome, TurnOutcome::Completed);
+            let output = results(&a.log(&session).await).pop().unwrap();
+            if !output.contains("next cursor 0]") {
+                return output;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        unreachable!()
+    })
+    .await;
     assert!(
         bg.starts_with("1:work"),
         "direnv did not wrap the background command: {bg:?}"

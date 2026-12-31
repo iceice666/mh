@@ -6,6 +6,7 @@ mod commands;
 mod files;
 mod frame;
 mod layout;
+mod profile;
 mod settings;
 mod window;
 
@@ -31,6 +32,7 @@ use uuid::Uuid;
 pub use crate::alert::{Clicked, Notifier};
 use crate::commands::Side;
 use crate::files::Files;
+pub use crate::profile::ProfileEditor;
 
 /// Before the feed is asked for again.
 const RETRY: Duration = Duration::from_secs(2);
@@ -52,6 +54,7 @@ pub struct Settings {
 }
 
 pub struct UiShellPlugin {
+    profile: Option<ProfileEditor>,
     native: bool,
     ui: UiThread,
     closed: mpsc::UnboundedSender<()>,
@@ -69,12 +72,18 @@ impl UiShellPlugin {
         state: &Path,
     ) -> Self {
         Self {
+            profile: None,
             native: false,
             notifier: alert::system(&ui),
             ui,
             closed,
             files: Files::new(config, state),
         }
+    }
+
+    pub fn with_profile(mut self, editor: ProfileEditor) -> Self {
+        self.profile = Some(editor);
+        self
     }
 
     /// Share preferences but keep the two window layouts independent.
@@ -297,6 +306,10 @@ impl Plugin for UiShellPlugin {
             actions: Arc::default(),
         });
         host.add_own(&ctx)?;
+        if let Some(editor) = self.profile.clone() {
+            let (info, page) = profile::page(editor);
+            host.add_view(&ctx, Slot::Settings, info, page)?;
+        }
         ctx.spawn(run_actions(
             ctx.clone(),
             host.clone(),
