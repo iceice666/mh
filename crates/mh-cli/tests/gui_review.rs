@@ -15,7 +15,7 @@ use mh_core::Runtime;
 use mh_profile::Paths;
 use serde_json::json;
 use ui_native_api::testing::Screen;
-use window::{Plugins, Test, remote, says};
+use window::{Plugins, Test, remote, row, says};
 
 type Env = Vec<(String, String)>;
 
@@ -189,14 +189,6 @@ fn the_changes_of_a_turn_are_reviewed() {
     );
     test.screen.shows("No changes.");
     test.wait(async move { runtime.shutdown().await });
-}
-
-/// The label of the row of a session, which can end with more about it.
-fn row(screen: &mut Screen, title: &str) -> String {
-    screen.shows(title);
-    let mut all = screen.text().into_iter();
-    all.find(|said| said == title || said.starts_with(&format!("{title}, ")))
-        .expect("the list has the session")
 }
 
 #[test]

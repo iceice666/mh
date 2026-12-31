@@ -8,19 +8,7 @@ use common::{FakeLlm, Step, call, text};
 use mh_cli::launch;
 use serde_json::json;
 use ui_native_api::testing::Screen;
-use window::Test;
-
-/// The label of the row of a session, which can end with its state.
-fn row(screen: &mut Screen, title: &str) -> String {
-    let start = format!("{title}, ");
-    let mut found = None;
-    screen.until(title, |screen| {
-        let mut all = screen.text().into_iter();
-        found = all.find(|said| said == title || said.starts_with(&start));
-        found.is_some()
-    });
-    found.expect("it was there")
-}
+use window::{Test, row};
 
 #[test]
 fn a_task_that_needs_the_user() {

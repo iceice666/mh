@@ -16,7 +16,7 @@ use mh_cli::launch;
 use mh_profile::Paths;
 use tokio::sync::mpsc;
 use ui_native_api::testing::Screen;
-use window::{Test, remote, says};
+use window::{Test, remote, row, says};
 
 /// A server in `dir/name`, with a model that follows a script.
 fn server(test: &mut Test, dir: &Path, name: &str, llm: &FakeLlm) -> (App, SocketAddr) {
@@ -28,14 +28,6 @@ fn server(test: &mut Test, dir: &Path, name: &str, llm: &FakeLlm) -> (App, Socke
     let llm = llm.clone();
     let app = test.wait(async move { app(&home, llm, plugins).await });
     (app, addr)
-}
-
-/// The label of the row of a session, which can end with its state.
-fn row(screen: &mut Screen, title: &str) -> String {
-    screen.shows(title);
-    let mut all = screen.text().into_iter();
-    all.find(|said| said == title || said.starts_with(&format!("{title}, ")))
-        .expect("the list has the session")
 }
 
 fn count(screen: &mut Screen, part: &str) -> usize {

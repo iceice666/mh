@@ -116,3 +116,16 @@ pub fn remote(test: &Test, dir: &Path, addr: SocketAddr) -> (Runtime, Plugins) {
     plugins.pop();
     (runtime, plugins)
 }
+
+/// Waits for the row of a session in the list, and gives its label, which can end with
+/// the state. The conversation can have the title before the list does.
+pub fn row(screen: &mut Screen, title: &str) -> String {
+    let start = format!("{title}, ");
+    let mut found = None;
+    screen.until(title, |screen| {
+        let mut all = screen.text().into_iter();
+        found = all.find(|said| said == title || said.starts_with(&start));
+        found.is_some()
+    });
+    found.expect("it was there")
+}
