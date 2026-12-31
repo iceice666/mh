@@ -315,7 +315,7 @@ fn machine(&self) -> String;
 - `window.toml` 裡不認識的欄位是錯誤，跟 [profile](profiles.md) 一樣。但它讀不了時視窗照常打開，用預設值，並顯示錯在哪一行，因為這個檔案是設定頁寫的。
 - `window.json` 讀不了就當成沒有。寫入是原子性的，內容變了之後等 1 秒才寫（建議值）。
 - 同一台機器開兩個視窗時，兩個檔案都是後寫的贏。
-- 預設的 agent 定義、模型、推理強度和模式不是 agent 那一端的設定。視窗記住上次選的，開新 session 時明確帶在 `SessionOpts` 上。`mh run` 還是用 profile 的 `default_model`。
+- 視窗記住上次選的 agent 定義、模型、推理強度和模式。沒選模型時，直接顯示 agent 定義的模型，沒有才用伺服器的 `default_model`；兩者都沒有就請使用者選模型。沒選強度、或模型不支援選過的強度時，預選 `medium`，沒有就用清單中的第一個支援等級。選單沒有 `Default` 項目。開新 session 時把選好的值帶在 `SessionOpts` 上。`mh run` 的行為不變。
 - 模型和強度有兩個地方可以改：輸入框底下，和 Models and accounts 那一頁。兩邊是同一個值，由 `ui-chat` 保存，透過 `UiShell` 的 `model` 互相看到。
 - 外觀有跟著系統、淺色和深色三種，預設跟著系統。
 - 改快捷鍵要一個穩定的名稱，所以 `Command` 多一個 `name`。`window.toml` 的 `[shortcuts]` 用它當 key；沒有 `name` 的 Command 不能改鍵。使用者設的快捷鍵優先於[衝突的規則](#slot)。

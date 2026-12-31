@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use contract_agent::{AgentService, KeySource, ModelInfo, ProviderInfo, Secret};
+use contract_agent::{
+    AgentInfo, AgentService, Effort, KeySource, ModelId, ModelInfo, ProviderInfo, Secret,
+};
 use contract_auth::{AccountInfo, AuthKind, AuthService, ProviderId};
 use contract_ui::{ModelChoice, Prefs, UiShell};
 use gpui::{
@@ -36,6 +38,7 @@ struct Loaded {
     /// nobody knows.
     accounts: HashMap<ProviderId, Result<Option<AccountInfo>, String>>,
     models: Vec<ModelInfo>,
+    agents: Vec<AgentInfo>,
 }
 
 struct NewKey {
@@ -127,6 +130,7 @@ impl Accounts {
         let loaded = on_runtime(&self.plugin, async move {
             let providers = agent.list_providers().await.map_err(|e| e.to_string())?;
             let models = agent.list_models().await.map_err(|e| e.to_string())?;
+            let agents = agent.list_agents().await.unwrap_or_default();
             let mut accounts = HashMap::new();
             for provider in providers.iter().filter(|p| p.auth == AuthKind::Siwc) {
                 let account = auth.status(provider.id.clone()).await;
@@ -136,6 +140,7 @@ impl Accounts {
                 providers,
                 accounts,
                 models,
+                agents,
             })
         });
         self._load = cx.spawn(async move |page, cx| {
@@ -357,31 +362,47 @@ impl Accounts {
     /// The model of the next new session, and how much it thinks. The conversation has
     /// the same choice below its text.
     fn choice(&self, cx: &mut Context<Self>) -> AnyElement {
-        let models = self.loaded.as_ref().map(|l| l.models.clone());
-        let models = models.unwrap_or_default();
-        let now = self.choice.clone();
-        let name = |model: &Option<String>| match model {
-            Some(model) => model.clone(),
-            None => "Default of the agent".to_string(),
-        };
+        let models = self
+            .loaded
+            .as_ref()
+            .map_or(&[][..], |l| l.models.as_slice());
+        let now = &self.choice;
+        let current: Option<ModelId> =
+            now.model
+                .as_deref()
+                .and_then(|id| id.parse().ok())
+                .or_else(|| {
+                    let agents = &self.loaded.as_ref()?.agents;
+                    let find = |id| agents.iter().find(|agent| agent.id.as_str() == id);
+                    now.agent
+                        .as_deref()
+                        .and_then(find)
+                        .or_else(|| find("default"))?
+                        .model
+                        .clone()
+                });
+        let name = current
+            .as_ref()
+            .map_or_else(|| "Choose model".to_string(), ModelId::to_string);
         let text = div()
             .id("chosen-model")
             .role(Role::Label)
-            .aria_label(name(&now.model))
+            .aria_label(name.clone())
             .max_w(u(300.))
             .truncate()
-            .child(name(&now.model));
+            .child(name);
         let shown = h_flex()
             .gap(u(8.))
             .text_size(u(12.))
             .font_family(cx.theme().mono_font_family.clone())
             .child(text)
             .child(icon(IconName::ChevronDown, 12.));
-        let hidden = self.prefs.models.hidden.clone();
-        let is_shown = |id: &String| !hidden.contains(id) || now.model.as_ref() == Some(id);
+        let hidden = &self.prefs.models.hidden;
+        let is_shown =
+            |id: &ModelId| Some(id) == current.as_ref() || !hidden.contains(&id.to_string());
         let ids = models
             .iter()
-            .filter(|info| is_shown(&info.id.to_string()))
+            .filter(|info| is_shown(&info.id))
             .map(|info| info.id.clone())
             .collect();
         let shell = self.shell.clone();
@@ -393,60 +414,69 @@ impl Accounts {
             // A menu keeps the items that it opens with, so it waits for them.
             .disabled(self.loaded.is_none() && self.error.is_none())
             .child(shown);
+        let info = models
+            .iter()
+            .find(|info| Some(&info.id) == current.as_ref());
+        let wanted = now.effort.clone().map(Effort);
+        let level = info.and_then(|info| info.preferred_effort(wanted.as_ref()));
+        let agent = now.agent.clone();
+        let with_effort: Vec<_> = models
+            .iter()
+            .filter(|info| {
+                wanted
+                    .as_ref()
+                    .is_some_and(|effort| info.efforts.contains(effort))
+            })
+            .map(|info| info.id.clone())
+            .collect();
+        let keep = now.effort.clone();
         let menu = ModelMenu {
             models: ids,
             recent: Vec::new(),
-            current: now.model.as_deref().and_then(|id| id.parse().ok()),
-            default: "Default of the agent",
+            current,
         }
         .popover(trigger, Anchor::BottomRight, move |model, _| {
             shell.set_model(ModelChoice {
-                model: model.map(|id| id.to_string()),
-                effort: None,
+                agent: agent.clone(),
+                model: Some(model.to_string()),
+                effort: keep.clone().filter(|_| with_effort.contains(&model)),
             });
         });
-
-        let info = models.iter().find(|info| {
-            let id = info.id.to_string();
-            now.model.as_ref() == Some(&id)
-        });
-        let efforts = info.map(|info| info.efforts.clone()).unwrap_or_default();
-        let levels = std::iter::once(None).chain(efforts.into_iter().map(|e| Some(e.0)));
-        let levels = levels.enumerate().map(|(at, level)| {
-            let title = match &level {
-                Some(level) => capital(level),
-                None => "Default".to_string(),
-            };
-            let choose = {
-                let level = level.clone();
-                cx.listener(move |page: &mut Self, _, _, _| {
-                    page.shell.set_model(ModelChoice {
-                        model: page.choice.model.clone(),
-                        effort: level.clone(),
-                    });
-                })
-            };
-            let label = format!("{title} reasoning effort");
-            let part = segment(("effort", at), label, level == now.effort, cx);
-            let part = part.child(div().text_size(u(12.)).child(title));
-            part.on_click(choose)
-        });
-        let levels = segments(cx).children(levels);
-        let rows = [
+        let mut rows = vec![
             settings::row(
                 "Default model",
                 "New sessions start with it. The window keeps your last choice.",
                 menu,
                 cx,
-            ),
-            settings::row(
-                "Reasoning effort",
-                "Models without this setting ignore it.",
-                levels,
-                cx,
-            ),
+            )
+            .into_any_element(),
         ];
-        let rows = rows.map(IntoElement::into_any_element);
+        if let Some(info) = info.filter(|info| !info.efforts.is_empty()) {
+            let levels = info.efforts.iter().enumerate().map(|(at, effort)| {
+                let title = capital(&effort.0);
+                let value = effort.0.clone();
+                let choose = cx.listener(move |page: &mut Self, _, _, _| {
+                    page.shell.set_model(ModelChoice {
+                        effort: Some(value.clone()),
+                        ..page.choice.clone()
+                    });
+                });
+                let label = format!("{title} reasoning effort");
+                let part = segment(("effort", at), label, Some(effort) == level, cx);
+                part.child(div().text_size(u(12.)).child(title))
+                    .on_click(choose)
+            });
+            let levels = segments(cx).children(levels);
+            rows.push(
+                settings::row(
+                    "Reasoning effort",
+                    "The level new sessions start with.",
+                    levels,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
         settings::rows(rows, cx).into_any_element()
     }
 

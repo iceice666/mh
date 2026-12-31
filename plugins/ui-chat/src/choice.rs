@@ -68,6 +68,7 @@ impl Choices {
     fn tell(&self) {
         let now = self.get();
         self.shell.set_model(ModelChoice {
+            agent: now.agent.map(|agent| agent.to_string()),
             model: now.model.map(|model| model.to_string()),
             effort: now.effort.map(|effort| effort.0),
         });
@@ -77,7 +78,7 @@ impl Choices {
     pub async fn follow(self) {
         let mut wanted = self.shell.model();
         while wanted.changed().await.is_ok() {
-            let ModelChoice { model, effort } = wanted.borrow_and_update().clone();
+            let ModelChoice { model, effort, .. } = wanted.borrow_and_update().clone();
             let model = model.and_then(|model| model.parse().ok());
             let effort = effort.map(Effort);
             let now = self.get();

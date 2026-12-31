@@ -62,7 +62,7 @@ fn a_picture_that_the_user_pastes() {
     assert!(test.screen.has("Picture 1: PNG, 0 KB"));
 
     // A model that takes no pictures: the window says so before the user sends it.
-    test.screen.click("Default model");
+    test.screen.click("fake/default");
     test.screen.click("fake/blind");
     test.screen
         .shows("The model of this session does not take these pictures.");

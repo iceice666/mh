@@ -1127,7 +1127,14 @@ impl Deref for Handle {
 #[async_trait]
 impl AgentService for Handle {
     async fn list_agents(&self) -> Result<Vec<AgentInfo>> {
-        Ok(AgentRegistry::list(self))
+        let default = self.llm.default_model();
+        let mut agents = AgentRegistry::list(self);
+        for agent in &mut agents {
+            if agent.model.is_none() {
+                agent.model = default.clone();
+            }
+        }
+        Ok(agents)
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {

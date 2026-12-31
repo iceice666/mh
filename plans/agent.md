@@ -316,7 +316,7 @@ pub struct AgentDef {
 - `AgentDef` 是純資料，所以 Rust 和 TS 插件都能註冊。
 - `ToolFilter` 是一份 tool 名稱的允許清單，或「全部」。
 - 需要改變 loop 行為的 agent，由同一個插件監聽 `context.build` 和 `tool.before`，再依事件上的 `agent` 決定要不要介入。
-- `AgentService::list_agents` 回傳的就是這份清單。
+- `AgentService::list_agents` 回傳這份清單；定義沒指定模型時，回報伺服器的 `default_model`。
 
 ## Session 事件
 

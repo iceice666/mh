@@ -18,18 +18,22 @@ pub struct ModelMenu {
     pub models: Vec<ModelId>,
     pub recent: Vec<ModelId>,
     pub current: Option<ModelId>,
-    pub default: &'static str,
 }
 
-type Choose = Rc<dyn Fn(Option<ModelId>, &mut App)>;
+type Choose = Rc<dyn Fn(ModelId, &mut App)>;
 
 impl ModelMenu {
     pub fn popover(
-        self,
+        mut self,
         trigger: Button,
         anchor: Anchor,
-        choose: impl Fn(Option<ModelId>, &mut App) + 'static,
+        choose: impl Fn(ModelId, &mut App) + 'static,
     ) -> AnyElement {
+        if let Some(id) = &self.current
+            && !self.models.contains(id)
+        {
+            self.models.push(id.clone());
+        }
         let menu = Rc::new(self);
         let choose: Choose = Rc::new(choose);
         Popover::new("model-menu")
@@ -48,7 +52,7 @@ impl ModelMenu {
                             InputEvent::Change => cx.notify(),
                             InputEvent::PressEnter { .. } => {
                                 if let Some(id) = picker.matches(cx).first() {
-                                    picker.select(Some((*id).clone()), window, cx);
+                                    picker.select((*id).clone(), window, cx);
                                 }
                             }
                             _ => {}
@@ -99,7 +103,7 @@ impl Picker {
         models
     }
 
-    fn select(&self, id: Option<ModelId>, window: &mut Window, cx: &mut Context<Self>) {
+    fn select(&self, id: ModelId, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.popup.update(cx, |popup, cx| popup.dismiss(window, cx));
         (self.choose)(id, cx);
     }
@@ -143,19 +147,17 @@ impl Render for Picker {
             }))
         });
         let mut models = v_flex().id("models").flex_1().min_h_0().overflow_y_scroll();
-        let item = |i, id: Option<ModelId>| {
-            let label = id
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| self.menu.default.into());
-            let text = match (&id, &self.provider) {
-                (Some(id), Some(_)) => id.model.clone(),
-                _ => label.clone(),
+        let item = |i, id: ModelId| {
+            let label = id.to_string();
+            let text = if self.provider.is_some() {
+                id.model.clone()
+            } else {
+                label.clone()
             };
             row(
                 ("model", i),
                 label,
-                id == self.menu.current,
+                Some(&id) == self.menu.current.as_ref(),
                 div().truncate().child(text),
             )
             .flex_none()
@@ -165,9 +167,6 @@ impl Render for Picker {
         };
         let matches = self.matches(cx);
         let all = self.search.read(cx).value().trim().is_empty() && self.provider.is_none();
-        if all {
-            models = models.child(item(0, None));
-        }
         let mut recent = all
             && matches
                 .first()
@@ -188,7 +187,7 @@ impl Render for Picker {
                 models = models.child(heading("Other models"));
                 recent = false;
             }
-            models = models.child(item(i + 1, Some(id.clone())));
+            models = models.child(item(i, id.clone()));
         }
         let left = v_flex()
             .w_1_3()

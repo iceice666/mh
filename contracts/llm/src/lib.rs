@@ -73,6 +73,17 @@ pub struct ModelInfo {
     pub images: Option<Vec<String>>,
 }
 
+impl ModelInfo {
+    /// The effort to preselect in a picker: the user's level if supported, then
+    /// `medium`, then the first level advertised by the model.
+    pub fn preferred_effort(&self, wanted: Option<&Effort>) -> Option<&Effort> {
+        wanted
+            .and_then(|wanted| self.efforts.iter().find(|effort| *effort == wanted))
+            .or_else(|| self.efforts.iter().find(|effort| effort.0 == "medium"))
+            .or_else(|| self.efforts.first())
+    }
+}
+
 /// A picture for the model.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {

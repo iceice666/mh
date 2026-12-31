@@ -1331,18 +1331,18 @@ impl Chat {
         if (text.trim().is_empty() && images.is_empty()) || self.is_sending {
             return;
         }
-        let start = Start {
-            agent: Some(self.agent_of_now()),
-            model: self.choice.model.clone(),
-            effort: self.choice.effort.clone(),
-            mode: self.choice.mode,
-            cwd: self.directory.read(cx).value(cx),
-            worktree: self.tree.read(cx).value(),
-        };
         let start = if self.session.is_some() {
             Start::default()
         } else {
-            start
+            let (model, effort, mode) = self.settings();
+            Start {
+                agent: Some(self.agent_of_now()),
+                model,
+                effort,
+                mode,
+                cwd: self.directory.read(cx).value(cx),
+                worktree: self.tree.read(cx).value(),
+            }
         };
         let new = Prompt::new(self.session.clone(), start, text, images, busy);
         let prompt = match self.prompt.take() {
@@ -1592,9 +1592,8 @@ impl Chat {
             .into_any_element()
     }
 
-    /// The model, the effort and the mode of the session on the screen, or of the next
-    /// new one.
-    fn settings(&self) -> (Option<ModelId>, Option<Effort>, Mode) {
+    /// The explicit choices, before resolving the defaults.
+    fn selected(&self) -> (Option<ModelId>, Option<Effort>, Mode) {
         match self.session {
             None => (
                 self.choice.model.clone(),
@@ -1606,6 +1605,34 @@ impl Chat {
                 (of.model.clone(), of.effort.clone(), of.mode)
             }
         }
+    }
+
+    /// What the session uses, or what will be sent when the next one is created.
+    fn settings(&self) -> (Option<ModelId>, Option<Effort>, Mode) {
+        let (model, effort, mode) = self.selected();
+        let model = self.model_or_default(model);
+        let effort = if self.session.is_none() {
+            match self.info(&model) {
+                Some(info) => info.preferred_effort(effort.as_ref()).cloned(),
+                // An explicit choice still works before the catalog comes in.
+                None if !self.is_listed => effort,
+                None => None,
+            }
+        } else {
+            effort
+        };
+        (model, effort, mode)
+    }
+
+    fn model_or_default(&self, model: Option<ModelId>) -> Option<ModelId> {
+        model.or_else(|| {
+            let agent = self.agent_of_now();
+            self.agents
+                .iter()
+                .find(|info| info.id == agent)?
+                .model
+                .clone()
+        })
     }
 
     /// A menu keeps the items that it opens with. So one with the models or the agents
@@ -1665,8 +1692,7 @@ impl Chat {
         menu.into_any_element()
     }
 
-    /// What the list of the models says about a model. `None` is the default one, which
-    /// the window does not know.
+    /// What the list of the models says about a model.
     fn info(&self, model: &Option<ModelId>) -> Option<&ModelInfo> {
         let model = model.as_ref()?;
         self.models.iter().find(|info| info.id == *model)
@@ -1678,11 +1704,12 @@ impl Chat {
         effort: Option<Effort>,
         cx: &mut Context<Self>,
     ) {
-        // A level that the new model does not have would be refused.
-        let has = |info: &ModelInfo| effort.as_ref().is_some_and(|e| info.efforts.contains(e));
-        let effort = effort
-            .clone()
-            .filter(|_| self.info(&model).is_some_and(has));
+        let used = self.model_or_default(model.clone());
+        let info = self.info(&used);
+        let effort = effort.filter(|level| info.is_some_and(|info| info.efforts.contains(level)));
+        let applied = info
+            .and_then(|info| info.preferred_effort(effort.as_ref()))
+            .cloned();
         self.choices.change(|choice| {
             choice.use_model(model.clone());
             choice.effort = effort.clone();
@@ -1690,7 +1717,7 @@ impl Chat {
         if let Some(session) = self.session.clone() {
             let (agent, shell) = (self.agent.clone(), self.shell.clone());
             drop(on_runtime(&self.plugin, async move {
-                if let Err(error) = agent.set_model(session, model, effort).await {
+                if let Err(error) = agent.set_model(session, model, applied).await {
                     shell.notify(format!("The model was not changed: {error}"));
                 }
             }));
@@ -1712,10 +1739,11 @@ impl Chat {
     }
 
     fn model_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (current, effort, _) = self.settings();
+        let (current, _, _) = self.settings();
+        let (_, effort, _) = self.selected();
         let label = |model: &Option<ModelId>| match model {
             Some(model) => model.to_string(),
-            None => "Default model".to_string(),
+            None => "Choose model".to_string(),
         };
         let hidden = &self.prefs.models.hidden;
         let is_shown = |model: &ModelId| {
@@ -1743,10 +1771,11 @@ impl Chat {
             models,
             recent: self.choice.recent.clone(),
             current,
-            default: "Default model",
         }
         .popover(button, Anchor::BottomLeft, move |model, cx| {
-            let _ = chat.update(cx, |chat, cx| chat.set_model(model, effort.clone(), cx));
+            let _ = chat.update(cx, |chat, cx| {
+                chat.set_model(Some(model), effort.clone(), cx)
+            });
         })
     }
 
@@ -1758,29 +1787,31 @@ impl Chat {
 
     /// The reasoning effort, for a model that has levels.
     fn effort_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (model, current, _) = self.settings();
+        let (_, current, _) = self.settings();
+        let (model, _, _) = self.selected();
         let efforts = self.efforts().to_vec();
         if efforts.is_empty() {
             return None;
         }
-        let label = |effort: &Option<Effort>| match effort {
-            Some(effort) => format!("Effort {effort}"),
-            None => "Default effort".to_string(),
-        };
+        let label = current.as_ref().map_or_else(
+            || "Choose effort".into(),
+            |effort| format!("Effort {effort}"),
+        );
         let chat = cx.weak_entity();
-        let short = current.as_ref().map(|effort| effort.to_string());
-        let short = short.unwrap_or_else(|| "default effort".to_string());
+        let short = current
+            .as_ref()
+            .map_or_else(|| "effort".into(), Effort::to_string);
         let shown = div().text_color(colors(cx).muted);
         let shown = shown.child(format!("\u{b7} {short}"));
-        let button = chooser("effort", label(&current), shown, cx).pl(u(2.));
+        let button = chooser("effort", label, shown, cx).pl(u(2.));
         let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-            let all = std::iter::once(None).chain(efforts.iter().cloned().map(Some));
-            for effort in all {
+            for effort in &efforts {
                 let (chat, model, new) = (chat.clone(), model.clone(), effort.clone());
-                let item = PopupMenuItem::new(label(&effort)).checked(effort == current);
+                let item = PopupMenuItem::new(format!("Effort {effort}"))
+                    .checked(Some(effort) == current.as_ref());
                 menu = menu.item(item.on_click(move |_, _, cx| {
                     let (model, new) = (model.clone(), new.clone());
-                    let _ = chat.update(cx, |chat, cx| chat.set_model(model, new, cx));
+                    let _ = chat.update(cx, |chat, cx| chat.set_model(model, Some(new), cx));
                 }));
             }
             menu
@@ -1789,7 +1820,7 @@ impl Chat {
     }
 
     fn mode_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (_, _, current) = self.settings();
+        let (_, _, current) = self.selected();
         let chat = cx.weak_entity();
         let shown = h_flex()
             .gap(u(5.))
@@ -1819,8 +1850,7 @@ impl Chat {
             return None;
         }
         let c = colors(cx);
-        // The window does not know which model is the default one, but the last reply
-        // says who wrote it.
+        // The last reply also identifies the model if nothing else does.
         let model = self.settings().0.or(self.transcript.answered_by.clone());
         let window = self.info(&model).and_then(|info| info.context_window);
         let text = match window {

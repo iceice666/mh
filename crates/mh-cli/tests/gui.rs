@@ -842,9 +842,11 @@ fn the_model_and_the_mode_of_a_session() {
     test.screen.set_in_front(true);
     test.screen.shows("No session yet.");
 
-    // A model that has levels shows the menu for them.
-    assert!(!test.screen.has("Default effort"));
-    test.screen.click("Default model");
+    // The configured model and its first supported level are already selected.
+    test.screen.shows("Effort low");
+    test.screen.click("fake/default");
+    test.screen.shows("fake/plain");
+    assert!(!test.screen.can_click("Default model"));
     test.screen.write("OTHER");
     test.screen.shows("other/hidden");
     test.screen
@@ -860,7 +862,9 @@ fn the_model_and_the_mode_of_a_session() {
     test.screen.shows("fake/default");
     assert!(!test.screen.has("fake/plain"));
     test.screen.press("enter");
-    test.screen.click("Default effort");
+    test.screen.click("Effort low");
+    test.screen.shows("Effort high");
+    assert!(!test.screen.can_click("Default effort"));
     test.screen.click("Effort high");
     test.screen.shows("Effort high");
     test.screen.click("Ask before changes");
@@ -912,13 +916,64 @@ fn the_model_and_the_mode_of_a_session() {
     test.wait(async move { runtime.shutdown().await });
 }
 
+#[test]
+fn the_selectors_apply_concrete_defaults() {
+    use contract_agent::{Effort, ModelInfo};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    let model = |id: &str, efforts: &[&str]| ModelInfo {
+        id: id.parse().unwrap(),
+        context_window: None,
+        efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
+        images: None,
+    };
+    *llm.models.lock().unwrap() = vec![
+        model("fake/default", &["low", "medium", "high"]),
+        model("fake/other", &["low", "high"]),
+    ];
+    llm.push([
+        Step::Reply(vec![text("First.")]),
+        Step::Reply(vec![text("Second.")]),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+    test.screen.shows("Effort medium");
+    test.screen.click("Message");
+    test.screen.write("One");
+    test.screen.press("enter");
+    test.screen.shows("Answer: First.");
+    let request = llm.last_request();
+    assert_eq!(
+        (request.model.to_string(), request.effort),
+        ("fake/default".into(), Some(Effort("medium".into())))
+    );
+    test.screen.shows("The turn is done.");
+
+    test.screen.click("fake/default");
+    test.screen.click("fake/other");
+    test.screen.shows("Now with fake/other, effort low");
+    test.screen.shows("Effort low");
+    test.screen.click("Message");
+    test.screen.write("Two");
+    test.screen.press("enter");
+    test.screen.shows("Answer: Second.");
+    assert_eq!(llm.last_request().effort, Some(Effort("low".into())));
+    test.wait(async move { runtime.shutdown().await });
+}
+
 /// A menu keeps the items that it opens with. So nobody can open the ones with the models
 /// and the agents before the agent has said what they are.
 #[test]
 fn the_menus_wait_for_their_items() {
     let dir = tempfile::tempdir().unwrap();
     let mut test = Test::new(Screen::new());
-    let llm = FakeLlm::default();
+    let llm = FakeLlm {
+        no_default_model: true,
+        ..FakeLlm::default()
+    };
     *llm.models.lock().unwrap() = vec![contract_agent::ModelInfo {
         id: "fake/late".parse().unwrap(),
         context_window: None,
@@ -930,15 +985,15 @@ fn the_menus_wait_for_their_items() {
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200.0, 800.0);
     test.screen.shows("No session yet.");
-    test.screen.shows("Default model");
-    assert!(!test.screen.can_click("Default model"));
+    test.screen.shows("Choose model");
+    assert!(!test.screen.can_click("Choose model"));
     assert!(!test.screen.can_click("Agent default"));
     // The mode has nothing to wait for.
     assert!(test.screen.can_click("Ask before changes"));
     // The page of the settings has the same menu.
     test.screen.click("Settings");
     test.screen.click("Models and accounts");
-    test.screen.shows("Default of the agent");
+    test.screen.shows("Choose model");
     assert!(!test.screen.can_click("Choose the default model"));
 
     drop(held);
@@ -946,7 +1001,8 @@ fn the_menus_wait_for_their_items() {
     test.screen.click("fake/late");
     test.screen.press("escape");
     test.screen.click("fake/late");
-    test.screen.click("Default model");
+    assert!(!test.screen.can_click("Choose model"));
+    test.screen.press("escape");
     test.screen.click("Agent default");
     test.screen.shows("Agent explore");
     test.wait(async move { runtime.shutdown().await });
@@ -1105,6 +1161,7 @@ fn the_keys_and_the_models_in_the_settings() {
     *llm.models.lock().unwrap() = vec![
         model("fake/default", &["low", "high"]),
         model("fake/plain", &[]),
+        model("fake/other", &[]),
     ];
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
@@ -1143,7 +1200,7 @@ fn the_keys_and_the_models_in_the_settings() {
         written.contains("hidden = [\"fake/plain\"]")
     });
     test.screen.click("Close the settings");
-    test.screen.click("Default model");
+    test.screen.click("fake/default");
     test.screen.shows("fake/default");
     assert!(!test.screen.has("fake/plain"));
     test.screen.press("escape");
@@ -1151,7 +1208,8 @@ fn the_keys_and_the_models_in_the_settings() {
     // The model of the next session is the same here and in the conversation.
     test.screen.press("secondary-,");
     test.screen.click("Models and accounts");
-    test.screen.shows("Default of the agent");
+    test.screen.shows("Low reasoning effort");
+    assert!(!test.screen.has("Default reasoning effort"));
     test.screen.click("Choose the default model");
     test.screen.click("fake/default");
     test.screen.click("High reasoning effort");
@@ -1165,14 +1223,13 @@ fn the_keys_and_the_models_in_the_settings() {
         1
     );
     test.screen.click("fake/default");
-    test.screen.click("Default model");
+    test.screen.click("fake/other");
+    test.screen.shows("Session usage, fake/other");
     test.screen
         .until("no levels", |screen| !screen.has("Effort high"));
-    test.screen
-        .until("no model", |screen| !screen.has("fake/default"));
     test.screen.press("secondary-,");
     test.screen.click("Models and accounts");
-    test.screen.shows("Default of the agent");
+    test.screen.shows("fake/other");
     assert!(!test.screen.has("High reasoning effort"));
     test.wait(async move { runtime.shutdown().await });
 }

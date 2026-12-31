@@ -523,6 +523,7 @@ pub type Result<T, E = AgentError> = std::result::Result<T, E>;
 /// A request that has begun is finished also when its future is dropped.
 #[async_trait]
 pub trait AgentService: Send + Sync {
+    /// For an agent without its own model, reports the server's default model.
     async fn list_agents(&self) -> Result<Vec<AgentInfo>>;
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;
 
