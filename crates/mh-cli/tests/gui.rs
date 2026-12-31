@@ -839,6 +839,108 @@ fn the_menus_wait_for_their_items() {
     test.wait(async move { runtime.shutdown().await });
 }
 
+/// A `/` at the start of the input lists the commands above it. The user picks one,
+/// and the text goes with it.
+#[test]
+fn a_command_after_a_slash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    llm.push([
+        Step::Reply(vec![text("The limit is 10.")]),
+        Step::Reply(vec![text("The user asked for the limit, which is 10.")]),
+        Step::Reply(vec![text("You are welcome.")]),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1300.0, 1000.0);
+
+    // A new session lists them too. A click runs one and takes the text away.
+    test.screen.click("Message");
+    test.screen.write("/open the set");
+    test.screen.until("the list of the commands", |screen| {
+        screen.has("Command Open the settings")
+    });
+    test.screen.shows("Commands that fit");
+    test.screen.click("Command Open the settings");
+    test.screen.shows("Close the settings");
+    test.screen.click("Close the settings");
+    test.screen.until("no text of the command", |screen| {
+        !screen.has("/open the set")
+    });
+    assert!(!test.screen.has("Commands that fit"));
+
+    // A `/` that fits no command is a text, and Enter sends it.
+    test.screen.click("Message");
+    test.screen.write("/etc/hosts");
+    assert!(!test.screen.has("Commands that fit"));
+    test.screen.press("enter");
+    test.screen.shows("Answer: The limit is 10.");
+
+    // A session has the commands of the agent too, in the same list.
+    test.screen.click("Message");
+    test.screen.write("/summ");
+    test.screen
+        .until("the command of the conversation", |screen| {
+            screen.has("Command Summarise the conversation for the model")
+        });
+    test.screen.press("enter");
+    test.screen
+        .shows("The model goes on from a summary of what is above");
+    assert!(!test.screen.has("Commands that fit"));
+    test.screen.click("Message");
+    test.screen.write("Thanks");
+    test.screen.press("enter");
+    test.screen.shows("Answer: You are welcome.");
+    let request = llm.last_request();
+    assert_eq!(request.messages.len(), 2);
+    let first = format!("{:?}", request.messages[0]);
+    assert!(
+        first.contains("The user asked for the limit, which is 10."),
+        "{first}"
+    );
+
+    // The arrow keys move over the list, whichever commands it has. The one that is
+    // picked runs.
+    test.screen.click("Message");
+    test.screen.write("/plugin ui-t");
+    test.screen.until("two commands of the agent", |screen| {
+        screen
+            .text()
+            .iter()
+            .filter(|said| said.starts_with("Command ") && said.contains("plugin ui-t"))
+            .count()
+            == 2
+    });
+    let listed: Vec<String> = test
+        .screen
+        .text()
+        .into_iter()
+        .filter(|said| said.starts_with("Command ") && said.contains("plugin ui-t"))
+        .collect();
+    let second = listed[1].trim_start_matches("Command ").to_string();
+    let name = second.rsplit(' ').next().unwrap().to_string();
+    let first = listed[0].trim_start_matches("Command ").to_string();
+    let other = first.rsplit(' ').next().unwrap().to_string();
+    test.screen.press("down");
+    test.screen.press("enter");
+    test.screen.until("the second one runs", |_| {
+        active(&runtime, &name) == PluginState::Disabled
+    });
+    assert_eq!(active(&runtime, &other), PluginState::Active);
+    assert!(!test.screen.has("Commands that fit"));
+
+    // Escape leaves the list, and the text goes with it.
+    test.screen.click("Message");
+    test.screen.write("/plugin ui-t");
+    test.screen
+        .until("the list again", |screen| screen.has("Commands that fit"));
+    test.screen.press("escape");
+    assert!(!test.screen.has("Commands that fit"));
+    assert!(!test.screen.has("/plugin ui-t"));
+    test.wait(async move { runtime.shutdown().await });
+}
+
 /// The agent `explore` can only look.
 #[test]
 fn a_session_with_another_agent() {

@@ -93,6 +93,9 @@ pub(crate) struct Shared {
     model: watch::Sender<ModelChoice>,
     inserts: broadcast::Sender<(Option<SessionId>, Insert)>,
     messages: broadcast::Sender<(SessionId, Seq)>,
+    /// The commands that the window lists. `window::Shell` has them, and sends them
+    /// here for the plugins of the window.
+    commands: watch::Sender<Vec<Contribution>>,
     pub notifier: Arc<dyn Notifier>,
 }
 
@@ -225,6 +228,7 @@ impl Plugin for UiShellPlugin {
             model: watch::Sender::default(),
             inserts: broadcast::Sender::new(INSERTS),
             messages: broadcast::Sender::new(INSERTS),
+            commands: watch::Sender::default(),
             notifier: self.notifier.clone(),
         });
         // What changed in the last second is written when the plugin stops.
@@ -543,6 +547,17 @@ impl UiShell for Host {
     fn alert(&self, alert: Alert) {
         self.ui.send(move |cx| {
             window::update(cx, |shell, window, cx| shell.alert(alert, window, cx));
+        });
+    }
+
+    fn commands(&self) -> watch::Receiver<Vec<Contribution>> {
+        self.shared.commands.subscribe()
+    }
+
+    fn run_command(&self, id: &ContributionId) {
+        let id = id.clone();
+        self.ui.send(move |cx| {
+            window::update(cx, |shell, _, cx| shell.run_command(&id, cx));
         });
     }
 }

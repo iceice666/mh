@@ -660,6 +660,11 @@ fn scenes(studio: &mut Studio, mh: &Path, dotfiles: &Path) -> anyhow::Result<()>
     studio.drawing.press("secondary-shift-p", "")?;
     studio.picture("commands")?;
     studio.drawing.press("escape", "")?;
+    // The same commands above the input, after a `/`.
+    studio.drawing.click("Message")?;
+    studio.drawing.press("", "/the")?;
+    studio.picture("slash")?;
+    studio.drawing.press("secondary-a backspace", "")?;
     studio.show(None);
     studio.picture("new-session")?;
     for (menu, name) in [("Agent default", "menu-agent"), (MODEL, "menu-model")] {

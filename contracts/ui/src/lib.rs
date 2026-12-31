@@ -320,6 +320,14 @@ pub trait UiShell: Send + Sync {
     /// the system when it is not in front, with one in the window when the user looks
     /// at another session, and not at all when the user looks at this one.
     fn alert(&self, alert: Alert);
+
+    /// The commands that the window lists, each time they change: the ones of the
+    /// window first, then the ones of the agent. It is the same list that the palette
+    /// of `secondary-shift-p` shows.
+    fn commands(&self) -> watch::Receiver<Vec<Contribution>>;
+    /// Runs one of the [`commands`](Self::commands), as a click in the list would.
+    /// Nothing happens for a command that is not there any more.
+    fn run_command(&self, id: &ContributionId);
 }
 
 /// For plugins on the side of the agent, which can be a server without a window.

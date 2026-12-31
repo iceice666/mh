@@ -77,6 +77,15 @@ impl Contributions {
             .filter_map(|(side, c)| command(c).map(|command| (side, &c.id, command)))
     }
 
+    /// The commands, in the order of the list, for a plugin of the window that shows
+    /// them too, like the list after a `/` in the input of a conversation.
+    pub fn command_list(&self) -> Vec<Contribution> {
+        self.all()
+            .filter(|(_, c)| command(c).is_some())
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
     pub fn status_items(&self) -> impl Iterator<Item = (Side, &ContributionId, &StatusItem)> {
         self.all().filter_map(|(side, c)| match &c.item {
             DataContribution::StatusItem(item) => Some((side, &c.id, item)),

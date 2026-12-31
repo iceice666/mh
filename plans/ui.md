@@ -241,6 +241,12 @@ fn reveal(&self, name: &str);
 fn insert(&self, session: Option<SessionId>, item: Insert);
 fn inserts(&self) -> broadcast::Receiver<(Option<SessionId>, Insert)>;
 
+/// 視窗列出的 Command，有改動就送一份全新的：視窗自己的在前，agent 的在後，跟 Command
+/// 清單同一個順序。
+fn commands(&self) -> watch::Receiver<Vec<Contribution>>;
+/// 執行其中一個，跟清單上點一下一樣。已經不在清單上的話什麼都不做。
+fn run_command(&self, id: &ContributionId);
+
 pub enum Insert {
     Text(String),
     /// 步驟 7：一個檔案的路徑。
@@ -254,6 +260,7 @@ pub enum Insert {
 
 - `ui-chat` 的「Review changes」呼叫 `reveal("review")`，不用知道 `ui-review` 有沒有載入。
 - `ui-review` 的留言、`ui-files` 的「加到對話」和 `ui-terminal` 選取的文字都走 `insert`。`ui-chat` 把它們顯示成輸入框上的小卡片，送出時轉成文字。
+- `ui-chat` 的 `/` 從 `commands()` 拿到跟 Command 清單同一份的內容，選了之後用 `run_command` 執行。所以清單上有哪些 Command，它不用知道。
 
 ## 外觀
 
@@ -400,7 +407,7 @@ pub struct Alert {
 - 排著的訊息列在輸入框上面。每一則可以移除、拿回輸入框修改，或改成插話。
 - Turn 被取消或失敗時，退回的訊息回到輸入框，接在草稿後面。
 - 輸入框是空的時，上下鍵叫出這個 session 送過的訊息。
-- 打 `/` 列出 Command，跟 `secondary-shift-p` 是同一份清單。
+- 打 `/` 在輸入框上面列出 Command，跟 `secondary-shift-p` 是同一份清單，順序也一樣，也帶著使用者自己改過的快捷鍵。每個詞都要在標題或名稱裡，不管大小寫和順序。上下鍵移動，Enter 執行，Esc 收起；執行或收起之後，`/` 和後面的文字一起消失。一個都不符合時不是清單，那一行照原樣是一則訊息。清單一次顯示 8 個，其他的寫在最後一行。
 - 輸入框底下有一排：agent 定義、模型和推理強度、[模式](agent.md#模式和記住的規則)、context 用了多少、Stop 或 Send。Agent 定義只有新的 session 可以改。
 - 模型選單可以搜尋，照 provider 分組，最近用過的排在最上面。設定頁可以隱藏用不到的模型。不能調強度的模型不顯示強度。
 - 選單的內容在打開的那一刻就定了。所以 agent 定義和模型的選單，要等 agent 說過它有哪些之後才能按，設定頁上的那一個也一樣。

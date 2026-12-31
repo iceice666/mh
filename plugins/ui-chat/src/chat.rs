@@ -9,7 +9,9 @@ use contract_agent::{
     UnqueueReason, WhenBusy,
 };
 use contract_remote::Connections;
-use contract_ui::{Insert, Prefs, UiShell, WhileBusy};
+use contract_ui::{
+    Command, Contribution, ContributionId, DataContribution, Insert, Prefs, UiShell, WhileBusy,
+};
 use contract_workspace::{RestorePoint, Scope, WorkspaceService};
 use gpui::{
     Anchor, AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Div, Entity,
@@ -20,8 +22,9 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{
-    Enter, InputEvent, MoveDown, MoveUp, Position, Textarea, TextareaState,
+    Enter, Escape, InputEvent, MoveDown, MoveUp, Position, Textarea, TextareaState,
 };
+use gpui_component::kbd::Kbd;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::progress::ProgressCircle;
@@ -49,6 +52,8 @@ const DRAFTS: &str = "chat.drafts";
 const REVIEW: &str = "review";
 /// How many files the list after an `@` has.
 const MAX_FOUND: u32 = 8;
+/// How many commands the list after a `/` shows.
+const MAX_COMMANDS: usize = 8;
 /// The name of a new session in the drafts.
 const NEW: &str = "";
 
@@ -121,6 +126,10 @@ pub struct Chat {
     found: Vec<PathBuf>,
     /// The number of the newest search. Answers to older ones are dropped.
     search: u64,
+    /// The commands of the window and of the agent, in the order of the list.
+    commands: Vec<Contribution>,
+    /// Which command of the list after a `/` is picked, counted from 0.
+    command_at: usize,
     /// The last turn that ended in the part of the conversation that was there
     /// before. Its row gets the number of the files that it changed.
     ended: Option<TurnId>,
@@ -133,7 +142,7 @@ pub struct Chat {
     /// The place that the drafts belong to.
     place: String,
     placed: watch::Receiver<String>,
-    _tasks: [Task<()>; 6],
+    _tasks: [Task<()>; 7],
     _models: Task<()>,
     _inputs: [Subscription; 2],
 }
@@ -189,6 +198,8 @@ impl Chat {
                 chat.submit(*secondary, window, cx);
             }
             InputEvent::Change => {
+                // The list after a `/` starts over at its first command.
+                chat.command_at = 0;
                 chat.keep_draft(cx);
                 chat.find(cx);
             }
@@ -288,6 +299,20 @@ impl Chat {
                 }
             }
         });
+        // The commands of the window and of the agent, for the list after a `/`.
+        let mut listed = shell.commands();
+        let follow_commands = cx.spawn(async move |chat, cx| {
+            loop {
+                let now = listed.borrow_and_update().clone();
+                let set = chat.update(cx, |chat: &mut Self, cx| {
+                    chat.commands = now;
+                    cx.notify();
+                });
+                if set.is_err() || listed.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
         let placed = shell.place();
         let place = placed.borrow().clone();
         let kept = drafts(&shell);
@@ -322,6 +347,8 @@ impl Chat {
             tree,
             found: Vec::new(),
             search: 0,
+            commands: Vec::new(),
+            command_at: 0,
             ended: None,
             wanted: None,
             home: None,
@@ -333,6 +360,7 @@ impl Chat {
                 take_inserts,
                 take_messages,
                 follow_place,
+                follow_commands,
             ],
             _models: Task::ready(()),
             _inputs: [on_input, on_directory],
@@ -394,8 +422,11 @@ impl Chat {
         self.load_models(cx);
         self.load_home(cx);
         let (lines, hint) = match session.is_some() {
-            true => (2, "Reply \u{2014} @ adds a file"),
-            false => (4, "Describe the task \u{2014} drop pictures anywhere"),
+            true => (2, "Reply \u{2014} @ adds a file, / runs a command"),
+            false => (
+                4,
+                "Describe the task \u{2014} @ adds a file, / runs a command, drop pictures anywhere",
+            ),
         };
         self.input.update(cx, |input, cx| {
             input.set_auto_grow(lines, 12, cx);
@@ -669,6 +700,128 @@ impl Chat {
             .border_color(c.edge)
             .bg(cx.theme().popover)
             .children(rows);
+        Some(list.into_any_element())
+    }
+
+    /// The commands that fit to what the user has typed after a `/` at the start of the
+    /// text. Empty when there is no such `/`.
+    fn fitting_commands(&self, cx: &Context<Self>) -> Vec<&Contribution> {
+        let text = self.input.read(cx).value().to_string();
+        let Some(query) = command_query(&text) else {
+            return Vec::new();
+        };
+        self.commands
+            .iter()
+            .filter(|contribution| match &contribution.item {
+                DataContribution::Command(command) => fits(command, query),
+                DataContribution::StatusItem(_) => false,
+            })
+            .collect()
+    }
+
+    /// The command that the user picked in the list after a `/`.
+    fn picked_command(&self, cx: &Context<Self>) -> Option<ContributionId> {
+        let fitting = self.fitting_commands(cx);
+        let at = self.command_at.min(fitting.len().checked_sub(1)?);
+        fitting.get(at).map(|contribution| contribution.id.clone())
+    }
+
+    /// Moves the picked command of the list after a `/`. Returns whether the list was
+    /// there.
+    fn pick_command(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
+        let count = self.fitting_commands(cx).len() as isize;
+        if count == 0 {
+            return false;
+        }
+        let now = (self.command_at as isize).min(count - 1);
+        self.command_at = now.saturating_add(step).rem_euclid(count) as usize;
+        cx.notify();
+        true
+    }
+
+    /// Runs a command, and takes the `/` and what the user typed after it away.
+    fn run_command(&mut self, id: ContributionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_at = 0;
+        self.input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        self.keep_draft(cx);
+        self.shell.run_command(&id);
+        cx.notify();
+    }
+
+    /// Takes the list after a `/` away, with the text that made it. Returns whether the
+    /// list was there.
+    fn leave_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.fitting_commands(cx).is_empty() {
+            return false;
+        }
+        self.command_at = 0;
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.keep_draft(cx);
+        cx.notify();
+        true
+    }
+
+    /// The commands to choose from, above the input.
+    fn commands_found(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let fitting = self.fitting_commands(cx);
+        if fitting.is_empty() {
+            return None;
+        }
+        let c = colors(cx);
+        let picked = self.command_at.min(fitting.len() - 1);
+        let mut rows = Vec::new();
+        for (at, contribution) in fitting.iter().take(MAX_COMMANDS).enumerate() {
+            let DataContribution::Command(command) = &contribution.item else {
+                continue;
+            };
+            let title = command.title.clone();
+            let keys = command.shortcut.as_deref().and_then(look::keys);
+            let id = contribution.id.clone();
+            let pick = cx.listener(move |chat: &mut Self, _, window, cx| {
+                chat.run_command(id.clone(), window, cx);
+            });
+            let content = h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(u(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(u(13.))
+                        .child(title.clone()),
+                )
+                .children(keys.map(Kbd::new));
+            let label = format!("Command {title}");
+            let row = look::row(("command", at), label, at == picked, content);
+            rows.push(row.h(u(28.)).on_click(pick));
+        }
+        let more = fitting.len().saturating_sub(MAX_COMMANDS);
+        let rest = (more > 0).then(|| {
+            div()
+                .px(u(8.))
+                .py(u(4.))
+                .text_size(u(12.))
+                .text_color(c.muted)
+                .child(format!("and {more} more"))
+        });
+        let list = v_flex()
+            .id("commands-found")
+            .role(Role::Group)
+            .aria_label("Commands that fit")
+            .w_full()
+            .p(u(4.))
+            .rounded(u(8.))
+            .border_1()
+            .border_color(c.edge)
+            .bg(cx.theme().popover)
+            .children(rows)
+            .children(rest);
         Some(list.into_any_element())
     }
 
@@ -1023,6 +1176,11 @@ impl Chat {
     /// Enter in the input. With the other key, a message for a running turn goes the
     /// other way than the settings say.
     fn submit(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The command of the list after a `/` runs instead of sending the message.
+        if let Some(id) = self.picked_command(cx) {
+            self.run_command(id, window, cx);
+            return;
+        }
         let text = self.input.read(cx).value().to_string();
         let wants = match (self.prefs.general.enter_while_busy, other) {
             (WhileBusy::Queue, false) | (WhileBusy::Steer, true) => WhenBusy::Queue,
@@ -1694,12 +1852,18 @@ impl Chat {
         };
         // Before the input sees the keys: it moves the cursor with them.
         let up = cx.listener(|chat: &mut Self, _: &MoveUp, window, cx| {
-            if chat.recall(-1, window, cx) {
+            if chat.pick_command(-1, cx) || chat.recall(-1, window, cx) {
                 cx.stop_propagation();
             }
         });
         let down = cx.listener(|chat: &mut Self, _: &MoveDown, window, cx| {
-            if chat.recall(1, window, cx) {
+            if chat.pick_command(1, cx) || chat.recall(1, window, cx) {
+                cx.stop_propagation();
+            }
+        });
+        // Escape takes the list after a `/` away, with what the user typed.
+        let escape = cx.listener(|chat: &mut Self, _: &Escape, window, cx| {
+            if chat.leave_commands(window, cx) {
                 cx.stop_propagation();
             }
         });
@@ -1715,6 +1879,7 @@ impl Chat {
             .mx(u(-8.))
             .capture_action(up)
             .capture_action(down)
+            .capture_action(escape)
             .on_action(|_: &Enter, _, _| {})
             .child(text);
         let add = cx.listener(|chat: &mut Self, _, _, cx| chat.attach(cx));
@@ -1809,6 +1974,7 @@ impl Chat {
             .gap(u(14.))
             .child(title)
             .children(self.notes(cx))
+            .children(self.commands_found(cx))
             .child(self.composer(window, cx))
             .child(chips)
             .child(self.directory.clone());
@@ -1893,6 +2059,24 @@ fn file_query(text: &str) -> Option<&str> {
     (begins_word && !query.contains(char::is_whitespace)).then_some(query)
 }
 
+/// What the user has typed after a `/` at the start of the text. The `/` begins a
+/// command only while the text is one line.
+fn command_query(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('/')?;
+    (!rest.contains('\n')).then_some(rest)
+}
+
+/// Whether a command fits to what the user typed after a `/`: every word has to be in
+/// the title or in the name, in any order and any case.
+fn fits(command: &Command, query: &str) -> bool {
+    let title = command.title.to_lowercase();
+    let name = command.name.as_deref().unwrap_or_default().to_lowercase();
+    let query = query.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| title.contains(word) || name.contains(word))
+}
+
 /// The drafts that the window kept for the server that it shows.
 fn drafts(shell: &Arc<dyn UiShell>) -> HashMap<Option<SessionId>, String> {
     let kept = shell.state(DRAFTS);
@@ -1960,6 +2144,7 @@ impl Render for Chat {
             .children(self.notes(cx))
             .children(self.queue(cx))
             .children(self.files_found(cx))
+            .children(self.commands_found(cx))
             .child(self.composer(window, cx))
             .child(self.below(cx));
         view.child(div().flex_1().min_h_0().w_full().child(list.size_full()))
@@ -1980,5 +2165,37 @@ mod tests {
         assert_eq!(file_query("look at @src/lib.rs now"), None);
         assert_eq!(file_query("write to me@example.org"), None);
         assert_eq!(file_query("no sign"), None);
+    }
+
+    #[test]
+    fn what_is_typed_after_a_slash() {
+        assert_eq!(command_query("/"), Some(""));
+        assert_eq!(command_query("/summary"), Some("summary"));
+        assert_eq!(
+            command_query("/summary of the turn"),
+            Some("summary of the turn")
+        );
+        // The `/` has to begin the text, and the command is one line.
+        assert_eq!(command_query("look at /etc/hosts"), None);
+        assert_eq!(command_query("read it\n/clear"), None);
+        assert_eq!(command_query("/clear\nand then this"), None);
+    }
+
+    #[test]
+    fn a_command_fits_by_its_words() {
+        let command = Command {
+            name: Some("chat.compact".into()),
+            title: "Summarise the conversation for the model".into(),
+            shortcut: None,
+            action: contract_ui::Action::new("compact"),
+        };
+        // In any order and any case, in the title or in the name.
+        assert!(fits(&command, ""));
+        assert!(fits(&command, "summ"));
+        assert!(fits(&command, "the conversation summarise"));
+        assert!(fits(&command, "CHAT.COMPACT"));
+        // Every word has to be in it.
+        assert!(!fits(&command, "summarise the files"));
+        assert!(!fits(&command, "plugin"));
     }
 }

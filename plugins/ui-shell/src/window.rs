@@ -270,9 +270,17 @@ impl Shell {
     fn set_prefs(&mut self, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) {
         self.contributions.set_keys(prefs.shortcuts.clone());
         self.prefs = prefs;
+        self.publish_commands();
         self.set_theme(window, cx);
         window.refresh();
         cx.notify();
+    }
+
+    /// Tells the plugins of the window which commands there are, and with which keys.
+    fn publish_commands(&self) {
+        self.shared
+            .commands
+            .send_replace(self.contributions.command_list());
     }
 
     fn set_theme(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -447,16 +455,34 @@ impl Shell {
 
     pub fn add(&mut self, new: Contribution, cx: &mut Context<Self>) {
         self.contributions.add(new);
+        self.publish_commands();
         cx.notify();
     }
 
     pub fn remove(&mut self, id: &ContributionId, cx: &mut Context<Self>) {
         self.contributions.remove(id);
+        self.publish_commands();
         cx.notify();
     }
 
     pub fn set_feed(&mut self, all: Vec<Contribution>, cx: &mut Context<Self>) {
         self.contributions.set_agent(all);
+        self.publish_commands();
+        cx.notify();
+    }
+
+    /// Runs a command of the list, for a plugin of the window that shows the list too:
+    /// the same as a click in the palette does.
+    pub fn run_command(&mut self, id: &ContributionId, cx: &mut Context<Self>) {
+        let found = self
+            .contributions
+            .commands()
+            .find(|(_, other, _)| *other == id)
+            .map(|(side, _, command)| (side, command.action.clone()));
+        match found {
+            Some((side, action)) => self.invoke(side, id.clone(), action),
+            None => tracing::warn!(command = id.0, "this command is not in the list any more"),
+        }
         cx.notify();
     }
 
