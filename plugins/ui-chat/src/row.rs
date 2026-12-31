@@ -1057,6 +1057,51 @@ impl Row {
             .into_any_element()
     }
 
+    fn web_search(
+        &self,
+        status: SearchStatus,
+        query: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (state, label) = match status {
+            SearchStatus::Starting => (ToolState::Running, Some("starting…")),
+            SearchStatus::Searching => (ToolState::Running, Some("searching…")),
+            SearchStatus::Completed => (ToolState::Done, None),
+            SearchStatus::Failed => (ToolState::Failed, Some("failed")),
+        };
+        let query = query.unwrap_or_default();
+        let is_open = !query.is_empty() && self.shows_all(false);
+        let head = card_head(is_open, cx)
+            .child(sign(&state, cx))
+            .child(name("web_search"))
+            .child(
+                code(cx)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(query.to_owned()),
+            )
+            .children(label.map(|text| {
+                let label = end(text, cx);
+                if state == ToolState::Failed {
+                    label.text_color(colors(cx).red)
+                } else {
+                    label
+                }
+            }));
+        if query.is_empty() {
+            return card(cx).child(head).into_any_element();
+        }
+        let head = head
+            .id("head")
+            .cursor_pointer()
+            .on_click(self.toggle(is_open, cx));
+        card(cx)
+            .child(head)
+            .children(is_open.then(|| block("query", query, cx)))
+            .into_any_element()
+    }
+
     /// A call without a picture of its own: the name, the arguments and the result.
     fn call(&self, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
@@ -1559,26 +1604,7 @@ impl Row {
                     .into_any_element()
             }
             Entry::Thought { text, seconds } => self.thought(text, *seconds, cx),
-            Entry::WebSearch { status, query } => {
-                let state = match status {
-                    SearchStatus::Starting | SearchStatus::Searching => ToolState::Running,
-                    SearchStatus::Completed => ToolState::Done,
-                    SearchStatus::Failed => ToolState::Failed,
-                };
-                h_flex()
-                    .w_full()
-                    .gap(u(8.))
-                    .text_color(c.muted)
-                    .child(sign(&state, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(search_label(*status, query.as_deref())),
-                    )
-                    .into_any_element()
-            }
+            Entry::WebSearch { status, query } => self.web_search(*status, query.as_deref(), cx),
             Entry::Tool(tool) => self.tool(tool, window, cx),
             Entry::Reads { thought, tools } => self.reads(thought.as_ref(), tools, cx),
             Entry::Child {
