@@ -719,6 +719,7 @@ Agent 這一層的 contract 和插件，從命令列操作。先用最少的東�
   - Models and accounts 那一頁沒有「新 session 的模型和強度」：輸入框記住上次選的，開新 session 時就用它。
   - 別的插件用 `insert` 交給輸入框的內容，現在直接接在文字後面，還沒有顯示成小卡片。
   - 版面的開關是文字，沒有圖示。
+  - 後來做了的：agent 定義的選單、Models and accounts 的模型和強度。設定頁的列、對話裡的 diff 和文字的開關改成了 spec，見[視窗的外觀](#視窗的外觀)。
 - 多出來的介面：`UiShell` 多了 `set_prefs`，因為設定頁不只在 `ui-shell` 裡；JS 插件的 Command 可以帶 `name`。
 - 測試讀的是無障礙樹，看不到排版和顏色。所以另外把真的視窗畫成圖片看過一次：`cargo run -p mh-cli --example screens -- target/screens`，模型照劇本回答，畫出新的 session、對話、核准卡片、排著的訊息和四頁設定。版面是對的，沒有重疊或被切掉的字。看到的小毛病還沒修：列跟列之間的空白偏大，設定頁導覽的字是置中的。沒有對著 mockup 一項一項比，也沒有在螢幕上開過這一版真的 `mh`。
 - 沒有在 Linux 上跑這一版的 `ci/check.sh`。
@@ -923,6 +924,31 @@ Fork：
 - 「貼上」和「真的模型」是分兩半驗證的：視窗用假的模型，真的模型用命令列。沒有人在視窗裡貼一張圖給真的模型。
 - 跟 [agent.md](agent.md#圖片) 原本寫的不一樣：`ModelInfo::images` 是一串 media type，不是 `bool`；media type 由 agent 從內容判斷。
 - 還沒做：等著送出的圖片不存進[視窗的狀態](ui.md#視窗的設定和狀態)，關掉視窗就沒了；對話裡的圖片是縮圖，不能點開放大。
+
+## 視窗的外觀
+
+步驟 6 到 8 做完時，功能都在，但視窗用的是 GPUI Kit 預設的樣子，跟 [mockup](mockups/README.md) 看起來是兩個設計。2026-12-31 照著 mockup 重做了外觀。
+
+規格：[ui.md](ui.md#外觀)
+
+範圍：`crates/ui-native-api` 的 `look`、`contracts/ui` 和全部九個 `ui-*` 插件。Agent 那一端只改了 `tool-plan` 三個選項的文字。
+
+2026-12-31 的結果：
+
+- 四張 mockup 上的東西大致都照著做了：標題列、側欄、對話的每一種列、核准和問題的卡片、輸入框、新的 session、Review、狀態列和設定。Mockup 沒畫的 Files、Tasks、終端機和其他設定頁用同一組元件。淺色和深色都有。
+- 比對的方法：`cargo run -p mh-cli --example screens` 現在畫跟 mockup 一樣的內容，29 張，淺色和深色各一份，跟 mockup 放在一起看。Connections 那一頁和連到 server 時的新 session 要有 server 才畫得出來，用一次性的程式畫過。這樣找到幾個無障礙樹看不出來的問題，都修了：
+  - Review 的工具列在預設的寬度下放不下，Commit 被切掉一半。
+  - 檔案裡有很長的一行時，第一段的 Revert hunk 跑到看得到的範圍外面。
+  - 搜尋時，對話裡的結果跟清單中間空了一大塊。
+- 為了對上 mockup，補了幾個原本就在 spec 裡、但還沒做的東西：新 session 選 agent 定義和機器、Models and accounts 的模型和強度。另外多了：在某個目錄開新的 session、狀態列的圓點、分頁上的數目。
+- 測試：全部通過。原本找舊的按鈕名稱的測試改成新的；新的行為在 `tests/gui.rs`、`gui_review.rs`、`gui_files.rs` 和 `gui_servers.rs`。兩個地方是測試找到的：螢幕報讀器原本聽不到新 session 選了哪個目錄，也聽不到設定頁在講哪一台機器。
+- 電腦忙的時候，`the_model_and_the_mode_of_a_session` 失敗過兩次。查出兩個問題，重做之前就都有了：
+  - 視窗的：agent 還沒說它有哪些模型之前就打開模型選單，裡面只有預設的那一個，而且開著的時候不會再變。現在選單等到有答案才能按。測試是 `gui.rs` 的 `the_menus_wait_for_their_items`。
+  - 測試的：回覆已經在畫面上，但 turn 還在收尾，這時換模型會照 spec 被拒絕。測試現在先等 turn 結束。把收尾拖慢 1.5 秒，原本的步驟一定失敗，現在的會通過。
+- 平常不跑的兩個「另一台機器的 server」測試也改成新的畫面，對著同一台 Mac 上另外跑的 `mh --profile server` 跑過，沒有再對著 Linux 跑一次。
+- 對話有 5,004 列時，frame time 第 95 百分位：回覆逐字進來 6.28 毫秒，一次捲一列 5.69 毫秒，門檻 16 毫秒。量的是 release build，在 macOS 上。
+- Mockup 上有、還沒有功能的，畫面上就沒有：輸入框打 `/` 列出 Command、「改了再送」、改檔卡片的行號、設定頁上模型清單的時間。Review 一次只顯示一個檔案，而且有新舊兩欄行號，因為 `diff` 元件是這樣。
+- 沒有在螢幕上開過這一版真的 `mh`，也沒有在 Linux 上看過。圖片用的是同一個 renderer，但沒有視窗，所以標題列裡紅黃綠三顆按鈕的位置、拖標題列移動視窗，都還沒有人看過。
 
 ## 之後
 
