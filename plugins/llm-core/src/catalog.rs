@@ -51,14 +51,15 @@ impl Catalog {
         http: &reqwest::Client,
         provider: &Provider,
         name: &str,
+        plan_token: Option<&Secret>,
     ) -> Result<Model, LlmError> {
         if let Some(model) = named(provider).find(|model| model.name == name) {
             return Ok(model);
         }
-        // The plan of ChatGPT has a list too, but it says nothing that a call needs.
-        if provider.auth == AuthKind::ApiKey
+        // A plan call needs the list only to validate a requested effort.
+        if (provider.auth == AuthKind::ApiKey || plan_token.is_some())
             && let Some(model) = self
-                .list(http, provider, None)
+                .list(http, provider, plan_token)
                 .await?
                 .iter()
                 .find(|model| model.name == name)
@@ -278,22 +279,33 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
     .collect()
 }
 
-/// Reads the models that a ChatGPT account can use. The plan has no price for a call,
-/// and nothing was measured about the reasoning efforts in its list, so these models
-/// get neither an effort nor a request for a summary.
+/// Reads the models that a ChatGPT account can use.
 fn parse_plan(provider: &Provider, body: &Value) -> Vec<Model> {
     let entries = body["models"].as_array().into_iter().flatten();
     let listed = entries.filter(|entry| entry["visibility"] == "list");
     let model = |entry: &Value| {
+        let mut efforts = Vec::new();
+        for level in entry["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(effort) = level["effort"].as_str().or_else(|| level.as_str()) else {
+                continue;
+            };
+            if !effort.trim().is_empty() && !efforts.iter().any(|e| e == effort) {
+                efforts.push(effort.to_string());
+            }
+        }
         Some(Model {
             name: entry["slug"].as_str()?.to_string(),
             protocol: Protocol::OpenaiResponses,
             base_url: base_url(provider, Protocol::OpenaiResponses)?,
             context_window: entry["context_window"].as_u64(),
             max_output: None,
-            efforts: Vec::new(),
+            reasons: !efforts.is_empty(),
+            efforts,
             images: picture_types(&entry["input_modalities"]),
-            reasons: false,
             price: None,
         })
     };

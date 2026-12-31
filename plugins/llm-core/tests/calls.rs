@@ -486,7 +486,9 @@ async fn the_models_of_a_plan() {
         let mut head = vec![0; 4096];
         let n = socket.read(&mut head).await.unwrap();
         let body = json!({"models": [
-            {"slug": "a", "visibility": "list", "context_window": 9, "input_modalities": ["text", "image", "audio"]},
+            {"slug": "a", "visibility": "list", "context_window": 9,
+             "supported_reasoning_levels": [{"effort":"low"}, {"effort":"high"}, "high", {}, ""],
+             "input_modalities": ["text", "image", "audio"]},
             {"slug":"text", "visibility":"list", "input_modalities":["text"]},
             {"slug":"unknown", "visibility":"list"},
             {"slug":"manual", "visibility":"list", "input_modalities":["image"]},
@@ -497,18 +499,40 @@ async fn the_models_of_a_plan() {
         String::from_utf8_lossy(&head[..n]).to_lowercase()
     });
     let tokens = Tokens::default();
-    tokens.gives.lock().unwrap().push_back(Ok("the-token"));
+    tokens
+        .gives
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| Ok("the-token")));
     let profile = PLAN.replace("BASE", &base)
         + r#"
 [plugin.llm-core.provider.openai.models.manual]
 protocol = "openai-responses"
 images = ["image/png"]
 "#;
-    let s = setup_with(&profile, vec![], Some(tokens)).await;
+    let s = setup_with(&profile, vec![Ok(reply()), Ok(reply())], Some(tokens)).await;
+    // A resumed session can send an effort before the model picker opens.
+    for level in ["high", "unsupported"] {
+        s.call_with("openai/a", vec![], Some(level))
+            .await
+            .0
+            .unwrap();
+    }
+    {
+        let script = s.script.lock().unwrap();
+        assert!(script.requests[0].reasoning);
+        assert_eq!(script.requests[0].effort, Some(Effort("high".into())));
+        assert_eq!(script.requests[1].effort, None);
+    }
     let models = s.llm.models().await;
     assert_eq!(models.len(), 4);
     let model = |name: &str| models.iter().find(|m| m.id.model == name).unwrap();
     assert_eq!(model("a").context_window, Some(9));
+    assert_eq!(
+        model("a").efforts,
+        ["low", "high"].map(|e| Effort(e.into()))
+    );
+    assert!(model("unknown").efforts.is_empty());
     assert_eq!(
         model("a").images.as_ref().unwrap(),
         &["image/png", "image/jpeg", "image/gif", "image/webp"]

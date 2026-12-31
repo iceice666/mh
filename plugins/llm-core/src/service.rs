@@ -92,7 +92,12 @@ impl Service {
         let provider = models.providers.iter().find(|(p, _)| p.id == id.provider);
         let (provider, catalog) = provider
             .ok_or_else(|| unavailable(format!("the provider `{}` is not enabled", id.provider)))?;
-        let model = catalog.find(&self.http, provider, &id.model).await?;
+        let secret = self.secret(provider).await?;
+        let plan_token =
+            (provider.auth == AuthKind::Siwc && request.effort.is_some()).then_some(&secret);
+        let model = catalog
+            .find(&self.http, provider, &id.model, plan_token)
+            .await?;
         let run = lock(&self.protocols).get(&model.protocol).cloned();
         let run = run.ok_or_else(|| {
             unavailable(format!(
@@ -114,7 +119,6 @@ impl Service {
             model: id.clone(),
             auth: provider.auth,
         };
-        let secret = self.secret(provider).await?;
         // Some providers refuse a level that the model does not have, and others do
         // something else with it without a word. So only a listed level is sent.
         let effort = request.effort.clone();
