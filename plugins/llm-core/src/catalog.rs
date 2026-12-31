@@ -26,9 +26,8 @@ pub struct Model {
     /// The reasoning efforts that the model takes. Empty when it has no such setting,
     /// or when nothing says which ones it has.
     pub efforts: Vec<String>,
-    /// The media types of the pictures that the model takes. Empty when it takes
-    /// none, or when nothing says which ones.
-    pub images: Vec<String>,
+    /// None when the provider did not describe input modalities.
+    pub images: Option<Vec<String>>,
     /// Something says that the model reasons. Only then a request asks for the
     /// readable form of the reasoning: a model that does not reason can refuse that.
     pub reasons: bool,
@@ -79,7 +78,7 @@ impl Catalog {
                 context_window: None,
                 max_output: None,
                 efforts: Vec::new(),
-                images: Vec::new(),
+                images: None,
                 reasons: false,
                 price: None,
             })
@@ -205,7 +204,7 @@ fn named(provider: &Provider) -> impl Iterator<Item = Model> + '_ {
             context_window: model.context_window,
             max_output: model.max_output,
             efforts: model.efforts.clone(),
-            images: model.images.clone(),
+            images: Some(model.images.clone()),
             reasons: !model.efforts.is_empty(),
             price: model.price.map(Price::from),
         })
@@ -217,6 +216,26 @@ const API_NAMES: [(&str, Protocol); 3] = [
     ("messages", Protocol::AnthropicMessages),
     ("chat-completions", Protocol::OpenaiChat),
 ];
+
+/// Gateways may list exact media types. Codex uses `image` for the whole category.
+fn picture_types(inputs: &Value) -> Option<Vec<String>> {
+    let inputs = inputs.as_array()?;
+    let mut types = Vec::new();
+    for input in inputs {
+        let kind = input.as_str()?;
+        if kind == "image" {
+            return Some(
+                ["image/png", "image/jpeg", "image/gif", "image/webp"]
+                    .map(String::from)
+                    .into(),
+            );
+        }
+        if kind.starts_with("image/") {
+            types.push(kind.to_owned());
+        }
+    }
+    Some(types)
+}
 
 /// Reads the list format of the OpenCode gateways. Entries that make no sense are left
 /// out.
@@ -236,13 +255,6 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
         let efforts = reasoning["effort"].as_array().into_iter().flatten();
         let efforts = efforts.filter_map(Value::as_str).map(str::to_string);
         let efforts: Vec<String> = efforts.collect();
-        // The list names every kind of input. Only the pictures are of use here.
-        let inputs = entry["modalities"]["input"]
-            .as_array()
-            .into_iter()
-            .flatten();
-        let images = inputs.filter_map(Value::as_str);
-        let images = images.filter(|kind| kind.starts_with("image/"));
         Some(Model {
             name: entry["id"].as_str()?.to_string(),
             protocol: *protocol,
@@ -259,7 +271,7 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
             max_output: entry["limit"]["output"].as_u64(),
             reasons: reasoning["supported"] == true || !efforts.is_empty(),
             efforts,
-            images: images.map(str::to_string).collect(),
+            images: picture_types(&entry["modalities"]["input"]),
             price: Price::parse(&entry["cost"]),
         })
     })
@@ -280,7 +292,7 @@ fn parse_plan(provider: &Provider, body: &Value) -> Vec<Model> {
             context_window: entry["context_window"].as_u64(),
             max_output: None,
             efforts: Vec::new(),
-            images: Vec::new(),
+            images: picture_types(&entry["input_modalities"]),
             reasons: false,
             price: None,
         })
@@ -332,10 +344,7 @@ mod tests {
                 None => Vec::new(),
             },
             // Only the pictures of what the model takes in.
-            images: match context_window {
-                Some(_) => vec!["image/png".to_string(), "image/jpeg".to_string()],
-                None => Vec::new(),
-            },
+            images: context_window.map(|_| vec!["image/png".to_string(), "image/jpeg".to_string()]),
             price: context_window.map(|_| {
                 Price::from(Rates {
                     input: 2.0,

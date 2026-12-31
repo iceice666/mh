@@ -559,7 +559,7 @@ fn models() -> Vec<ModelInfo> {
         id: id.parse().unwrap(),
         context_window: None,
         efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
-        images: Vec::new(),
+        images: Some(Vec::new()),
     };
     vec![
         model("fake/default", &["low", "high"]),

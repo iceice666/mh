@@ -107,7 +107,7 @@ HTTP 這一層的規則，依據是[實驗](milestones.md#http-和-sse-的結果
 
 ## 圖片
 
-步驟 8。`Message::User` 多了 `images`，三個協定插件各自轉成自己的格式。模型收哪幾種圖片看模型清單的 `modalities.input`；自己在 profile 裡寫的模型用 `images = ["image/png", …]`。規則在 [agent.md](agent.md#圖片)。
+步驟 8。`Message::User` 多了 `images`，三個協定插件各自轉成自己的格式。模型收哪幾種圖片看 gateway 的 `modalities.input` 或 Codex 的 `input_modalities`；自己在 profile 裡寫的模型用 `images = ["image/png", …]`。規則在 [agent.md](agent.md#圖片)。
 
 各協定的送法是[實驗](milestones.md#圖片輸入的結果)試出來的，都是 base64：
 

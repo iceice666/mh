@@ -504,7 +504,10 @@ impl Accounts {
         }));
         parts.extend(model.context_window.map(size));
         parts.extend((!model.efforts.is_empty()).then(|| "effort".to_string()));
-        parts.extend((!model.images.is_empty()).then(|| "images".to_string()));
+        parts.extend(
+            (model.images.as_ref().is_some_and(|types| !types.is_empty()))
+                .then(|| "images".to_string()),
+        );
         parts.join(" \u{b7} ")
     }
 }

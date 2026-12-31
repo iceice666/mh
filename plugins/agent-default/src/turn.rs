@@ -299,7 +299,7 @@ impl Service {
         }
         let models = self.llm.models().await;
         let taken = models.into_iter().find(|listed| listed.id == *model);
-        let taken = taken.map(|listed| listed.images).unwrap_or_default();
+        let taken = taken.and_then(|listed| listed.images).unwrap_or_default();
         for message in messages {
             let Message::User { text, images } = message else {
                 continue;

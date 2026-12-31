@@ -195,7 +195,7 @@ mod tests {
             id: model.clone(),
             context_window: Some(200_000),
             efforts: Vec::new(),
-            images: Vec::new(),
+            images: Some(Vec::new()),
         }];
         let mut event = |event| {
             let item = SessionItem::Durable {

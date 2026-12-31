@@ -272,7 +272,10 @@ impl Service {
         let model = self.model(session).ok_or(AgentError::NoModel)?;
         let models = self.llm.models().await;
         let taken = models.into_iter().find(|listed| listed.id == model);
-        let taken = taken.map(|listed| listed.images).unwrap_or_default();
+        let Some(taken) = taken.and_then(|listed| listed.images) else {
+            let why = format!("picture support is unknown for the model {model}");
+            return Err(AgentError::NoImages(why));
+        };
         if taken.is_empty() {
             let why = format!("the model {model} does not take pictures");
             return Err(AgentError::NoImages(why));

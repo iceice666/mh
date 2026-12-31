@@ -794,7 +794,7 @@ fn the_model_and_the_mode_of_a_session() {
         id: id.parse().unwrap(),
         context_window: Some(200_000),
         efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
-        images: Vec::new(),
+        images: Some(Vec::new()),
     };
     *llm.models.lock().unwrap() = vec![
         model("fake/default", &["low", "high"]),
@@ -881,7 +881,7 @@ fn the_menus_wait_for_their_items() {
         id: "fake/late".parse().unwrap(),
         context_window: None,
         efforts: Vec::new(),
-        images: Vec::new(),
+        images: Some(Vec::new()),
     }];
     let held = llm.hold_models.clone().try_lock_owned().unwrap();
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
@@ -1058,7 +1058,7 @@ fn the_keys_and_the_models_in_the_settings() {
         id: id.parse().unwrap(),
         context_window: None,
         efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
-        images: Vec::new(),
+        images: Some(Vec::new()),
     };
     *llm.models.lock().unwrap() = vec![
         model("fake/default", &["low", "high"]),

@@ -604,13 +604,16 @@ impl Chat {
             chips.push(chip);
         }
         let (model, _, _) = self.settings();
-        let taken = self.info(&model).map(|info| info.images.as_slice());
+        let taken = self.info(&model).and_then(|info| info.images.as_deref());
         let is_taken =
             |picture: &Image| taken.is_some_and(|taken| taken.contains(&picture.media_type));
         // The models can still be loading. Then nothing is known, and nothing is said.
         let problem = (!self.models.is_empty() && !pictures.iter().all(is_taken)).then(|| {
-            let text = "The model of this session does not take these pictures. Choose \
-                        another model, or take them out.";
+            let text = if taken.is_none() {
+                "Picture support is unknown for this model. Choose another model or remove the pictures."
+            } else {
+                "The model of this session does not take these pictures. Choose another model, or take them out."
+            };
             let line = div().id("no-pictures").role(Role::Alert).aria_label(text);
             line.text_size(u(12.)).text_color(c.red).child(text)
         });

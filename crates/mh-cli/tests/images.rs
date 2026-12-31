@@ -30,7 +30,7 @@ fn models() -> Vec<ModelInfo> {
         id: id.parse().unwrap(),
         context_window: None,
         efforts: Vec::new(),
-        images: images.iter().map(|kind| kind.to_string()).collect(),
+        images: Some(images.iter().map(|kind| kind.to_string()).collect()),
     };
     vec![
         model("fake/default", &["image/png", "image/jpeg"]),
@@ -158,6 +158,10 @@ async fn a_picture_that_the_model_does_not_take() {
         .agent
         .prompt_now(session.clone(), with("x", vec![large]), key("large"));
     assert_eq!(too_large.await, Err(AgentError::TooLarge));
+
+    llm.models.lock().unwrap()[0].images = None;
+    let why = refused(with("x", vec![image("image/png", PNG)]), "unknown").await;
+    assert!(why.contains("picture support is unknown"), "{why}");
 
     // A session with a model that takes none.
     let blind = contract_agent::SessionOpts {

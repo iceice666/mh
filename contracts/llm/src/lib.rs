@@ -68,10 +68,9 @@ pub struct ModelInfo {
     /// The reasoning efforts that the model can use. Empty when it has no such setting.
     #[serde(default)]
     pub efforts: Vec<Effort>,
-    /// The media types of the pictures that the model takes, like `image/png`. Empty
-    /// when it takes none, or when nothing says which ones it takes.
-    #[serde(default)]
-    pub images: Vec<String>,
+    /// Accepted picture media types. None means unknown; an empty list means no pictures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
 }
 
 /// A picture for the model.

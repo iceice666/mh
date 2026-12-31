@@ -14,7 +14,7 @@ fn models(context_window: Option<u64>) -> Vec<ModelInfo> {
         id: "fake/default".parse().unwrap(),
         context_window,
         efforts: Vec::new(),
-        images: Vec::new(),
+        images: Some(Vec::new()),
     }]
 }
 

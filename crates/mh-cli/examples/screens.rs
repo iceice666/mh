@@ -151,7 +151,7 @@ impl Llm for Models {
             id: id.parse().unwrap(),
             context_window: Some(200_000),
             efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
-            images: images.iter().map(|kind| kind.to_string()).collect(),
+            images: Some(images.iter().map(|kind| kind.to_string()).collect()),
         };
         let mut all = vec![
             model(MODEL, &["low", "medium", "high"], &["image/png"]),

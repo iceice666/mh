@@ -25,7 +25,7 @@ fn models() -> Vec<ModelInfo> {
         id: id.parse().unwrap(),
         context_window: Some(200_000),
         efforts: Vec::<Effort>::new(),
-        images: images.iter().map(|kind| kind.to_string()).collect(),
+        images: Some(images.iter().map(|kind| kind.to_string()).collect()),
     };
     vec![
         model("fake/default", &["image/png", "image/jpeg"]),

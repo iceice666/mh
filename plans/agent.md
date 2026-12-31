@@ -192,7 +192,7 @@ pub struct SessionInfo {
 pub struct ModelInfo {
     // 原本的欄位，再加上：
     pub efforts: Vec<Effort>, // 步驟 6：可以選的推理強度；空的表示不能調
-    pub images: Vec<String>,  // 步驟 8：收哪幾種圖片，例如 image/png；空的是不收
+    pub images: Option<Vec<String>>,  // None 未知，空清單不收圖片
 }
 
 pub struct UserInput {
@@ -652,7 +652,7 @@ pub struct Image {
 
 - `UserInput` 多一個 `images`。圖片跟文字一起寫進 `UserMessage`，所以它也算在 `prompt` 的 4 MB 上限裡。
 - 只收圖片。其他的檔案用 `@` 給路徑，讓模型自己用 tool 讀。
-- `ModelInfo` 的 `images` 是模型收的圖片 media type，從模型清單的 `modalities.input` 裡 `image/` 開頭的那幾項來；空的就是不收。圖片的 media type 不在裡面時，`prompt` 回傳 `NoImages`，不寫任何事件。[實驗](milestones.md#圖片輸入的結果)看到不收的模型有的回 400、有的回空的回覆，所以不能等模型自己拒絕。
+- `ModelInfo` 的 `images` 是模型收的圖片 media type，來源是 gateway 的 `modalities.input` 或 Codex 的 `input_modalities`。`image` 代表 PNG、JPEG、GIF 和 WebP；具體的 MIME type 則原樣保留。未提供清單和明確不收圖片會顯示不同訊息，兩者都不送圖片。圖片的 media type 不在裡面時，`prompt` 回傳 `NoImages`，不寫任何事件。[實驗](milestones.md#圖片輸入的結果)看到不收的模型有的回 400、有的回空的回覆，所以不能等模型自己拒絕。
 - Media type 由 agent 從內容開頭的位元組判斷，跟 client 給的不一樣時用判斷出來的。Messages 遇到標錯的會回 400。
 - Session 中途換到不收圖片的模型時，歷史裡的圖片換成一行說明再送出。
 - 排隊和插話的輸入也可以帶圖片。

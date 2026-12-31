@@ -481,7 +481,10 @@ async fn the_models_of_a_plan() {
         let mut head = vec![0; 4096];
         let n = socket.read(&mut head).await.unwrap();
         let body = json!({"models": [
-            {"slug": "a", "visibility": "list", "context_window": 9},
+            {"slug": "a", "visibility": "list", "context_window": 9, "input_modalities": ["text", "image", "audio"]},
+            {"slug":"text", "visibility":"list", "input_modalities":["text"]},
+            {"slug":"unknown", "visibility":"list"},
+            {"slug":"manual", "visibility":"list", "input_modalities":["image"]},
             {"slug": "b", "visibility": "hide"},
         ]});
         let answer = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}");
@@ -490,12 +493,24 @@ async fn the_models_of_a_plan() {
     });
     let tokens = Tokens::default();
     tokens.gives.lock().unwrap().push_back(Ok("the-token"));
-    let profile = PLAN.replace("BASE", &base);
+    let profile = PLAN.replace("BASE", &base)
+        + r#"
+[plugin.llm-core.provider.openai.models.manual]
+protocol = "openai-responses"
+images = ["image/png"]
+"#;
     let s = setup_with(&profile, vec![], Some(tokens)).await;
     let models = s.llm.models().await;
-    assert_eq!(models.len(), 1);
-    assert_eq!(models[0].id.to_string(), "openai/a");
-    assert_eq!(models[0].context_window, Some(9));
+    assert_eq!(models.len(), 4);
+    let model = |name: &str| models.iter().find(|m| m.id.model == name).unwrap();
+    assert_eq!(model("a").context_window, Some(9));
+    assert_eq!(
+        model("a").images.as_ref().unwrap(),
+        &["image/png", "image/jpeg", "image/gif", "image/webp"]
+    );
+    assert_eq!(model("text").images, Some(vec![]));
+    assert_eq!(model("unknown").images, None);
+    assert_eq!(model("manual").images.as_ref().unwrap(), &["image/png"]);
     let head = server.await.unwrap();
     assert!(head.starts_with("get /v1/models "), "{head}");
     assert!(head.contains("authorization: bearer the-token"), "{head}");
