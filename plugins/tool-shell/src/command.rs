@@ -4,7 +4,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use contract_tools::{ToolCx, ToolOutput};
+use contract_tools::{ShellWrapper, ToolCx, ToolOutput};
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::{Child, Command};
@@ -28,8 +28,13 @@ impl Drop for Group {
     }
 }
 
-pub async fn run(command: &str, timeout: u64, cx: &ToolCx) -> io::Result<ToolOutput> {
-    let (mut child, pipe) = start(command, cx)?;
+pub async fn run(
+    command: &str,
+    timeout: u64,
+    cx: &ToolCx,
+    wrapper: Option<&ShellWrapper>,
+) -> io::Result<ToolOutput> {
+    let (mut child, pipe) = start(command, cx, wrapper)?;
     let pid = child
         .id()
         .and_then(|pid| Pid::from_raw(pid.try_into().ok()?));
@@ -46,10 +51,23 @@ pub async fn run(command: &str, timeout: u64, cx: &ToolCx) -> io::Result<ToolOut
     Ok(output.finish(note))
 }
 
-fn start(command: &str, cx: &ToolCx) -> io::Result<(Child, Receiver)> {
+fn start(
+    command: &str,
+    cx: &ToolCx,
+    wrapper: Option<&ShellWrapper>,
+) -> io::Result<(Child, Receiver)> {
+    let shell = "/bin/sh";
+    let mut process = match wrapper {
+        Some(wrapper) => {
+            let mut process = Command::new(&wrapper.program);
+            process.args(&wrapper.args).arg(shell);
+            process
+        }
+        None => Command::new(shell),
+    };
     // One pipe for both, so that the lines stay in their order.
     let (reader, writer) = io::pipe()?;
-    let child = Command::new("/bin/sh")
+    let child = process
         .args(["-c", command])
         .current_dir(&cx.cwd)
         .stdin(Stdio::null())

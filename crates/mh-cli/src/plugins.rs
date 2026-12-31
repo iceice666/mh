@@ -156,6 +156,7 @@ impl Table {
         table.add("tools-core", |host| {
             tools_core::ToolsCore::new(host.paths.data.clone())
         });
+        table.add("workspace-direnv", |_| workspace_direnv::WorkspaceDirenv);
         table.add("workspace-git", |host| {
             let own = host.paths.all().map(|dir| dir.to_path_buf());
             workspace_git::WorkspaceGit::new(

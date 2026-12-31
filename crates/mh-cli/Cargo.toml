@@ -66,6 +66,7 @@ terminal-pty = { path = "../../plugins/terminal-pty" }
 tool-shell = { path = "../../plugins/tool-shell" }
 tool-task = { path = "../../plugins/tool-task" }
 tools-core = { path = "../../plugins/tools-core" }
+workspace-direnv = { path = "../../plugins/workspace-direnv" }
 workspace-git = { path = "../../plugins/workspace-git" }
 ui-auth = { path = "../../plugins/ui-auth", optional = true }
 ui-chat = { path = "../../plugins/ui-chat", optional = true }

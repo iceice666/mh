@@ -1,5 +1,6 @@
 //! The tool registry, one tool call, and the events around it.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -395,6 +396,27 @@ impl ToolBefore {
 impl Event for ToolBefore {
     const NAME: &'static str = "tool.before";
     type Mode = Interception;
+}
+
+/// `shell.launch`: the shell tool is about to spawn an approved command.
+/// A plugin can supply a launcher without changing the approved command or the
+/// working directory. This event does not run for the user's interactive terminal.
+#[derive(Debug, Default)]
+pub struct ShellLaunch {
+    pub wrapper: Option<ShellWrapper>,
+}
+
+impl Event for ShellLaunch {
+    const NAME: &'static str = "shell.launch";
+    type Mode = Interception;
+}
+
+/// A program that receives `/bin/sh -c <command>` after its own arguments. It
+/// should exec the shell so that output, exit status and cancellation work normally.
+#[derive(Debug)]
+pub struct ShellWrapper {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
 }
 
 /// `tool.after`: a tool has run.

@@ -21,6 +21,7 @@ plugins = [
     "tools-core",
     "tool-fs",
     "tool-shell",
+    "workspace-direnv",
     "ptc-quickjs",
     "agent-default",
     "approval-default",
@@ -78,6 +79,7 @@ plugins = [
     "tools-core",
     "tool-fs",
     "tool-shell",
+    "workspace-direnv",
     "ptc-quickjs",
     "agent-default",
     "approval-default",
@@ -137,6 +139,14 @@ allow_remote_credential_import = false
 | `snapshots/`：[每個 turn 的快照](workspace.md#快照) | Agent | 資料目錄 | 7 |
 | mh 開的 [worktree](workspace.md#worktree) | Agent | `$XDG_DATA_HOME/mh-worktrees/`，不在 mh 自己的目錄裡 | 7 |
 | `AGENTS.md`：每個 session 都讀的[指示檔](agent.md#指示檔) | Agent | 設定目錄 | 8 |
+
+## Agent 的 direnv 環境
+
+`workspace-direnv` 預設在 `desktop` 和 `server` 啟用。把 `direnv` 裝在執行 agent 的機器上，確保 mh 的 `PATH` 含有它所在的絕對路徑。在專案目錄檢查 `.envrc` 之後，由使用者以執行 mh 的帳號執行 `direnv allow`。遠端 session 要在 server 上做這些設定，client 不需要裝 direnv。
+
+每次 agent 的 `shell` 工具通過原有的核准流程後，都會從該 session 的工作目錄用 `direnv exec` 啟動命令，不需要 shell hook，也不用重開 session。direnv 會自行尋找並檢查 `.envrc`；未核准或修改後尚未重新核准的 `.envrc` 會讓命令停止，mh 不會自動核准。找不到 direnv 時，`shell` 維持原有行為。這只影響 agent 的 shell 子程序，不會修改 mh 本身或使用者的互動終端機。
+
+若不想啟用，可在自己的 profile 用 `remove = ["workspace-direnv"]` 移除。
 
 ## 覆寫內建的 profile
 

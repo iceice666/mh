@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use contract_session::{AgentId, SessionId, ToolCallId, TurnId};
 use contract_tools::{
-    CallError, Effect, Policy, ProgressSink, RegisterError, ToolCall, ToolCx, ToolDef, ToolFilter,
-    ToolInfo, ToolOutput, ToolRegistry,
+    CallError, Effect, Policy, ProgressSink, RegisterError, ShellLaunch, ShellWrapper, ToolCall,
+    ToolCx, ToolDef, ToolFilter, ToolInfo, ToolOutput, ToolRegistry,
 };
-use mh_core::{CancellationToken, Context, Manifest, Plugin, Runtime, async_trait};
+use mh_core::{CancellationToken, Context, Intercept, Manifest, Plugin, Runtime, async_trait};
 use serde_json::{Value, json};
 use tool_shell::ToolShell;
 
@@ -44,6 +44,27 @@ impl Plugin for Registry {
     }
 }
 
+struct Launcher(&'static str, &'static [&'static str]);
+
+#[async_trait]
+impl Plugin for Launcher {
+    fn manifest(&self) -> Manifest {
+        Manifest::new("launcher")
+    }
+
+    async fn apply(&self, ctx: Context) -> anyhow::Result<()> {
+        let Self(program, args) = *self;
+        ctx.on::<ShellLaunch>(move |mut launch: ShellLaunch| async move {
+            launch.wrapper = Some(ShellWrapper {
+                program: program.into(),
+                args: args.iter().map(Into::into).collect(),
+            });
+            Ok(Intercept::Continue(launch))
+        })?;
+        Ok(())
+    }
+}
+
 struct Shell {
     dir: tempfile::TempDir,
     _runtime: Runtime,
@@ -51,10 +72,17 @@ struct Shell {
 }
 
 async fn shell() -> Shell {
+    shell_with(None).await
+}
+
+async fn shell_with(wrapper: Option<Launcher>) -> Shell {
     let registry = Registry::default();
     let runtime = Runtime::new();
     runtime.add(Arc::new(registry.clone())).unwrap();
     runtime.add(Arc::new(ToolShell)).unwrap();
+    if let Some(wrapper) = wrapper {
+        runtime.add(Arc::new(wrapper)).unwrap();
+    }
     runtime.start().await.unwrap();
     let tool = registry.0.lock().unwrap().take().unwrap();
     assert_eq!(tool.effect, Effect::Any);
@@ -143,6 +171,22 @@ async fn the_output_of_a_command() {
     }
     let (output, _) = shell.run(json!({"cmd": "x"})).await;
     assert!(output.is_error && output.content.contains("the arguments are wrong"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launcher_wraps_but_does_not_rewrite_the_command() {
+    let shell = shell_with(Some(Launcher("/usr/bin/env", &["MH_SHELL_TEST=ready"]))).await;
+    let command = r#"printf '%s' "${MH_SHELL_TEST:-plain} 'literal'""#;
+    let (output, _) = shell.command(command).await;
+    assert_eq!(output, ToolOutput::ok("ready 'literal'"));
+
+    shell._runtime.disable("launcher").await.unwrap();
+    let (output, _) = shell.command(command).await;
+    assert_eq!(output, ToolOutput::ok("plain 'literal'"));
+
+    let shell = shell_with(Some(Launcher("/usr/bin/false", &[]))).await;
+    let (output, _) = shell.command("echo should-not-run").await;
+    assert_eq!(output, ToolOutput::error("[exit code 1]"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

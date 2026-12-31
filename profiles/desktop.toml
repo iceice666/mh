@@ -16,6 +16,7 @@ plugins = [
     "agent-default",
     "agent-instructions",
     "approval-default",
+    "workspace-direnv",
     "workspace-git",
     "terminal-pty",
     "contrib-core",
