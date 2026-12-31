@@ -316,6 +316,12 @@ impl Screen {
         window.simulate_click(at, Modifiers::none());
     }
 
+    /// The centre of a visible control, in the coordinates that `drag` uses.
+    pub fn center(&mut self, label: &str) -> (f32, f32) {
+        let at = self.place_of(label).unwrap_or_else(|| panic!("no {label}"));
+        (at.x.as_f32(), at.y.as_f32())
+    }
+
     /// Presses the mouse at one place of the window and lets it go at another one, in
     /// pixels from the top left corner.
     pub fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {

@@ -1,3 +1,5 @@
+mod effort;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1761,11 +1763,7 @@ impl Chat {
         let short = current.as_ref().map(|model| model.model.clone());
         let shown = div().max_w(u(220.)).truncate();
         let shown = shown.child(short.unwrap_or_else(|| label(&None)));
-        // The effort stands right behind it, and has the arrow for both.
-        let button = match self.efforts().is_empty() {
-            true => chooser("model", label(&current), shown, cx),
-            false => chooser_without_arrow("model", label(&current), shown, cx).pr(u(2.)),
-        };
+        let button = chooser("model", label(&current), shown, cx);
         let button = self.when_listed(button, cx);
         look::ModelMenu {
             models,
@@ -1777,46 +1775,6 @@ impl Chat {
                 chat.set_model(Some(model), effort.clone(), cx)
             });
         })
-    }
-
-    /// The levels of the reasoning effort that the model of now has.
-    fn efforts(&self) -> &[Effort] {
-        let (model, _, _) = self.settings();
-        self.info(&model).map_or(&[], |info| &info.efforts)
-    }
-
-    /// The reasoning effort, for a model that has levels.
-    fn effort_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, current, _) = self.settings();
-        let (model, _, _) = self.selected();
-        let efforts = self.efforts().to_vec();
-        if efforts.is_empty() {
-            return None;
-        }
-        let label = current.as_ref().map_or_else(
-            || "Choose effort".into(),
-            |effort| format!("Effort {effort}"),
-        );
-        let chat = cx.weak_entity();
-        let short = current
-            .as_ref()
-            .map_or_else(|| "effort".into(), Effort::to_string);
-        let shown = div().text_color(colors(cx).muted);
-        let shown = shown.child(format!("\u{b7} {short}"));
-        let button = chooser("effort", label, shown, cx).pl(u(2.));
-        let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-            for effort in &efforts {
-                let (chat, model, new) = (chat.clone(), model.clone(), effort.clone());
-                let item = PopupMenuItem::new(format!("Effort {effort}"))
-                    .checked(Some(effort) == current.as_ref());
-                menu = menu.item(item.on_click(move |_, _, cx| {
-                    let (model, new) = (model.clone(), new.clone());
-                    let _ = chat.update(cx, |chat, cx| chat.set_model(model, Some(new), cx));
-                }));
-            }
-            menu
-        });
-        Some(menu.into_any_element())
     }
 
     fn mode_menu(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2031,7 +1989,7 @@ impl Chat {
             .child(add.ml(u(-6.)))
             .child(self.agent_menu(cx))
             .child(self.model_menu(cx))
-            .children(self.effort_menu(cx))
+            .children(self.effort_shifter(cx))
             .child(self.mode_menu(cx))
             // In a narrow window these go to a line of their own, together.
             .child(
@@ -2134,10 +2092,6 @@ impl Chat {
 fn chooser(id: &'static str, label: String, shown: Div, cx: &gpui::App) -> Button {
     let arrow = icon(IconName::ChevronDown, 12.).text_color(colors(cx).muted);
     let shown = h_flex().gap(u(5.)).child(shown).child(arrow);
-    chooser_without_arrow(id, label, shown, cx)
-}
-
-fn chooser_without_arrow(id: &'static str, label: String, shown: Div, cx: &gpui::App) -> Button {
     Button::new(id)
         .ghost()
         .h(u(28.))

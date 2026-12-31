@@ -153,8 +153,17 @@ impl Llm for Models {
             efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
             images: Some(images.iter().map(|kind| kind.to_string()).collect()),
         };
+        let levels = [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ];
         let mut all = vec![
-            model(MODEL, &["low", "medium", "high"], &["image/png"]),
+            model(MODEL, &levels, &["image/png"]),
             model("anthropic/claude-haiku-5-5", &[], &["image/png"]),
             model("opencode-go/glm-5.3-flash", &[], &[]),
             model("opencode-go/qwen3.8-flash", &[], &[]),
@@ -575,7 +584,13 @@ fn inbox(studio: &mut Studio, mh: &Path) -> anyhow::Result<()> {
     studio.drawing.click("While You Were Away")?;
     studio.picture("native-away")?;
     studio.show(Some(&checks));
-    studio.picture("native-chat")
+    studio.picture("native-chat")?;
+    studio.show(Some(&done));
+    studio.drawing.settle(Duration::from_millis(150));
+    studio.drawing.click("Effort Default")?;
+    studio.drawing.click("Set effort to high")?;
+    studio.drawing.click("Effort high")?;
+    studio.picture("native-effort")
 }
 
 fn scenes(studio: &mut Studio, mh: &Path, dotfiles: &Path) -> anyhow::Result<()> {
@@ -729,6 +744,12 @@ fn scenes(studio: &mut Studio, mh: &Path, dotfiles: &Path) -> anyhow::Result<()>
     studio.drawing.press("secondary-a backspace", "")?;
     studio.show(None);
     studio.picture("new-session")?;
+    studio.drawing.click("Effort medium")?;
+    studio.picture("effort-menu")?;
+    studio.drawing.click("Set effort to persistent")?;
+    studio.picture("effort-other")?;
+    studio.drawing.click("Effort persistent")?;
+    studio.drawing.click("Set effort to medium")?;
     for (menu, name) in [("Agent default", "menu-agent"), (MODEL, "menu-model")] {
         studio.drawing.click(menu)?;
         studio.picture(name)?;

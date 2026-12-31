@@ -614,6 +614,12 @@ fn messages_while_a_turn_runs() {
     let dir = tempfile::tempdir().unwrap();
     let mut test = Test::new(Screen::new());
     let llm = FakeLlm::default();
+    llm.models.lock().unwrap().push(contract_agent::ModelInfo {
+        id: "fake/default".parse().unwrap(),
+        context_window: None,
+        efforts: vec![contract_agent::Effort("low".into())],
+        images: None,
+    });
     let (parts, slow) = mpsc::unbounded_channel();
     llm.push([
         Step::Slow(slow),
@@ -630,6 +636,8 @@ fn messages_while_a_turn_runs() {
     parts.send("Working".to_string()).unwrap();
     test.screen.shows("Answer: Working");
     assert!(test.screen.has("Stop"));
+    test.screen.shows("Effort low");
+    assert!(!test.screen.can_click("Effort low"));
 
     // Enter puts the message into the queue, and the other key makes it a steer.
     test.screen.write("two");
@@ -862,10 +870,9 @@ fn the_model_and_the_mode_of_a_session() {
     test.screen.shows("fake/default");
     assert!(!test.screen.has("fake/plain"));
     test.screen.press("enter");
-    test.screen.click("Effort low");
-    test.screen.shows("Effort high");
     assert!(!test.screen.can_click("Default effort"));
-    test.screen.click("Effort high");
+    test.screen.click("Effort low");
+    test.screen.click("Set effort to high");
     test.screen.shows("Effort high");
     test.screen.click("Ask before changes");
     test.screen.click("Accept edits");
@@ -883,7 +890,7 @@ fn the_model_and_the_mode_of_a_session() {
     // The answer is there before the turn is done, and no model changes in a turn.
     test.screen.shows("s \u{b7} 20 in \u{b7} 2 out");
 
-    // A model without levels has no such menu, and the level does not go with it.
+    // A model without levels has no shifter, and the level does not go with it.
     test.screen.click("fake/default");
     test.screen.click("fake/plain");
     test.screen
@@ -930,7 +937,18 @@ fn the_selectors_apply_concrete_defaults() {
         images: None,
     };
     *llm.models.lock().unwrap() = vec![
-        model("fake/default", &["low", "medium", "high"]),
+        model(
+            "fake/default",
+            &[
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ],
+        ),
         model("fake/other", &["low", "high"]),
     ];
     llm.push([
@@ -941,6 +959,7 @@ fn the_selectors_apply_concrete_defaults() {
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200.0, 800.0);
     test.screen.shows("Effort medium");
+    test.screen.set_in_front(true);
     test.screen.click("Message");
     test.screen.write("One");
     test.screen.press("enter");
@@ -952,10 +971,55 @@ fn the_selectors_apply_concrete_defaults() {
     );
     test.screen.shows("The turn is done.");
 
+    // The three main gears are vertical. All other levels are reachable
+    // directly in the same popover, without crowding the composer.
+    assert!(!test.screen.can_click("Set effort to medium"));
+    test.screen.click("Effort medium");
+    test.screen.shows("Set effort to persistent");
+    let low = test.screen.center("Set effort to low");
+    let medium = test.screen.center("Set effort to medium");
+    let high = test.screen.center("Set effort to high");
+    let max = test.screen.center("Set effort to max");
+    let xhigh = test.screen.center("Set effort to xhigh");
+    let ultra = test.screen.center("Set effort to ultra");
+    let persistent = test.screen.center("Set effort to persistent");
+    assert_eq!((medium.0, max.0), (high.0, high.0));
+    assert!(medium.1 < high.1 && high.1 < max.1);
+    assert!(low.0 < medium.0 && xhigh.0 > high.0 && ultra.0 > max.0);
+    assert!(persistent.0 == ultra.0 && persistent.1 > ultra.1);
+    // Releasing outside the gate does not change the session.
+    test.screen.drag(high, (high.0, medium.1 - 65.));
+    assert!(test.screen.has("Effort medium"));
+    // Passing through High in a drag changes the session only on release.
+    test.screen.drag(medium, max);
+    test.screen.shows("Effort max");
+    let changes = test
+        .screen
+        .text()
+        .into_iter()
+        .filter(|line| line.starts_with("Now with "))
+        .count();
+    assert_eq!(changes, 1);
+    assert!(!test.screen.can_click("Set effort to high"));
+    test.screen.click("Effort max");
+    test.screen.press("up right escape");
+    assert!(test.screen.can_click("Effort max"));
+    test.screen.click("Effort max");
+    test.screen.press("up right enter");
+    test.screen.shows("Effort xhigh");
+    test.screen.click("Effort xhigh");
+    test.screen.click("Set effort to persistent");
+    test.screen
+        .shows("Now with fake/default, effort persistent");
+    test.screen.shows("Effort persistent");
     test.screen.click("fake/default");
     test.screen.click("fake/other");
     test.screen.shows("Now with fake/other, effort low");
     test.screen.shows("Effort low");
+    test.screen.click("Effort low");
+    test.screen.shows("Set effort to high");
+    assert!(!test.screen.can_click("Set effort to max"));
+    test.screen.press("escape");
     test.screen.click("Message");
     test.screen.write("Two");
     test.screen.press("enter");
