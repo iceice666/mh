@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use contract_session::SessionId;
+use contract_session::{Seq, SessionId};
 use futures_util::stream::BoxStream;
 use mh_core::{Callback, Context};
 use serde::{Deserialize, Serialize};
@@ -262,6 +262,13 @@ pub trait UiShell: Send + Sync {
     /// The session that the user looks at. `None` is a new one that does not exist yet.
     fn session(&self) -> watch::Receiver<Option<SessionId>>;
     fn show_session(&self, session: Option<SessionId>);
+
+    /// Shows a session with one message of it in view: `seq` is the number of the
+    /// event of the message. A number that is no message only shows the session.
+    fn show_message(&self, session: SessionId, seq: Seq);
+    /// What [`show_message`](Self::show_message) is called with from now on, for the
+    /// plugin that shows the conversation.
+    fn shown_messages(&self) -> broadcast::Receiver<(SessionId, Seq)>;
 
     /// Opens the side or the panel that has the view with this name, and brings the
     /// view to the front. Does nothing when there is no such view.

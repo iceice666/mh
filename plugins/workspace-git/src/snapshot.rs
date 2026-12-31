@@ -319,6 +319,71 @@ impl Snapshots {
         Ok(found.is_ok().then(|| found.text()))
     }
 
+    /// Takes a snapshot of the files as they are now and keeps it for the session,
+    /// so that a restore can be taken back. Returns its tree, which is its name.
+    pub async fn save(&self, cwd: &Path, session: &SessionId) -> Result<String, WorkspaceError> {
+        let tree = self.take(cwd).await?;
+        let name = format!("refs/mh/{session}/saved/{tree}");
+        let dir = self.git_dir(cwd);
+        let keep = self
+            .run
+            .shadow(&dir, cwd)
+            .args(["update-ref", &name, &tree]);
+        keep.run().await?;
+        Ok(tree)
+    }
+
+    /// The tree of a snapshot that [`save`](Self::save) made for this session.
+    pub async fn saved(
+        &self,
+        cwd: &Path,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<Option<String>, WorkspaceError> {
+        let dir = self.git_dir(cwd);
+        // The id goes into the name of a ref.
+        let is_hash = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !is_hash || !dir.join("HEAD").exists() {
+            return Ok(None);
+        }
+        let name = format!("refs/mh/{session}/saved/{id}");
+        let found = self
+            .run
+            .shadow(&dir, cwd)
+            .args(["rev-parse", "--verify", "--quiet", &name]);
+        let found = found.output().await?;
+        Ok(found.is_ok().then(|| found.text()))
+    }
+
+    /// The files before this turn: its own snapshot, or the first one after it. A
+    /// turn without a snapshot changed nothing, so the two are the same.
+    pub async fn before_or_next(
+        &self,
+        cwd: &Path,
+        session: &SessionId,
+        turn: &TurnId,
+    ) -> Result<Option<String>, WorkspaceError> {
+        let dir = self.git_dir(cwd);
+        if !dir.join("HEAD").exists() {
+            return Ok(None);
+        }
+        let prefix = format!("refs/mh/{session}/");
+        let refs = self
+            .run
+            .shadow(&dir, cwd)
+            .args(["for-each-ref", "--format=%(refname) %(objectname)", &prefix])
+            .run()
+            .await?;
+        let listed = refs.text();
+        // The ids of turns sort by the time they were made.
+        let later = listed.lines().filter_map(|line| {
+            let (name, tree) = line.split_once(' ')?;
+            let of = name.strip_prefix(&prefix)?.strip_suffix("/before")?;
+            (of >= turn.to_string().as_str()).then(|| (of.to_string(), tree.to_string()))
+        });
+        Ok(later.min().map(|(_, tree)| tree))
+    }
+
     /// The newest turn of a session that has a snapshot from before it.
     pub async fn last_turn(
         &self,

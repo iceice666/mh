@@ -58,6 +58,7 @@ async fn a_plugin_is_stopped_and_started() {
     assert_eq!(
         can_stop,
         [
+            "agent-instructions",
             "approval-default",
             "js-host",
             "llm-anthropic-messages",
@@ -65,8 +66,11 @@ async fn a_plugin_is_stopped_and_started() {
             "llm-openai-responses",
             "probe",
             "ptc-quickjs",
+            "tool-ask",
             "tool-fs",
-            "tool-shell"
+            "tool-plan",
+            "tool-shell",
+            "tool-task"
         ]
     );
 

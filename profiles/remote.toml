@@ -9,6 +9,7 @@ plugins = [
     "ui-review",
     "ui-files",
     "ui-terminal",
+    "ui-tasks",
 ]
 
 [plugin.rpc-client]

@@ -158,6 +158,7 @@ impl ToolRegistry for Registry {
                 description: tool.description.clone(),
                 parameters: tool.parameters.clone(),
                 effect: tool.effect,
+                concurrent: tool.concurrent,
             })
             .collect()
     }

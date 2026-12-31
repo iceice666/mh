@@ -103,8 +103,12 @@ impl Table {
     /// The plugins in this program.
     pub fn built_in() -> Self {
         let mut table = Self::empty();
-        table.add("agent-default", |host| {
-            agent_default::AgentDefault::new(host.cwd.clone(), host.paths.data.clone())
+        table.add_with("agent-default", |host, config| {
+            let agent = agent_default::AgentDefault::new(host.cwd.clone(), host.paths.data.clone());
+            agent.with_settings(config)
+        });
+        table.add("agent-instructions", |host| {
+            agent_instructions::AgentInstructions::new(host.paths.config.clone())
         });
         table.add("approval-default", |_| approval_default::ApprovalDefault);
         table.add_with("auth-siwc", |host, config| {
@@ -141,11 +145,14 @@ impl Table {
             session_sqlite::SessionSqlite::new(host.paths.data.clone())
         });
         table.add("terminal-pty", |_| terminal_pty::TerminalPty::default());
+        table.add("tool-ask", |_| tool_ask::ToolAsk);
         table.add("tool-fs", |host| {
             let own = host.paths.all().map(|dir| dir.to_path_buf());
             tool_fs::ToolFs::new(own.into())
         });
+        table.add("tool-plan", |_| tool_plan::ToolPlan);
         table.add("tool-shell", |_| tool_shell::ToolShell);
+        table.add("tool-task", |_| tool_task::ToolTask);
         table.add("tools-core", |host| {
             tools_core::ToolsCore::new(host.paths.data.clone())
         });
@@ -186,6 +193,7 @@ impl Table {
             })
         });
         self.add("ui-status", |_| ui_status::UiStatus);
+        self.add("ui-tasks", |_| ui_tasks::UiTasks);
         self.add("ui-terminal", |_| ui_terminal::UiTerminal);
     }
 
@@ -200,6 +208,7 @@ impl Table {
             "ui-sessions",
             "ui-shell",
             "ui-status",
+            "ui-tasks",
             "ui-terminal",
         ];
         for name in names {

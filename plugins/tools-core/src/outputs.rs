@@ -162,6 +162,7 @@ impl Outputs {
                 "additionalProperties": false,
             }),
             effect: Effect::None,
+            concurrent: false,
             run: ctx.callback(move |(call, cx): (ToolCall, ToolCx)| {
                 let outputs = outputs.clone();
                 async move {

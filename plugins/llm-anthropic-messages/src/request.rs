@@ -1,4 +1,4 @@
-use contract_llm::{Block, Message, ProtocolRequest, ToolSpec};
+use contract_llm::{Block, Image, Message, ProtocolRequest, ToolSpec};
 use serde_json::{Value, json};
 
 /// The protocol wants a limit. This one is for models whose own limit is not known.
@@ -51,11 +51,26 @@ pub fn body(request: &ProtocolRequest, drop_thinking: bool) -> Value {
 
 /// The results of the tools belong to the user here. Messages of the same role that
 /// follow each other become one.
+fn image(image: &Image) -> Value {
+    json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": image.media_type, "data": image.data},
+    })
+}
+
 fn messages(history: &[Message]) -> Vec<Value> {
     let mut out: Vec<(&str, Vec<Value>)> = Vec::new();
     for message in history {
         let (role, content) = match message {
-            Message::User { text } => ("user", vec![json!({"type": "text", "text": text})]),
+            Message::User { text, images } => {
+                // The pictures first: the model reads them better before the question.
+                let mut parts: Vec<Value> = images.iter().map(image).collect();
+                // An empty text is refused.
+                if !text.is_empty() || parts.is_empty() {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                ("user", parts)
+            }
             Message::Assistant { content, .. } => {
                 ("assistant", content.iter().filter_map(block).collect())
             }
@@ -104,5 +119,36 @@ fn block(block: &Block) -> Option<Value> {
             let kind = data["type"].as_str().unwrap_or_default();
             matches!(kind, "thinking" | "redacted_thinking").then(|| data.clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The form that the models took in `probes/image-input`.
+    #[test]
+    fn a_picture_is_a_block_before_the_text() {
+        let picture = Image {
+            media_type: "image/png".into(),
+            data: "aGk=".into(),
+        };
+        let with = Message::User {
+            text: "What is this?".into(),
+            images: vec![picture.clone()],
+        };
+        let expected = json!([{"role": "user", "content": [
+            {"type": "image",
+             "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+            {"type": "text", "text": "What is this?"},
+        ]}]);
+        assert_eq!(json!(messages(&[with])), expected);
+        // An empty text would be refused, so it is left out.
+        let only = Message::User {
+            text: String::new(),
+            images: vec![picture],
+        };
+        let sent = json!(messages(&[only]));
+        assert_eq!(sent[0]["content"].as_array().map(Vec::len), Some(1));
     }
 }

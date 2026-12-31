@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use contract_remote::LinkChanged;
-use contract_session::SessionId;
+use contract_session::{Seq, SessionId};
 use contract_ui::{
     Action, Alert, Command, Contribution, ContributionId, DataContribution, Insert, OnAction,
     Prefs, Slot, UiError, UiFeed, UiShell,
@@ -88,6 +88,7 @@ pub(crate) struct Shared {
     /// The server whose sessions the window shows. Empty for the first one.
     place: watch::Sender<String>,
     inserts: broadcast::Sender<(Option<SessionId>, Insert)>,
+    messages: broadcast::Sender<(SessionId, Seq)>,
     pub notifier: Arc<dyn Notifier>,
 }
 
@@ -203,6 +204,7 @@ impl Plugin for UiShellPlugin {
             session: watch::Sender::new(last),
             place: watch::Sender::new(String::new()),
             inserts: broadcast::Sender::new(INSERTS),
+            messages: broadcast::Sender::new(INSERTS),
             notifier: self.notifier.clone(),
         });
         // What changed in the last second is written when the plugin stops.
@@ -454,6 +456,16 @@ impl UiShell for Host {
         let id = serde_json::to_value(&session).unwrap_or_default();
         self.shared.set_state(&self.shared.placed(SESSION), id);
         self.shared.session.send_replace(session);
+    }
+
+    fn show_message(&self, session: SessionId, seq: Seq) {
+        // An error means that no conversation listens.
+        let _ = self.shared.messages.send((session.clone(), seq));
+        self.show_session(Some(session));
+    }
+
+    fn shown_messages(&self) -> broadcast::Receiver<(SessionId, Seq)> {
+        self.shared.messages.subscribe()
     }
 
     fn reveal(&self, name: &str) {

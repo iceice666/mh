@@ -278,6 +278,9 @@ pub struct ToolDef {
     pub parameters: Value,
     /// A call with an effect needs an approval.
     pub effect: Effect,
+    /// Calls of this tool that are next to each other in one reply run at the same
+    /// time. All other calls run one after the other, in the order of the reply.
+    pub concurrent: bool,
     pub run: Callback<(ToolCall, ToolCx), ToolOutput>,
 }
 
@@ -288,6 +291,8 @@ pub struct ToolInfo {
     pub description: String,
     pub parameters: Value,
     pub effect: Effect,
+    #[serde(default)]
+    pub concurrent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

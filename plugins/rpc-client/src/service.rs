@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use contract_agent::{
     AgentInfo, AgentService, Answer, ApprovalId, Effort, EventStream, Listing, Mode, ModelId,
-    ModelInfo, Prompted, ProviderInfo, QueuedId, RequestKey, Result as AgentResult, RuleId, Secret,
-    Seq, SessionCursor, SessionId, SessionListStream, SessionOpts, SessionPage, StoredRule, TurnId,
-    UserInput, WhenBusy,
+    ModelInfo, Prompted, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey,
+    Result as AgentResult, RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor, SessionId,
+    SessionListStream, SessionOpts, SessionPage, StoredRule, TurnId, UserInput, WhenBusy,
 };
 use contract_auth::{AccountInfo, AuthError, AuthService, CredentialRecord, HostId, ProviderId};
 use contract_ui::{Action, ContributionId, UiError, UiFeed, UiFeedStream};
@@ -143,6 +143,42 @@ impl AgentService for Remote {
 
     async fn cancel(&self, turn: TurnId) -> AgentResult<()> {
         self.call(agent::Cancel { turn }).await
+    }
+
+    async fn fork_session(
+        &self,
+        session: SessionId,
+        at: Seq,
+        key: RequestKey,
+    ) -> AgentResult<SessionId> {
+        self.call(agent::ForkSession { session, at, key }).await
+    }
+
+    async fn search(
+        &self,
+        text: String,
+        after: Option<SearchCursor>,
+        limit: u32,
+    ) -> AgentResult<SearchPage> {
+        self.call(agent::Search { text, after, limit }).await
+    }
+
+    async fn compact(&self, session: SessionId) -> AgentResult<()> {
+        self.call(agent::Compact { session }).await
+    }
+
+    async fn answer(
+        &self,
+        session: SessionId,
+        question: QuestionId,
+        reply: Reply,
+    ) -> AgentResult<()> {
+        let params = agent::AnswerQuestion {
+            session,
+            question,
+            reply,
+        };
+        self.call(params).await
     }
 
     async fn respond(

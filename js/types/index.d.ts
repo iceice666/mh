@@ -187,13 +187,17 @@ declare module "mh" {
     session: string;
     agent: string;
     turn: string;
+    /** The working directory of the session. */
+    cwd: string;
+    /** `ask`, `accept_edits`, `full` or `plan`. */
+    mode: string;
     /** Add at the end. A change of an earlier message makes the prompt cache useless. */
     messages: Message[];
   }
 
   /** In the form of the session log. */
   export type Message =
-    | { role: "user"; text: string }
+    | { role: "user"; text: string; images?: { media_type: string; data: string }[] }
     | { role: "assistant"; origin?: Json; content: Block[] }
     | { role: "tool_result"; call: string; content: string; is_error?: boolean };
 

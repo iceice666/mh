@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 contract-agent.workspace = true
 contract-llm.workspace = true
 contract-remote.workspace = true

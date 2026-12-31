@@ -1,5 +1,6 @@
 //! Tools for the files in the working directory of a session.
 
+mod search;
 mod tools;
 
 use std::path::PathBuf;

@@ -137,12 +137,25 @@ dependencies = [
  "contract-tools",
  "futures-util",
  "mh-core",
+ "mh-profile",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "agent-instructions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-agent",
+ "mh-core",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1189,6 +1202,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "contract-agent",
  "contract-llm",
  "contract-remote",
@@ -4632,6 +4646,7 @@ name = "mh-cli"
 version = "0.1.0"
 dependencies = [
  "agent-default",
+ "agent-instructions",
  "anyhow",
  "approval-default",
  "async-trait",
@@ -4677,8 +4692,11 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "tool-ask",
  "tool-fs",
+ "tool-plan",
  "tool-shell",
+ "tool-task",
  "tools-core",
  "tracing",
  "tracing-subscriber",
@@ -4690,6 +4708,7 @@ dependencies = [
  "ui-sessions",
  "ui-shell",
  "ui-status",
+ "ui-tasks",
  "ui-terminal",
  "workspace-git",
 ]
@@ -8607,6 +8626,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "tool-ask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-agent",
+ "contract-tools",
+ "mh-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tool-fs"
 version = "0.1.0"
 dependencies = [
@@ -8615,12 +8647,28 @@ dependencies = [
  "contract-session",
  "contract-tools",
  "fs-confine",
+ "globset",
+ "ignore",
  "mh-core",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "tool-plan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-agent",
+ "contract-tools",
+ "mh-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8637,6 +8685,22 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "tool-task"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-agent",
+ "contract-llm",
+ "contract-tools",
+ "futures-util",
+ "mh-core",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -8853,6 +8917,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "contract-agent",
  "contract-llm",
  "contract-tools",
@@ -8974,6 +9039,24 @@ dependencies = [
  "gpui",
  "gpui-component",
  "mh-core",
+ "tokio",
+ "ui-native-api",
+]
+
+[[package]]
+name = "ui-tasks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "contract-agent",
+ "contract-llm",
+ "contract-ui",
+ "gpui",
+ "gpui-component",
+ "mh-core",
+ "serde",
+ "serde_json",
  "tokio",
  "ui-native-api",
 ]

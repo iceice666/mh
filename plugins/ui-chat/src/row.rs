@@ -1,6 +1,10 @@
 //! One entry of the conversation, as the user sees it.
 
-use contract_agent::{Answer, ApprovalId, Remember, Rule, RuleScope, SessionId};
+use contract_agent::{
+    Answer, ApprovalId, Question, QuestionId, Remember, Reply, Rule, RuleScope, Seq, SessionId,
+    TurnId,
+};
+use contract_workspace::SnapshotId;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
@@ -27,6 +31,17 @@ const TAIL: usize = 6;
 pub enum RowEvent {
     Answer(ApprovalId, Answer),
     Show(SessionId),
+    /// What the user says to a question of the agent.
+    Reply(QuestionId, Reply),
+    /// The user wants another conversation that starts like this one, up to the end
+    /// of the turn with this number.
+    Fork(Seq),
+    /// The user wants to know which files would go back to before this turn.
+    AskRestore(TurnId),
+    /// The user has seen them, and wants it.
+    Restore(TurnId),
+    /// The user wants the files as they were before the restore.
+    UndoRestore(SnapshotId),
     /// The user wants to see what the turn changed.
     Review,
     /// The row has another height now.
@@ -51,11 +66,38 @@ pub struct Row {
     focus: FocusHandle,
     /// How many files the turn changed, for the row at its end.
     changed: Option<usize>,
+    /// How far the user is with putting the files back to before this turn.
+    restore: Restore,
+    /// The options of a question that the user has chosen, when it takes several.
+    chosen: Vec<usize>,
+    /// The question whose reply is on its way.
+    replied: Option<QuestionId>,
     /// The request should get the keys with the next frame.
     wants_keys: bool,
 }
 
 impl EventEmitter<RowEvent> for Row {}
+
+/// How far the user is with putting the files back to before a turn.
+enum Restore {
+    No,
+    /// The files that would change. The user has to say yes.
+    Asked(Vec<String>),
+    /// It is done, and this is how to take it back.
+    Done(SnapshotId),
+}
+
+/// The question that waits for the user in this entry.
+fn asked(entry: &Entry) -> Option<(&QuestionId, &Question)> {
+    match entry {
+        Entry::Asked {
+            question,
+            ask,
+            reply: None,
+        } => Some((question, ask)),
+        _ => None,
+    }
+}
 
 fn is_asking(entry: &Entry) -> Option<&ApprovalId> {
     match entry {
@@ -78,10 +120,83 @@ impl Row {
             note: None,
             focus: cx.focus_handle(),
             changed: None,
+            restore: Restore::No,
+            chosen: Vec::new(),
+            replied: None,
             wants_keys: false,
         };
         row.set(entry, cx);
         row
+    }
+
+    /// The files that would change, for the user to see before they do.
+    pub fn ask_restore(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
+        self.restore = Restore::Asked(files);
+        cx.emit(RowEvent::Resized);
+        cx.notify();
+    }
+
+    /// The files went back, or the user took that back (`None`).
+    pub fn restored(&mut self, saved: Option<SnapshotId>, cx: &mut Context<Self>) {
+        self.restore = saved.map_or(Restore::No, Restore::Done);
+        cx.emit(RowEvent::Resized);
+        cx.notify();
+    }
+
+    /// What the row says about the files, below the line with the numbers.
+    fn restore_part(&self, turn: &TurnId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let line = h_flex().flex_wrap().gap_2().items_center();
+        match &self.restore {
+            Restore::No => None,
+            Restore::Asked(files) if files.is_empty() => {
+                let text = "No file changed since the start of this turn.";
+                let said = div().id("no-restore").role(Role::Status).aria_label(text);
+                Some(line.child(said.child(text)).into_any_element())
+            }
+            Restore::Asked(files) => {
+                let shown: Vec<&str> = files.iter().take(8).map(String::as_str).collect();
+                let more = match files.len() - shown.len() {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                let text = format!(
+                    "These files go back to how they were before this turn: {}{more}. Your \
+                     own changes of them since then go back too.",
+                    shown.join(", ")
+                );
+                let of = turn.clone();
+                let back = cx.listener(move |_, _, _, cx| cx.emit(RowEvent::Restore(of.clone())));
+                let keep = cx.listener(|row: &mut Self, _, _, cx| row.restored(None, cx));
+                let label = match files.len() {
+                    1 => "Put 1 file back".to_string(),
+                    n => format!("Put {n} files back"),
+                };
+                let yes = Button::new("put-back").label(label).danger().xsmall();
+                let no = Button::new("keep-files").label("Keep").ghost().xsmall();
+                let said = div()
+                    .id("restore")
+                    .role(Role::Alert)
+                    .aria_label(text.clone());
+                let all = v_flex().gap_1().child(said.child(text));
+                let all = all.child(line.child(yes.on_click(back)).child(no.on_click(keep)));
+                Some(all.into_any_element())
+            }
+            Restore::Done(saved) => {
+                let text = "The files are as they were before this turn.";
+                let saved = saved.clone();
+                let undo = cx.listener(move |_, _, _, cx| {
+                    cx.emit(RowEvent::UndoRestore(saved.clone()));
+                });
+                let button = Button::new("undo-restore").label("Undo").ghost().xsmall();
+                let button = button.accessibility_label("Undo the restore of the files");
+                let said = div().id("restored").role(Role::Status).aria_label(text);
+                Some(
+                    line.child(said.child(text))
+                        .child(button.on_click(undo))
+                        .into_any_element(),
+                )
+            }
+        }
     }
 
     /// The row at the end of a turn.
@@ -105,7 +220,7 @@ impl Row {
                 }
             }
         }
-        if is_asking(&entry).is_none() {
+        if is_asking(&entry).is_none() && asked(&entry).is_none() {
             self.note = None;
         }
         self.entry = entry;
@@ -115,6 +230,123 @@ impl Row {
     /// Whether the row waits for an answer of the user.
     pub fn asks(&self) -> bool {
         is_asking(&self.entry).is_some_and(|approval| self.answered.as_ref() != Some(approval))
+    }
+
+    fn reply(&mut self, question: QuestionId, reply: Reply, cx: &mut Context<Self>) {
+        self.replied = Some(question.clone());
+        cx.emit(RowEvent::Reply(question, reply));
+        cx.notify();
+    }
+
+    /// The field for an answer in the user's own words.
+    fn own_words(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some((input, _)) = &self.note {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Or write your answer"));
+        let on_input = cx.subscribe(&input, |row: &mut Self, input, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = event
+                && let Some((question, _)) = asked(&row.entry)
+            {
+                let text = input.read(cx).value().trim().to_string();
+                if !text.is_empty() {
+                    row.reply(question.clone(), Reply::Text(text), cx);
+                }
+            }
+        });
+        self.note = Some((input.clone(), on_input));
+        input
+    }
+
+    /// A question of the agent: the options, a field for other words, and a way out.
+    fn question(
+        &mut self,
+        question: &QuestionId,
+        ask: &Question,
+        reply: Option<&Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, warning) = (theme.muted_foreground, theme.border, theme.warning);
+        let card = v_flex().gap_2().p_2().border_1().rounded_md().text_sm();
+        let text = div().font_weight(gpui::FontWeight::MEDIUM);
+        let text = text.child(SharedString::from(ask.text.clone()));
+        // The reply is there, or on its way: nothing is left to choose.
+        if let Some(reply) = reply {
+            let said = match reply {
+                Reply::Skipped => "You left it to the agent.".to_string(),
+                reply => format!("You: {}", ask.said(reply)),
+            };
+            let said = div().text_color(muted).child(SharedString::from(said));
+            return card
+                .border_color(border)
+                .child(text)
+                .child(said)
+                .into_any_element();
+        }
+        let is_sent = self.replied.as_ref() == Some(question);
+        let mut options = Vec::new();
+        for (at, option) in ask.options.iter().enumerate() {
+            let id = question.clone();
+            let multiple = ask.multiple;
+            let choose = cx.listener(move |row: &mut Self, _, _, cx| match multiple {
+                true => {
+                    match row.chosen.iter().position(|chosen| *chosen == at) {
+                        Some(place) => drop(row.chosen.remove(place)),
+                        None => row.chosen.push(at),
+                    }
+                    cx.notify();
+                }
+                false => row.reply(id.clone(), Reply::Options(vec![at]), cx),
+            });
+            let button = Button::new(("option", at)).label(option.label.clone());
+            let button = button.outline().small().selected(self.chosen.contains(&at));
+            let about = option.description.clone().map(|about| {
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(SharedString::from(about))
+            });
+            let line = h_flex().gap_2().items_center();
+            let line = line.child(button.disabled(is_sent).on_click(choose));
+            options.push(line.children(about));
+        }
+        let several = ask.multiple.then(|| {
+            let id = question.clone();
+            let send = cx.listener(move |row: &mut Self, _, _, cx| {
+                let mut chosen = std::mem::take(&mut row.chosen);
+                chosen.sort_unstable();
+                row.reply(id.clone(), Reply::Options(chosen), cx);
+            });
+            let button = Button::new("choose")
+                .label("Send the choice")
+                .primary()
+                .small();
+            let is_off = is_sent || self.chosen.is_empty();
+            button.disabled(is_off).on_click(send)
+        });
+        let id = question.clone();
+        let skip = cx.listener(move |row: &mut Self, _, _, cx| {
+            row.reply(id.clone(), Reply::Skipped, cx);
+        });
+        let skip_button = Button::new("skip")
+            .label("Let the agent decide")
+            .ghost()
+            .small();
+        let skip_button = skip_button.accessibility_label("Skip the question");
+        let own = self.own_words(window, cx);
+        card.border_color(warning)
+            .child(text)
+            .children(options)
+            .child(Input::new(&own).small().aria_label("Your answer"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .children(several)
+                    .child(skip_button.disabled(is_sent).on_click(skip)),
+            )
+            .into_any_element()
     }
 
     /// Lets the request take the keys, so that Enter and Escape answer it.
@@ -466,6 +698,28 @@ impl Row {
             let color = if footer.is_error { danger } else { muted };
             div().text_color(color).child(problem)
         });
+        let of = footer.turn.clone();
+        let ask = cx.listener(move |_, _, _, cx| cx.emit(RowEvent::AskRestore(of.clone())));
+        let restore = Button::new("restore")
+            .label("Restore files")
+            .ghost()
+            .xsmall();
+        // A conversation has many turns. The name of a button says which one it is
+        // for, with the start of the reply.
+        let words: Vec<&str> = footer.reply.split_whitespace().collect();
+        let which: String = words.join(" ").chars().take(40).collect();
+        let restore = restore.accessibility_label(format!("Put the files back to before: {which}"));
+        let restore = restore.on_click(ask);
+        let restoring = self.restore_part(&footer.turn, cx);
+        // Not for a turn that failed or stopped: there is nothing to go on from.
+        let fork = footer.problem.is_none().then(|| {
+            let seq = footer.seq;
+            let fork = cx.listener(move |_, _, _, cx| cx.emit(RowEvent::Fork(seq)));
+            let button = Button::new("fork").label("Fork").ghost().xsmall();
+            let button =
+                button.accessibility_label(format!("Fork the conversation after: {which}"));
+            button.on_click(fork)
+        });
         let review = self.changed.filter(|files| *files > 0).map(|files| {
             let label = match files {
                 1 => "1 file changed".to_string(),
@@ -481,12 +735,19 @@ impl Row {
             .text_color(muted)
             .children(problem)
             .child(
+                // The conversation can be narrow: the buttons go to the next line then.
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(footer_line(footer))
-                    .children(review)
-                    .children(copy),
+                    .children(copy)
+                    .children(fork)
+                    .child(restore)
+                    // The last one: it comes a moment later, and the buttons before
+                    // it must not move under the mouse then.
+                    .children(review),
             )
+            .children(restoring)
             .into_any_element()
     }
 }
@@ -552,6 +813,21 @@ fn label(entry: &Entry) -> (Role, String) {
                 (Some(problem), false) => format!("The turn was cancelled. {problem}"),
             };
             (Role::Note, format!("{what}. {}", footer_line(footer)))
+        }
+        Entry::Asked { ask, reply, .. } => {
+            let label = match reply {
+                None => format!("Question: {}", ask.text),
+                Some(Reply::Skipped) => format!("Question, left to the agent: {}", ask.text),
+                Some(reply) => format!("Question: {} You: {}", ask.text, ask.said(reply)),
+            };
+            (Role::Article, label)
+        }
+        Entry::Pictures(pictures) => {
+            let label = match pictures.len() {
+                1 => "With 1 picture".to_string(),
+                n => format!("With {n} pictures"),
+            };
+            (Role::Note, label)
         }
         Entry::Gone => (Role::Note, String::new()),
     }
@@ -634,6 +910,21 @@ impl Render for Row {
                 )
             }
             Entry::Footer(footer) => row.child(self.footer(footer, cx)),
+            Entry::Asked {
+                question,
+                ask,
+                reply,
+            } => row.child(self.question(question, ask, reply.as_ref(), window, cx)),
+            Entry::Pictures(pictures) => {
+                let small = pictures.iter().map(|picture| {
+                    let source = picture.0.clone();
+                    gpui::img(source)
+                        .max_h(px(160.))
+                        .max_w(px(240.))
+                        .rounded(cx.theme().radius)
+                });
+                row.child(h_flex().flex_wrap().gap_2().children(small))
+            }
             Entry::Gone => row,
         }
     }

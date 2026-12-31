@@ -49,8 +49,19 @@ pub fn body(request: &ProtocolRequest) -> Value {
 
 fn items(message: &Message) -> Vec<Value> {
     match message {
-        Message::User { text } => {
+        Message::User { text, images } if images.is_empty() => {
             vec![json!({"type": "message", "role": "user", "content": text})]
+        }
+        Message::User { text, images } => {
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(json!({"type": "input_text", "text": text}));
+            }
+            parts.extend(images.iter().map(|image| {
+                let url = format!("data:{};base64,{}", image.media_type, image.data);
+                json!({"type": "input_image", "image_url": url})
+            }));
+            vec![json!({"type": "message", "role": "user", "content": parts})]
         }
         Message::Assistant { content, .. } => content.iter().filter_map(item).collect(),
         Message::ToolResult {
@@ -103,4 +114,35 @@ fn item(block: &Block) -> Option<Value> {
             item
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use contract_llm::Image;
+
+    use super::*;
+
+    /// The form that the models took in `probes/image-input`.
+    #[test]
+    fn a_picture_is_a_part_of_the_content() {
+        let picture = Image {
+            media_type: "image/jpeg".into(),
+            data: "aGk=".into(),
+        };
+        let with = Message::User {
+            text: "What is this?".into(),
+            images: vec![picture],
+        };
+        let expected = json!([{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "What is this?"},
+            {"type": "input_image", "image_url": "data:image/jpeg;base64,aGk="},
+        ]}]);
+        assert_eq!(json!(items(&with)), expected);
+        // Without a picture the content stays a text, as before.
+        let plain = json!(items(&Message::user("hi")));
+        assert_eq!(
+            plain,
+            json!([{"type": "message", "role": "user", "content": "hi"}])
+        );
+    }
 }

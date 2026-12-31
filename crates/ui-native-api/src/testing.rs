@@ -78,6 +78,33 @@ impl Drawing {
         self.cx.update(change)
     }
 
+    /// Presses keys and types text like [`Screen::press`] and [`Screen::write`] do:
+    /// `secondary-k`, then the characters of `text`.
+    pub fn press(&mut self, keys: &str, text: &str) -> anyhow::Result<()> {
+        let window = self.cx.update(|cx| cx.windows().pop());
+        let window = window.ok_or_else(|| anyhow::anyhow!("there is no window"))?;
+        let os = self.cx.update(|cx| cx.platform_info().os);
+        let mut strokes = Vec::new();
+        for keys in keys.split_whitespace() {
+            strokes.push(gpui::Keystroke::parse_with_os(keys, os)?);
+        }
+        strokes.extend(text.chars().map(|c| gpui::Keystroke {
+            modifiers: Modifiers::none(),
+            key: c.to_string(),
+            key_char: Some(c.to_string()),
+        }));
+        for stroke in strokes {
+            self.cx.run_until_parked();
+            self.cx.update_window(window, |_, window, cx| {
+                // The window knows where the keys go after it was drawn.
+                window.draw(cx).clear(cx);
+                window.dispatch_keystroke(stroke, cx);
+            })?;
+        }
+        self.cx.run_until_parked();
+        Ok(())
+    }
+
     /// Draws the window and writes it as a PNG file.
     pub fn picture(&mut self, file: &std::path::Path) -> anyhow::Result<()> {
         let window = self.cx.update(|cx| cx.windows().pop());
@@ -201,8 +228,11 @@ impl Screen {
                     all.find(is_it).map(|element| element.bounds().center())
                 })
             });
+            // A menu that has just opened can still move to its place. The click is for
+            // where the element stays, so it has to be there in two frames.
+            let is_still = found.is_some() && found == at;
             at = found;
-            at.is_some()
+            is_still
         });
         let mut window = self.window().expect("the button is in a window");
         let at = at.expect("the button was found");
@@ -247,6 +277,20 @@ impl Screen {
             false => window.deactivate_window(),
         }
         self.cx.run_until_parked();
+    }
+
+    /// The user copies a text in another program.
+    pub fn copy(&mut self, text: &str) {
+        let item = gpui::ClipboardItem::new_string(text.to_string());
+        self.cx.update(|cx| cx.write_to_clipboard(item));
+    }
+
+    /// The user copies a picture in another program. The clipboard says that it is a
+    /// PNG, whatever the bytes are.
+    pub fn copy_picture(&mut self, bytes: &[u8]) {
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.to_vec());
+        let item = gpui::ClipboardItem::new_image(&picture);
+        self.cx.update(|cx| cx.write_to_clipboard(item));
     }
 
     /// Types into the element with the focus. The window only gets it when it is active.

@@ -246,6 +246,7 @@ impl Llm for Service {
                     },
                     context_window: model.context_window,
                     efforts: model.efforts.into_iter().map(Effort).collect(),
+                    images: model.images,
                 });
             }
         }

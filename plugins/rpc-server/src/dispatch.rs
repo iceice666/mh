@@ -91,9 +91,10 @@ async fn agent_method(
     may_set_key: bool,
 ) {
     use agent::{
-        Cancel, CreateSession, DeleteSession, ListAgents, ListDirectories, ListModels,
-        ListProviders, ListRules, ListSessions, Prompt, RemoveRule, RenameSession, Respond,
-        SetApiKey, SetArchived, SetMode, SetModel, Subscribe, Unqueue, WatchSessions,
+        AnswerQuestion, Cancel, Compact, CreateSession, DeleteSession, ForkSession, ListAgents,
+        ListDirectories, ListModels, ListProviders, ListRules, ListSessions, Prompt, RemoveRule,
+        RenameSession, Respond, Search, SetApiKey, SetArchived, SetMode, SetModel, Subscribe,
+        Unqueue, WatchSessions,
     };
     match method {
         ListAgents::NAME => {
@@ -176,6 +177,22 @@ async fn agent_method(
             let run = |p: Respond| to.respond(p.session, p.approval, p.answer);
             client.reply(id, call(params, run).await).await;
         }
+        ForkSession::NAME => {
+            let run = |p: ForkSession| to.fork_session(p.session, p.at, p.key);
+            client.reply(id, call(params, run).await).await;
+        }
+        Search::NAME => {
+            let run = |p: Search| to.search(p.text, p.after, p.limit);
+            client.reply(id, call(params, run).await).await;
+        }
+        Compact::NAME => {
+            let result = call(params, |p: Compact| to.compact(p.session)).await;
+            client.reply(id, result).await;
+        }
+        AnswerQuestion::NAME => {
+            let run = |p: AnswerQuestion| to.answer(p.session, p.question, p.reply);
+            client.reply(id, call(params, run).await).await;
+        }
         WatchSessions::NAME => match to.watch_sessions().await {
             Ok(sessions) => client.follow(id, sessions).await,
             Err(error) => client.fail(id, WireError::from_error(&error)).await,
@@ -253,9 +270,9 @@ mod tests {
 
     use contract_agent::{
         AgentInfo, Answer, ApprovalId, Effort, EventStream, Listing, Mode, ModelId, ModelInfo,
-        Prompted, ProviderId, ProviderInfo, QueuedId, RequestKey, Result, RuleId, Secret, Seq,
-        SessionCursor, SessionId, SessionListStream, SessionOpts, SessionPage, StoredRule, TurnId,
-        UserInput, WhenBusy,
+        Prompted, ProviderId, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey, Result,
+        RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor, SessionId, SessionListStream,
+        SessionOpts, SessionPage, StoredRule, TurnId, UserInput, WhenBusy,
     };
     use mh_core::async_trait;
 
@@ -336,6 +353,18 @@ mod tests {
             unimplemented!()
         }
         async fn respond(&self, _: SessionId, _: ApprovalId, _: Answer) -> Result<()> {
+            unimplemented!()
+        }
+        async fn answer(&self, _: SessionId, _: QuestionId, _: Reply) -> Result<()> {
+            unimplemented!()
+        }
+        async fn compact(&self, _: SessionId) -> Result<()> {
+            unimplemented!()
+        }
+        async fn fork_session(&self, _: SessionId, _: Seq, _: RequestKey) -> Result<SessionId> {
+            unimplemented!()
+        }
+        async fn search(&self, _: String, _: Option<SearchCursor>, _: u32) -> Result<SearchPage> {
             unimplemented!()
         }
         async fn subscribe(&self, _: SessionId, _: Option<Seq>) -> Result<EventStream> {

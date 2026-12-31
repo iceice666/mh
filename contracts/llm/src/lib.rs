@@ -68,6 +68,44 @@ pub struct ModelInfo {
     /// The reasoning efforts that the model can use. Empty when it has no such setting.
     #[serde(default)]
     pub efforts: Vec<Effort>,
+    /// The media types of the pictures that the model takes, like `image/png`. Empty
+    /// when it takes none, or when nothing says which ones it takes.
+    #[serde(default)]
+    pub images: Vec<String>,
+}
+
+/// A picture for the model.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// The bytes of the file, as base64.
+    pub data: String,
+}
+
+impl Image {
+    /// The media type that the first bytes show. The name of a file can say something
+    /// else, and some providers refuse a picture whose type is not the one of its
+    /// bytes. `None` when it is none of the four kinds.
+    pub fn kind(&self) -> Option<&'static str> {
+        let data = self.data.as_str();
+        let is_webp = data.starts_with("UklGR") && data.get(12..16) == Some("RUJQ");
+        match data {
+            _ if data.starts_with("iVBORw0KGgo") => Some("image/png"),
+            _ if data.starts_with("/9j/") => Some("image/jpeg"),
+            _ if data.starts_with("R0lGODdh") || data.starts_with("R0lGODlh") => Some("image/gif"),
+            _ if is_webp => Some("image/webp"),
+            _ => None,
+        }
+    }
+}
+
+/// Without the bytes: they can be megabytes, and a log has no use for them.
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = self.data.len();
+        write!(f, "Image({}, {size} bytes of base64)", self.media_type)
+    }
 }
 
 /// How much a model reasons, for example `low`, `high` or `max`. Each model has its own
@@ -150,6 +188,8 @@ pub struct Origin {
 pub enum Message {
     User {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     Assistant {
         /// `None` for a message that no model made.
@@ -163,6 +203,16 @@ pub enum Message {
         #[serde(default)]
         is_error: bool,
     },
+}
+
+impl Message {
+    /// What a user says, without a picture.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
 }
 
 /// One part of a reply. The order of the parts is part of the reply.
@@ -396,4 +446,35 @@ pub trait LlmProtocols: Send + Sync {
         protocol: Protocol,
         run: ProtocolFn,
     ) -> Result<(), RegisterError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kind_of_a_picture_is_in_its_first_bytes() {
+        let kind = |data: &str| {
+            let image = Image {
+                media_type: "image/whatever".into(),
+                data: data.into(),
+            };
+            image.kind()
+        };
+        assert_eq!(kind("iVBORw0KGgoAAAANSUhEUgAAAIA"), Some("image/png"));
+        assert_eq!(kind("/9j/4AAQSkZJRgABAQAASABIAAD"), Some("image/jpeg"));
+        assert_eq!(kind("R0lGODlhgACAAPAAAAAAAP///yH5"), Some("image/gif"));
+        assert_eq!(kind("R0lGODdhgACAAPAAAAAAAP///yH5"), Some("image/gif"));
+        assert_eq!(kind("UklGRiQQAABXRUJQVlA4IBgA"), Some("image/webp"));
+        // Another file in the same container, a document, and nothing.
+        assert_eq!(kind("UklGRiQQAABXQVZFZm10IBAA"), None);
+        assert_eq!(kind("JVBERi0xLjcK"), None);
+        assert_eq!(kind(""), None);
+        // The bytes are not in what a log gets.
+        let image = Image {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgo".into(),
+        };
+        assert_eq!(format!("{image:?}"), "Image(image/png, 11 bytes of base64)");
+    }
 }

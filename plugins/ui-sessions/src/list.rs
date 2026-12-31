@@ -74,6 +74,15 @@ pub enum Row {
     },
 }
 
+/// The session can only go on after the user said something: an answer to a request,
+/// or to a question of the agent.
+fn waits_for_user(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::WaitingApproval | SessionState::WaitingAnswer
+    )
+}
+
 /// What the row of a session says.
 pub fn title(session: &SessionInfo) -> String {
     let line = session
@@ -141,7 +150,7 @@ impl List {
         if session.parent.is_some() {
             return None;
         }
-        let waits = |info: &SessionInfo| info.state == SessionState::WaitingApproval;
+        let waits = |info: &SessionInfo| waits_for_user(info.state);
         let is_idle = |info: &SessionInfo| info.state == SessionState::Idle;
         if waits(&session) && !waits(&before) {
             Some(AlertKind::NeedsYou)
@@ -225,7 +234,7 @@ impl List {
     /// The mark of a session that the user made. A call in a session below it that
     /// waits for an answer counts for it.
     pub fn mark(&self, session: &SessionInfo) -> Mark {
-        let waits = |s: &SessionInfo| s.state == SessionState::WaitingApproval;
+        let waits = |s: &SessionInfo| waits_for_user(s.state);
         if waits(session) || self.below(session).any(waits) {
             Mark::NeedsYou
         } else if session.state == SessionState::Running {
@@ -308,7 +317,9 @@ impl List {
                 below.sort_by_key(|s| (s.active_at, s.id.clone()));
                 for child in below {
                     let mark = match child.state {
-                        SessionState::WaitingApproval => Mark::NeedsYou,
+                        SessionState::WaitingApproval | SessionState::WaitingAnswer => {
+                            Mark::NeedsYou
+                        }
                         SessionState::Running => Mark::Running,
                         SessionState::Idle => Mark::None,
                     };

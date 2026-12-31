@@ -483,12 +483,7 @@ async fn handlers_change_events() {
 
     let messages = a.llm.last_request().messages;
     let last = messages.last().unwrap();
-    assert_eq!(
-        *last,
-        Message::User {
-            text: "from js".into()
-        }
-    );
+    assert_eq!(*last, Message::user("from js"));
     let results: Vec<_> = messages
         .iter()
         .filter_map(|message| match message {

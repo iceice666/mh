@@ -1,0 +1,19 @@
+[package]
+name = "agent-instructions"
+description = "Plugin: gives the files with the instructions of the user to the model."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+contract-agent.workspace = true
+mh-core.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tempfile.workspace = true

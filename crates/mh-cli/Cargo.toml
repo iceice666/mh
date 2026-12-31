@@ -21,6 +21,7 @@ gui = [
     "dep:ui-sessions",
     "dep:ui-shell",
     "dep:ui-status",
+    "dep:ui-tasks",
     "dep:ui-terminal",
 ]
 
@@ -42,6 +43,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 agent-default = { path = "../../plugins/agent-default" }
+agent-instructions = { path = "../../plugins/agent-instructions" }
 approval-default = { path = "../../plugins/approval-default" }
 auth-siwc = { path = "../../plugins/auth-siwc" }
 cli-auth = { path = "../../plugins/cli-auth" }
@@ -57,9 +59,12 @@ ptc-quickjs = { path = "../../plugins/ptc-quickjs" }
 rpc-client = { path = "../../plugins/rpc-client" }
 rpc-server = { path = "../../plugins/rpc-server" }
 session-sqlite = { path = "../../plugins/session-sqlite" }
+tool-ask = { path = "../../plugins/tool-ask" }
 tool-fs = { path = "../../plugins/tool-fs" }
+tool-plan = { path = "../../plugins/tool-plan" }
 terminal-pty = { path = "../../plugins/terminal-pty" }
 tool-shell = { path = "../../plugins/tool-shell" }
+tool-task = { path = "../../plugins/tool-task" }
 tools-core = { path = "../../plugins/tools-core" }
 workspace-git = { path = "../../plugins/workspace-git" }
 ui-auth = { path = "../../plugins/ui-auth", optional = true }
@@ -70,6 +75,7 @@ ui-review = { path = "../../plugins/ui-review", optional = true }
 ui-sessions = { path = "../../plugins/ui-sessions", optional = true }
 ui-shell = { path = "../../plugins/ui-shell", optional = true }
 ui-status = { path = "../../plugins/ui-status", optional = true }
+ui-tasks = { path = "../../plugins/ui-tasks", optional = true }
 ui-terminal = { path = "../../plugins/ui-terminal", optional = true }
 
 [dev-dependencies]
@@ -111,11 +117,31 @@ name = "gui_files"
 required-features = ["gui"]
 
 [[test]]
+name = "gui_history"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_images"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_plan"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_questions"
+required-features = ["gui"]
+
+[[test]]
 name = "gui_review"
 required-features = ["gui"]
 
 [[test]]
 name = "gui_servers"
+required-features = ["gui"]
+
+[[test]]
+name = "gui_tasks"
 required-features = ["gui"]
 
 [[test]]

@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use contract_agent::{
-    Answer, ApprovalId, Effort, LiveEvent, Mode, ModelId, QueueKind, QueuedId, RequestKey, Rule,
-    SessionEvent, SessionId, SessionItem, SubsessionOutcome, Timestamp, ToolCallId, TurnId,
-    TurnOutcome, UnqueueReason, Usage,
+    Answer, ApprovalId, Effort, Image, LiveEvent, Mode, ModelId, Question, QuestionId, QueueKind,
+    QueuedId, Reply, RequestKey, Rule, Seq, SessionEvent, SessionId, SessionItem,
+    SubsessionOutcome, Timestamp, ToolCallId, TurnId, TurnOutcome, UnqueueReason, Usage,
 };
 use contract_llm::Block;
 use serde_json::Value;
@@ -24,6 +25,15 @@ const MAX_DIFF_LINES: usize = 2000;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     User(String),
+    /// The pictures of the message before it.
+    Pictures(Vec<Picture>),
+    /// Something that the agent wants to know from the user.
+    Asked {
+        question: QuestionId,
+        ask: Question,
+        /// `None` while it waits for the user.
+        reply: Option<Reply>,
+    },
     /// What the model thought before a reply, in the form that a person can read.
     Thought {
         text: String,
@@ -56,6 +66,11 @@ pub enum Entry {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Footer {
+    /// The place of the end of the turn in the log. A copy of the session can start
+    /// there.
+    pub seq: Seq,
+    /// The files can go back to how they were before this turn.
+    pub turn: TurnId,
     pub seconds: u64,
     pub usage: Usage,
     /// Why the turn did not complete. `None` for one that did.
@@ -113,6 +128,7 @@ pub struct Waiting {
     /// The key of the request that put it there. The window knows its own by it.
     pub key: RequestKey,
     pub text: String,
+    pub images: Vec<Image>,
     pub how: QueueKind,
 }
 
@@ -121,7 +137,40 @@ pub struct Waiting {
 pub struct Returned {
     pub key: RequestKey,
     pub text: String,
+    pub images: Vec<Image>,
     pub reason: UnqueueReason,
+}
+
+/// A picture of the user, ready to draw. It is decoded one time.
+#[derive(Clone)]
+pub struct Picture(pub Arc<gpui::Image>);
+
+impl Picture {
+    /// `None` for bytes that are not base64, or a kind that the window cannot draw.
+    pub fn new(image: &Image) -> Option<Self> {
+        use base64::Engine as _;
+        let format = match image.media_type.as_str() {
+            "image/png" => gpui::ImageFormat::Png,
+            "image/jpeg" => gpui::ImageFormat::Jpeg,
+            "image/gif" => gpui::ImageFormat::Gif,
+            "image/webp" => gpui::ImageFormat::Webp,
+            _ => return None,
+        };
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&image.data);
+        Some(Self(Arc::new(gpui::Image::from_bytes(format, bytes.ok()?))))
+    }
+}
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id() == other.0.id()
+    }
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture({} bytes)", self.0.bytes.len())
+    }
 }
 
 /// Which entries have to be drawn again.
@@ -156,6 +205,11 @@ struct Place {
 #[derive(Default)]
 pub struct Transcript {
     entries: Vec<Entry>,
+    /// The number of the event that is taken in now.
+    seq: Seq,
+    /// The numbers of the messages of the user and of the model, each with the entry
+    /// that shows its text.
+    messages: Vec<(Seq, usize)>,
     live: Option<Live>,
     /// The entries of the calls and requests that have no end yet.
     calls: HashMap<ToolCallId, Place>,
@@ -371,6 +425,14 @@ impl Tool {
             (Kind::Read, "read_file") => format!("Read {}", path()),
             (Kind::Read, "list_dir") => format!("Listed {}", path()),
             (Kind::Read, "read_output") => "Read more of an output".to_string(),
+            (Kind::Read, "grep") => {
+                let pattern = self.text("pattern").unwrap_or_default();
+                format!("Searched for {pattern} in {}", path())
+            }
+            (Kind::Read, "glob") => {
+                let pattern = self.text("pattern").unwrap_or_default();
+                format!("Looked for files like {pattern}")
+            }
             (Kind::Edit, name) => {
                 let verb = if name == "write_file" {
                     "Wrote"
@@ -418,6 +480,7 @@ pub fn reads_headline(tools: &[Tool]) -> String {
         [one] => one.headline(),
         _ if all("read_file") => format!("Read {} files", tools.len()),
         _ if all("list_dir") => format!("Listed {} directories", tools.len()),
+        _ if all("grep") => format!("Searched {} times", tools.len()),
         _ => format!("Looked {} times", tools.len()),
     }
 }
@@ -427,10 +490,42 @@ impl Transcript {
         &self.entries
     }
 
+    /// The entry with the text of the message that the event `seq` is.
+    pub fn message(&self, seq: Seq) -> Option<usize> {
+        let found = self.messages.iter().find(|(of, _)| *of == seq);
+        found.map(|(_, entry)| *entry)
+    }
+
     pub fn apply(&mut self, item: SessionItem) -> Vec<Change> {
         let mut changes = Vec::new();
         match item {
-            SessionItem::Durable { at, event, .. } => self.event(at, event, &mut changes),
+            SessionItem::Durable { seq, at, event } => {
+                self.seq = seq;
+                let is_message = matches!(
+                    event,
+                    SessionEvent::UserMessage { .. } | SessionEvent::AssistantMessage { .. }
+                );
+                let mut next = self.entries.len();
+                self.event(at, event, &mut changes);
+                if is_message {
+                    // The text of a reply can be in an entry that was there before.
+                    let mut touched = changes.iter().filter_map(|change| match change {
+                        Change::New => {
+                            next += 1;
+                            Some(next - 1)
+                        }
+                        Change::Changed(at) => Some(*at),
+                        Change::Cleared => None,
+                    });
+                    let has_text = |at: &usize| {
+                        let entry = self.entries.get(*at);
+                        matches!(entry, Some(Entry::User(_) | Entry::Assistant(_)))
+                    };
+                    if let Some(at) = touched.find(has_text) {
+                        self.messages.push((seq, at));
+                    }
+                }
+            }
             SessionItem::Live(LiveEvent::AssistantDelta {
                 turn,
                 reply,
@@ -634,6 +729,7 @@ impl Transcript {
                 id: queued,
                 key,
                 text: input.text,
+                images: input.images,
                 how,
             }),
             SessionEvent::InputUnqueued { queued, reason } => {
@@ -641,6 +737,7 @@ impl Transcript {
                     self.returned.push(Returned {
                         key: waiting.key,
                         text: waiting.text,
+                        images: waiting.images,
                         reason,
                     });
                 }
@@ -651,6 +748,10 @@ impl Transcript {
                 }
                 self.sent.push(input.text.clone());
                 self.push(Entry::User(readable(&input.text)), changes);
+                let pictures: Vec<_> = input.images.iter().filter_map(Picture::new).collect();
+                if !pictures.is_empty() {
+                    self.push(Entry::Pictures(pictures), changes);
+                }
                 self.last_at = Some(at);
             }
             SessionEvent::TurnStarted { turn, .. } => {
@@ -710,6 +811,24 @@ impl Transcript {
                     }
                 };
                 self.approvals.insert(approval, place);
+            }
+            SessionEvent::QuestionAsked { question, ask, .. } => {
+                let entry = Entry::Asked {
+                    question,
+                    ask,
+                    reply: None,
+                };
+                self.push(entry, changes);
+            }
+            SessionEvent::QuestionAnswered { question, reply } => {
+                let is_it = |entry: &Entry| matches!(entry, Entry::Asked { question: asked, .. } if *asked == question);
+                // The question is near the end: look from there.
+                if let Some(at) = self.entries.iter().rposition(is_it) {
+                    if let Entry::Asked { reply: slot, .. } = &mut self.entries[at] {
+                        *slot = Some(reply);
+                    }
+                    changes.push(Change::Changed(at));
+                }
             }
             SessionEvent::ApprovalResolved { approval, answer } => {
                 if let Some(place) = self.approvals.remove(&approval) {
@@ -771,9 +890,9 @@ impl Transcript {
                 }
             }
             SessionEvent::TurnEnded {
+                turn,
                 outcome: ended,
                 usage,
-                ..
             } => {
                 self.turn = None;
                 self.live = None;
@@ -790,6 +909,8 @@ impl Transcript {
                     }
                 };
                 let footer = Footer {
+                    seq: self.seq,
+                    turn,
                     seconds: seconds_between(self.turn_started.take(), at),
                     usage,
                     problem,
@@ -799,7 +920,13 @@ impl Transcript {
                 self.push(Entry::Footer(footer), changes);
                 self.last_at = None;
             }
-            SessionEvent::Compacted {} => {}
+            SessionEvent::Compacted { summary, .. } => {
+                // An empty one is of an older version, which did nothing with it.
+                if !summary.is_empty() {
+                    let text = "The model goes on from a summary of what is above";
+                    self.push(Entry::Divider(text.to_string()), changes);
+                }
+            }
         }
     }
 
@@ -983,7 +1110,7 @@ mod tests {
 
     fn user(text: &str, queued: Option<&str>) -> SessionEvent {
         SessionEvent::UserMessage {
-            input: UserInput { text: text.into() },
+            input: UserInput::new(text),
             queued: queued.map(QueuedId::new),
         }
     }
@@ -1296,6 +1423,8 @@ mod tests {
         };
         all.apply(at(109, ended(TurnOutcome::Completed)));
         let footer = Footer {
+            seq: 1,
+            turn: TurnId::new("t"),
             seconds: 9,
             usage,
             problem: None,
@@ -1326,7 +1455,7 @@ mod tests {
         let mut all = Transcript::default();
         let queued = |id: &str, how| SessionEvent::InputQueued {
             queued: QueuedId::new(id),
-            input: UserInput { text: id.into() },
+            input: UserInput::new(id),
             key: RequestKey(id.into()),
             how,
         };

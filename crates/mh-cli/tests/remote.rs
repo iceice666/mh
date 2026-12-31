@@ -747,6 +747,103 @@ async fn a_switch_to_another_server() {
     there.stop().await;
 }
 
+/// The search goes through the connection, page by page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_from_far() {
+    use contract_agent::{SearchHit, Speaker};
+    let dir = tempfile::tempdir().unwrap();
+    let llm = FakeLlm::default();
+    llm.push([Step::Reply(vec![text("A heron stands in the water.")])]);
+    let addr = free_addr();
+    let app = app(
+        dir.path(),
+        llm,
+        rpc_server(dir.path(), addr, "agent.service"),
+    )
+    .await;
+    let client = Client::start(dir.path(), addr).await;
+
+    let session = client.agent.create_session(opts(), key("s")).await.unwrap();
+    let turn = client
+        .agent
+        .prompt_now(session.clone(), input("Where is the heron?"), key("one"))
+        .await
+        .unwrap();
+    app.ended(&session, &turn).await;
+    let first = client.agent.search("heron".into(), None, 1).await.unwrap();
+    let by = |hits: &[SearchHit]| hits.iter().map(|hit| hit.by).collect::<Vec<_>>();
+    assert_eq!(by(&first.hits), [Speaker::Model]);
+    assert_eq!(first.hits[0].snippet, "A heron stands in the water.");
+    let second = client.agent.search("heron".into(), first.next, 1);
+    let second = second.await.unwrap();
+    assert_eq!(by(&second.hits), [Speaker::User]);
+    assert_eq!(
+        (second.hits[0].session.clone(), second.next),
+        (session, None)
+    );
+    let long = "a".repeat(contract_agent::MAX_SEARCH_BYTES + 1);
+    let refused = client.agent.search(long, None, 1).await;
+    assert_eq!(refused, Err(AgentError::TooLarge));
+    client.runtime.shutdown().await;
+    app.stop().await;
+}
+
+/// A question of the agent is answered through the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_from_far() {
+    use contract_agent::{QuestionId, Reply};
+    let dir = tempfile::tempdir().unwrap();
+    let llm = FakeLlm::default();
+    let ask = json!({"question": "Which one?", "options": [{"label": "a"}, {"label": "b"}]});
+    llm.push([
+        Step::Reply(vec![common::call("1", "ask_user", ask)]),
+        Step::Reply(vec![text("Then b.")]),
+    ]);
+    let addr = free_addr();
+    let mut server = rpc_server(dir.path(), addr, "agent.service");
+    server.push(Arc::new(tool_ask::ToolAsk));
+    let app = app(dir.path(), llm, server).await;
+    let client = Client::start(dir.path(), addr).await;
+
+    let session = client.agent.create_session(opts(), key("s")).await.unwrap();
+    let watch = client.watch(&session).await;
+    let turn = client
+        .agent
+        .prompt_now(session.clone(), input("Choose"), key("one"))
+        .await
+        .unwrap();
+    let question = |all: &[SessionItem]| -> Option<QuestionId> {
+        all.iter().find_map(|item| match item {
+            SessionItem::Durable {
+                event: SessionEvent::QuestionAsked { question, .. },
+                ..
+            } => Some(question.clone()),
+            _ => None,
+        })
+    };
+    watch.until(|all| question(all).is_some()).await;
+    let asked = question(&watch.0.lock().unwrap()).unwrap();
+    let answer = |reply: Reply| client.agent.answer(session.clone(), asked.clone(), reply);
+    // The errors keep their kind on the way, with what they carry.
+    let wrong = answer(Reply::Options(vec![5])).await;
+    assert!(
+        matches!(wrong, Err(AgentError::InvalidAnswer(_))),
+        "{wrong:?}"
+    );
+    answer(Reply::Options(vec![1])).await.unwrap();
+    answer(Reply::Options(vec![1])).await.unwrap();
+    let late = answer(Reply::Text("c".into())).await;
+    assert_eq!(
+        late,
+        Err(AgentError::AlreadyAnswered(Reply::Options(vec![1])))
+    );
+    app.ended(&session, &turn).await;
+    watch.until_turns_ended(1).await;
+    assert_eq!(watch.durable(), log(&app, &session).await);
+    client.runtime.shutdown().await;
+    app.stop().await;
+}
+
 fn openai() -> ProviderId {
     ProviderId::new("openai")
 }

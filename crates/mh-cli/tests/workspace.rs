@@ -9,8 +9,8 @@ use common::git::{git, git_env, repo};
 use common::{App, FakeLlm, Step, app, call, key, opts, plugin, soon, text};
 use contract_agent::{Mode, SessionId, SessionOpts, TurnOutcome};
 use contract_workspace::{
-    ChangeKind, DiffSummary, EntryKind, FileText, LineKind, Revert, Scope, WorkspaceError,
-    WorkspaceService,
+    ChangeKind, DiffSummary, EntryKind, FileText, LineKind, RestorePoint, Revert, Scope,
+    SnapshotId, WorkspaceError, WorkspaceService,
 };
 use futures_util::StreamExt as _;
 use mh_core::{Manifest, Plugin};
@@ -820,5 +820,109 @@ async fn a_change_of_a_file_is_a_signal() {
     assert!(soon(more).await <= 2);
     s.write("a.txt", "again");
     assert_eq!(soon(changes.next()).await, Some(()));
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_files_go_back_to_before_a_turn() {
+    let llm = FakeLlm::default();
+    let change = "printf 'changed\\n' > a.txt; printf 'made\\n' > made.txt; rm old.txt; \
+                  printf 'x' > build.log";
+    llm.push([
+        // The first turn only looks, so it has no snapshot of its own.
+        Step::Reply(vec![call("1", "read_file", json!({"path": "a.txt"}))]),
+        Step::Reply(vec![text("I looked.")]),
+        Step::Reply(vec![shell("2", change)]),
+        Step::Reply(vec![text("Done.")]),
+        Step::Reply(vec![text("Nothing to do.")]),
+        Step::Hang("Thinking"),
+    ]);
+    let s = setup(llm, vec![]).await;
+    let made = SessionOpts {
+        mode: Mode::Full,
+        ..opts()
+    };
+    let session = s.app.agent.create_session(made, key("s")).await.unwrap();
+    let before = s.untouched();
+    let restore = |to: RestorePoint| s.files.restore(session.clone(), to);
+
+    let looked = s.app.prompt(&session, "look").await;
+    s.app.ended(&session, &looked).await;
+    // Nothing was changed yet, and mh kept nothing.
+    let nothing = restore(RestorePoint::BeforeTurn(looked.clone())).await;
+    assert!(
+        matches!(nothing, Err(WorkspaceError::NoScope(_))),
+        "{nothing:?}"
+    );
+
+    let turn = s.app.prompt(&session, "change").await;
+    s.app.ended(&session, &turn).await;
+    // The user changes something too, after the turn.
+    s.write("src/lib.rs", "// by the user\n");
+    let original = FILES[0].1;
+    assert_ne!(s.read("a.txt"), original);
+
+    // Back to before the turn: what it made is gone, what it changed or removed is
+    // as it was, and so is what the user changed since then. What git leaves out
+    // stays.
+    let saved = restore(RestorePoint::BeforeTurn(turn.clone()))
+        .await
+        .unwrap();
+    assert_eq!(s.read("a.txt"), original);
+    assert_eq!(s.read("old.txt"), "goes away\n");
+    assert_eq!(s.read("src/lib.rs"), FILES[1].1);
+    assert!(!s.work.join("made.txt").exists());
+    assert_eq!(s.read("build.log"), "x");
+    assert!(
+        s.changes(&session, Scope::SinceTurn(turn.clone()))
+            .await
+            .is_empty()
+    );
+
+    // The restore can be taken back: everything is as it was a moment ago.
+    let again = restore(RestorePoint::Snapshot(saved.clone()))
+        .await
+        .unwrap();
+    assert_eq!(s.read("a.txt"), "changed\n");
+    assert_eq!(s.read("made.txt"), "made\n");
+    assert_eq!(s.read("src/lib.rs"), "// by the user\n");
+    assert!(!s.work.join("old.txt").exists());
+    assert_ne!(again, saved);
+    // And that again.
+    restore(RestorePoint::Snapshot(again)).await.unwrap();
+    assert_eq!(s.read("a.txt"), original);
+
+    // The turn that only looked: the files before it are the ones before the next
+    // turn.
+    restore(RestorePoint::Snapshot(saved)).await.unwrap();
+    assert_eq!(s.read("a.txt"), "changed\n");
+    restore(RestorePoint::BeforeTurn(looked)).await.unwrap();
+    assert_eq!(s.read("a.txt"), original);
+    assert!(!s.work.join("made.txt").exists());
+
+    // Nothing of this is in the repository of the user, and the conversation is as it
+    // was.
+    assert_eq!(s.untouched(), before);
+    let unknown = restore(RestorePoint::Snapshot(SnapshotId("0123abcd".into()))).await;
+    assert!(
+        matches!(unknown, Err(WorkspaceError::NotFound(_))),
+        "{unknown:?}"
+    );
+    let strange = restore(RestorePoint::Snapshot(SnapshotId("../x".into()))).await;
+    assert!(
+        matches!(strange, Err(WorkspaceError::NotFound(_))),
+        "{strange:?}"
+    );
+
+    // Not while a turn runs: it can change the files at any moment.
+    let idle = s.app.prompt(&session, "nothing").await;
+    s.app.ended(&session, &idle).await;
+    let running = s.app.prompt(&session, "think").await;
+    s.app.streaming(&session).await;
+    let busy = restore(RestorePoint::BeforeTurn(turn.clone())).await;
+    assert_eq!(busy, Err(WorkspaceError::Busy));
+    s.app.agent.cancel(running.clone()).await.unwrap();
+    s.app.ended(&session, &running).await;
+    restore(RestorePoint::BeforeTurn(turn)).await.unwrap();
     s.stop().await;
 }

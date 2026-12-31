@@ -233,6 +233,7 @@ impl Bridge {
             description: tool.description,
             parameters: tool.parameters,
             effect: tool.side_effect.into(),
+            concurrent: false,
             run,
         };
         self.shared.tools.register(ctx, tool).map_err(text)

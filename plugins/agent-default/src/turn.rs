@@ -1,6 +1,7 @@
 //! The agent loop, and the end of a turn.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -14,12 +15,13 @@ use contract_agent::{
 use contract_llm::{Block, LlmEvent, LlmRequest, LlmSink, Reply, StopReason, ToolSpec};
 use contract_session::SessionStore;
 use contract_tools::{ProgressSink, ToolCall, ToolCx, ToolOutput};
-use futures_util::FutureExt as _;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt as _, StreamExt as _};
 use mh_core::CancellationToken;
 use serde_json::Value;
 
 use crate::service::{Agent, Service, internal};
-use crate::session::{ApprovalState, Session, decode};
+use crate::session::{ApprovalState, QuestionState, Session, decode};
 
 /// How many events one read of the log returns.
 const PAGE: u32 = 500;
@@ -82,9 +84,19 @@ impl Turn {
 impl Service {
     /// Runs a turn that is already in the log, up to its `TurnEnded`, and then the
     /// turns that the inputs in the queue start.
-    pub async fn run(&self, mut turn: Turn) {
-        while let Some(next) = self.run_one(&turn).await {
-            turn = next;
+    pub async fn run(&self, turn: Turn) {
+        let session = turn.session.clone();
+        let wants_title = self.wants_title(&session);
+        let mut next = self.run_one(&turn).await;
+        let rest = async {
+            while let Some(turn) = next {
+                next = self.run_one(&turn).await;
+            }
+        };
+        // The title of a new session is written while the next turn can already run.
+        match wants_title {
+            true => drop(tokio::join!(self.write_title(&session), rest)),
+            false => rest.await,
         }
     }
 
@@ -176,6 +188,12 @@ impl Service {
         })
     }
 
+    /// What the model gets of the session: from its newest summary on.
+    async fn history(&self, turn: &Turn) -> Result<Vec<Message>, Stop> {
+        let events = read_log(&*self.store, &turn.session.id, 0).await;
+        Ok(crate::compact::history(&events.map_err(failed)?))
+    }
+
     async fn write(&self, turn: &Turn, event: SessionEvent) -> Result<(), Stop> {
         let _log = turn.session.log.lock().await;
         self.append(&turn.session, &[event]).await.map_err(failed)?;
@@ -184,9 +202,24 @@ impl Service {
 
     async fn steps(&self, turn: &Turn) -> Result<(), Stop> {
         let session = &turn.session;
-        let events = self.read_from(&session.id, 0).await.map_err(failed)?;
-        let mut history: Vec<Message> = events.iter().filter_map(message).collect();
+        let mut history = self.history(turn).await?;
         for reply in 0.. {
+            // The call before this one took most of the context. The next one starts
+            // from a summary, when a model can write one.
+            if self.is_full(session, &turn.model).await {
+                session.data().context = 0;
+                let summary = turn.unless_cancelled(self.summary(session, &turn.model));
+                match summary.await? {
+                    Ok(Some(compacted)) => {
+                        self.write(turn, compacted).await?;
+                        history = self.history(turn).await?;
+                    }
+                    Ok(None) => {}
+                    // The turn goes on with all of it. When that is too much, the
+                    // provider says so.
+                    Err(error) => tracing::warn!(session = %session.id, %error, "no summary"),
+                }
+            }
             let steers = self.take_steers(turn).await?;
             history.extend(steers.iter().filter_map(message));
             let content = self.reply(turn, reply, &history).await?;
@@ -194,41 +227,94 @@ impl Service {
             let SessionEvent::AssistantMessage { content, .. } = content else {
                 unreachable!("`reply` returns an `AssistantMessage`");
             };
-            let mut called = false;
-            for block in content {
-                let Block::ToolCall {
+            let calls = content.into_iter().filter_map(|block| match block {
+                Block::ToolCall {
                     id,
                     name,
                     arguments,
-                } = block
-                else {
-                    continue;
-                };
-                called = true;
-                let output = match parse(&arguments) {
-                    Ok(arguments) => {
-                        let call = ToolCall {
-                            id: id.clone(),
-                            name,
-                            arguments,
+                } => Some((id, name, arguments)),
+                _ => None,
+            });
+            let mut calls = calls.peekable();
+            let called = calls.peek().is_some();
+            let tools = self.tools.list(&turn.agent.def.tools).into_iter();
+            let together: HashSet<String> = tools
+                .filter(|tool| tool.concurrent)
+                .map(|tool| tool.name)
+                .collect();
+            while let Some(first) = calls.next() {
+                // The calls run one after the other, in the order of the reply. Only
+                // calls of tools that say so, and that are next to each other, run at
+                // the same time. Their results are written as they come.
+                let mut group = vec![first];
+                while together.contains(&group[0].1)
+                    && let Some(next) = calls.next_if(|next| together.contains(&next.1))
+                {
+                    group.push(next);
+                }
+                let mut running: FuturesUnordered<_> = group
+                    .into_iter()
+                    .map(|(id, name, arguments)| async move {
+                        let output = match parse(&arguments) {
+                            Ok(arguments) => {
+                                let call = ToolCall {
+                                    id: id.clone(),
+                                    name,
+                                    arguments,
+                                };
+                                self.call_tool(turn, call).await
+                            }
+                            Err(error) => Ok(ToolOutput::error(error)),
                         };
-                        self.call_tool(turn, call).await?
-                    }
-                    Err(error) => ToolOutput::error(error),
-                };
-                let result = SessionEvent::ToolResult {
-                    turn: turn.id.clone(),
-                    call: id,
-                    output,
-                };
-                history.extend(message(&result));
-                self.write(turn, result).await?;
+                        (id, output)
+                    })
+                    .collect();
+                while let Some((id, output)) = running.next().await {
+                    let result = SessionEvent::ToolResult {
+                        turn: turn.id.clone(),
+                        call: id,
+                        output: output?,
+                    };
+                    history.extend(message(&result));
+                    self.write(turn, result).await?;
+                }
             }
             if !called {
                 return Ok(());
             }
         }
         unreachable!("a turn does not have 2^32 replies")
+    }
+
+    /// Takes the pictures out that the model of this turn cannot see, and says so in
+    /// their place. The session can have had another model when they came. A model
+    /// that gets a picture which it does not take can fail, or answer with nothing.
+    pub async fn keep_seen_pictures(&self, messages: &mut [Message], model: &ModelId) {
+        let has_pictures = |message: &Message| match message {
+            Message::User { images, .. } => !images.is_empty(),
+            _ => false,
+        };
+        if !messages.iter().any(has_pictures) {
+            return;
+        }
+        let models = self.llm.models().await;
+        let taken = models.into_iter().find(|listed| listed.id == *model);
+        let taken = taken.map(|listed| listed.images).unwrap_or_default();
+        for message in messages {
+            let Message::User { text, images } = message else {
+                continue;
+            };
+            let before = images.len();
+            images.retain(|image| taken.contains(&image.media_type));
+            match before - images.len() {
+                0 => {}
+                1 => text.push_str("\n(A picture was here. This model cannot see it.)"),
+                n => {
+                    let note = format!("\n({n} pictures were here. This model cannot see them.)");
+                    text.push_str(&note);
+                }
+            }
+        }
     }
 
     /// Asks the model for one reply and writes it.
@@ -243,10 +329,13 @@ impl Service {
             session: session.id.clone(),
             agent: session.agent.clone(),
             turn: turn.id.clone(),
+            cwd: session.cwd.clone(),
+            mode: session.data().mode,
             messages: history.to_vec(),
         };
         let build = turn.unless_cancelled(self.ctx.emit(build)).await?;
-        let messages = build.map_err(failed)?.messages;
+        let mut messages = build.map_err(failed)?.messages;
+        self.keep_seen_pictures(&mut messages, &turn.model).await;
         let def = &turn.agent.def;
         let tools = self.tools.list(&def.tools).into_iter();
         let request = LlmRequest {
@@ -285,6 +374,7 @@ impl Service {
             stop,
             usage,
         } = result.map_err(failed)?;
+        session.data().context = usage.input;
         let cut = match stop {
             StopReason::Done => None,
             StopReason::MaxTokens => {
@@ -430,6 +520,10 @@ impl Service {
         // Who still waits for an answer gets an error: the user did not reject anything.
         let is_resolved = |state: &ApprovalState| matches!(state, ApprovalState::Resolved(_));
         session.data().approvals.retain(|_, s| is_resolved(s));
+        // The same for a question. Its `Skipped` is in `events`, but the one who asked
+        // must not take that for a reply of the user.
+        let is_answered = |state: &QuestionState| matches!(state, QuestionState::Answered(_));
+        session.data().questions.retain(|_, s| is_answered(s));
         self.append(session, &events[known..]).await?;
         match &next {
             Some(next) => self.turn_started(next),
@@ -529,7 +623,7 @@ fn interrupted() -> TurnOutcome {
     }
 }
 
-fn text_in(block: &Block) -> Option<&str> {
+pub fn text_in(block: &Block) -> Option<&str> {
     match block {
         Block::Text { text, .. } => Some(text),
         _ => None,
@@ -537,10 +631,11 @@ fn text_in(block: &Block) -> Option<&str> {
 }
 
 /// What the model sees of an event.
-fn message(event: &SessionEvent) -> Option<Message> {
+pub fn message(event: &SessionEvent) -> Option<Message> {
     match event {
         SessionEvent::UserMessage { input, .. } => Some(Message::User {
             text: input.text.clone(),
+            images: input.images.clone(),
         }),
         SessionEvent::AssistantMessage {
             origin, content, ..
@@ -574,6 +669,7 @@ fn missing(
     // Models can use an id again, so a result belongs to the first open call.
     let mut calls = Vec::new();
     let mut approvals = Vec::new();
+    let mut questions = Vec::new();
     let mut children = Vec::new();
     for event in events {
         match event {
@@ -590,6 +686,10 @@ fn missing(
             }
             SessionEvent::ApprovalRequested { approval, .. } => approvals.push(approval),
             SessionEvent::ApprovalResolved { approval, .. } => approvals.retain(|a| *a != approval),
+            SessionEvent::QuestionAsked { question, .. } => questions.push(question),
+            SessionEvent::QuestionAnswered { question, .. } => {
+                questions.retain(|q| *q != question);
+            }
             SessionEvent::ChildSessionStarted { session, .. } => children.push(session),
             SessionEvent::ChildSessionEnded { session, .. } => children.retain(|c| *c != session),
             _ => {}
@@ -600,6 +700,13 @@ fn missing(
         .map(|id| SessionEvent::ApprovalResolved {
             approval: id.clone(),
             answer: Answer::reject(),
+        });
+    // Nobody answered, and the turn is over: the agent had to go on by itself.
+    let questions = questions
+        .into_iter()
+        .map(|id| SessionEvent::QuestionAnswered {
+            question: id.clone(),
+            reply: contract_agent::Reply::Skipped,
         });
     let children = children
         .into_iter()
@@ -619,7 +726,8 @@ fn missing(
             output: ToolOutput::error(text),
         }
     });
-    approvals.chain(children).chain(results).collect()
+    let answers = approvals.chain(questions);
+    answers.chain(children).chain(results).collect()
 }
 
 fn text_of(panic: &(dyn Any + Send)) -> &str {

@@ -145,7 +145,7 @@ async fn the_history_is_sent_back() {
         summary: "for the user only".into(),
     };
     request.messages = vec![
-        Message::User { text: "hi".into() },
+        Message::user("hi"),
         Message::Assistant {
             origin: None,
             content: vec![
@@ -164,7 +164,7 @@ async fn the_history_is_sent_back() {
             origin: None,
             content: vec![reasoning(json!({"type": "reasoning"}))],
         },
-        Message::User { text: "go".into() },
+        Message::user("go"),
     ];
     request.tools = vec![ToolSpec {
         name: "n".into(),

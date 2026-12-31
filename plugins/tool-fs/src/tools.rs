@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 use fs_confine::{Access, Confine, deny};
 
+use crate::search::{glob, grep};
+
 /// The most text that one `read_file` returns, in bytes.
 const MAX_READ: usize = 1024 * 1024;
 /// The largest file that `edit_file` changes, in bytes.
@@ -43,6 +45,38 @@ pub fn all(ctx: &Context, confine: &Arc<Confine>) -> Vec<ToolDef> {
             &[],
             Effect::None,
             list_dir,
+        ),
+        tool(
+            ctx,
+            confine,
+            "grep",
+            "Finds the lines that fit a regular expression, in the files below a path. \
+             Each line of the result is `path:line: text`. Files that `.gitignore` leaves \
+             out are not searched.",
+            json!({
+                "pattern": {"type": "string", "description": "A regular expression, in the syntax of the Rust crate `regex`."},
+                "path": {"type": "string", "description": "A directory or a file, relative to the working directory. The default is the working directory."},
+                "glob": {"type": "string", "description": "Only files whose name or path fits, like `*.rs` or `src/**/*.ts`."},
+                "ignore_case": {"type": "boolean", "description": "The default is false."},
+            }),
+            &["pattern"],
+            Effect::None,
+            grep,
+        ),
+        tool(
+            ctx,
+            confine,
+            "glob",
+            "Finds the files whose path fits a pattern, like `**/*.rs` or `docs/*.md`. \
+             `*` stays in one directory, `**` goes into all of them. Files that \
+             `.gitignore` leaves out are not found.",
+            json!({
+                "pattern": {"type": "string"},
+                "path": {"type": "string", "description": "The directory where the pattern starts, relative to the working directory. The default is the working directory."},
+            }),
+            &["pattern"],
+            Effect::None,
+            glob,
         ),
         tool(
             ctx,
@@ -97,6 +131,7 @@ fn tool<A: DeserializeOwned + Send + 'static>(
             "additionalProperties": false,
         }),
         effect,
+        concurrent: false,
         run: ctx.callback(move |(call, cx): (ToolCall, ToolCx)| {
             let confine = confine.clone();
             async move {

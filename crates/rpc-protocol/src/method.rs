@@ -52,9 +52,9 @@ pub mod agent {
 
     use contract_agent::{
         AGENT_SERVICE, AgentError, AgentInfo, Answer, ApprovalId, Effort, Listing, Mode, ModelId,
-        ModelInfo, Prompted, ProviderId, ProviderInfo, QueuedId, RequestKey, RuleId, Secret, Seq,
-        SessionCursor, SessionId, SessionOpts, SessionPage, StoredRule, TurnId, UserInput,
-        WhenBusy,
+        ModelInfo, Prompted, ProviderId, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey,
+        RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor, SessionId, SessionOpts,
+        SessionPage, StoredRule, TurnId, UserInput, WhenBusy,
     };
 
     use super::Subscribed;
@@ -79,6 +79,10 @@ pub mod agent {
         "agent.service.list_providers" ListProviders {} -> Vec<ProviderInfo>;
         "agent.service.set_api_key" SetApiKey { provider: ProviderId, key: Option<Secret> } -> ();
         "agent.service.respond" Respond { session: SessionId, approval: ApprovalId, answer: Answer } -> ();
+        "agent.service.answer" AnswerQuestion { session: SessionId, question: QuestionId, reply: Reply } -> ();
+        "agent.service.compact" Compact { session: SessionId } -> ();
+        "agent.service.fork_session" ForkSession { session: SessionId, at: Seq, key: RequestKey } -> SessionId;
+        "agent.service.search" Search { text: String, after: Option<SearchCursor>, limit: u32 } -> SearchPage;
         "agent.service.subscribe" Subscribe { session: SessionId, after: Option<Seq> } -> Subscribed;
     }
 }
@@ -117,8 +121,9 @@ pub mod workspace {
     use std::path::PathBuf;
 
     use contract_workspace::{
-        Branch, Change, CommitId, FileDiff, FileText, Listing, RepoStatus, RequestKey, Revert,
-        Scope, SessionId, WORKSPACE_SERVICE, WorkspaceError, WorkspaceService, Worktree,
+        Branch, Change, CommitId, FileDiff, FileText, Listing, RepoStatus, RequestKey,
+        RestorePoint, Revert, Scope, SessionId, SnapshotId, WORKSPACE_SERVICE, WorkspaceError,
+        WorkspaceService, Worktree,
     };
 
     crate::remote_service! { WORKSPACE_SERVICE, WorkspaceService, WorkspaceError;
@@ -130,6 +135,7 @@ pub mod workspace {
         call "workspace.service.diff" Diff => diff(session: SessionId, scope: Scope, path: PathBuf) -> FileDiff;
         call "workspace.service.revert" RevertChanges => revert(session: SessionId, what: Revert) -> ();
         call "workspace.service.commit" Commit => commit(session: SessionId, message: String, paths: Vec<PathBuf>) -> CommitId;
+        call "workspace.service.restore" Restore => restore(session: SessionId, to: RestorePoint) -> SnapshotId;
         call "workspace.service.branches" Branches => branches(repo: PathBuf) -> Vec<Branch>;
         call "workspace.service.create_worktree" CreateWorktree => create_worktree(repo: PathBuf, base: String, key: RequestKey) -> Worktree;
         call "workspace.service.list_worktrees" ListWorktrees => list_worktrees() -> Vec<Worktree>;

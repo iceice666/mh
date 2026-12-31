@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use contract_agent::{
-    AgentError, AgentService, SessionId, SessionInfo, SessionListItem, Timestamp,
+    AgentError, AgentService, MAX_HITS, SearchCursor, SearchHit, SessionId, SessionInfo,
+    SessionListItem, Speaker, Timestamp,
 };
 use contract_remote::{ConnectionName, Connections};
 use contract_ui::{Alert, AlertKind, UiShell};
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, uniform_list,
+    IntoElement, ListSizingBehavior, ParentElement as _, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -196,6 +198,12 @@ pub struct Sessions {
     error: Option<String>,
     filter: Filter,
     search: Entity<InputState>,
+    /// The messages that have the words of the search, the newest first.
+    hits: Vec<SearchHit>,
+    /// Where the messages go on. `None` when all of them are here.
+    more: Option<SearchCursor>,
+    /// The number of the newest search. Answers to older ones are dropped.
+    round: u64,
     closed: HashSet<PathBuf>,
     renaming: Option<Renaming>,
     /// The session that the user is asked about once more.
@@ -226,6 +234,7 @@ impl Sessions {
         let on_search = cx.subscribe(&search, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.refresh(cx);
+                this.look(cx);
             }
         });
         let focus = cx.spawn_in(window, async move |this, cx| {
@@ -263,6 +272,9 @@ impl Sessions {
             error: None,
             filter: Filter::All,
             search,
+            hits: Vec::new(),
+            more: None,
+            round: 0,
             closed: kept.closed.into_iter().collect(),
             renaming: None,
             deleting: None,
@@ -277,17 +289,70 @@ impl Sessions {
     /// The window shows another server: the list starts again, with what was kept for
     /// that server. Before anything else is read or written, so that nothing of one
     /// server gets to the other.
-    fn follow_place(&mut self) {
+    fn follow_place(&mut self) -> bool {
         let place = self.placed.borrow().clone();
         if place == self.place {
-            return;
+            return false;
         }
         self.place = place;
+        // The messages that were found are on the other server.
+        (self.hits, self.more) = (Vec::new(), None);
+        self.round += 1;
         let kept = kept(&self.calls.shell);
         self.list = List::default();
         self.list.seen = kept.seen;
         self.closed = kept.closed.into_iter().collect();
         (self.renaming, self.deleting, self.error) = (None, None, None);
+        true
+    }
+
+    /// Looks for the words of the search in what was said in all sessions. The titles
+    /// and the directories are compared here, without the agent.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        self.round += 1;
+        self.more = None;
+        let words = self.search.read(cx).value().trim().to_string();
+        if words.is_empty() {
+            self.hits.clear();
+            self.refresh(cx);
+            return;
+        }
+        // What was found for the words before stays until the answer is there.
+        self.ask(words, None, cx);
+    }
+
+    /// Asks for the messages after the ones that are here.
+    fn look_for_more(&mut self, cx: &mut Context<Self>) {
+        let words = self.search.read(cx).value().trim().to_string();
+        if let Some(after) = self.more.take() {
+            self.ask(words, Some(after), cx);
+        }
+    }
+
+    fn ask(&mut self, words: String, after: Option<SearchCursor>, cx: &mut Context<Self>) {
+        let (round, agent, is_first) = (self.round, self.calls.agent.clone(), after.is_none());
+        let page = on_runtime(&self.calls.plugin, async move {
+            agent.search(words, after, MAX_HITS).await
+        });
+        cx.spawn(async move |this, cx| {
+            let page = page.await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if this.round != round {
+                    return;
+                }
+                if is_first {
+                    this.hits.clear();
+                }
+                // An error is the same as nothing: the sessions with a fitting title
+                // are still there.
+                if let Ok(Ok(page)) = page {
+                    this.hits.extend(page.hits);
+                    this.more = page.next;
+                }
+                this.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     fn switch(&mut self, name: ConnectionName, cx: &mut Context<Self>) {
@@ -384,7 +449,9 @@ impl Sessions {
 
     /// Makes the rows again, and keeps what the next window needs.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.follow_place();
+        if self.follow_place() {
+            self.look(cx);
+        }
         if let Some(current) = self.current.clone() {
             self.list.look(&current);
         }
@@ -621,11 +688,88 @@ impl Sessions {
             .into_any_element()
     }
 
+    /// The messages with the words of the search, under the sessions. `None` when
+    /// there is none. A click on one shows it in its session.
+    fn found(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let hit = |(at, hit): (usize, &SearchHit)| {
+            // A session that is gone by now has no row.
+            let title = list::title(self.list.get(&hit.session)?);
+            let who = match hit.by {
+                Speaker::User => "You",
+                Speaker::Model => "The model",
+            };
+            let (session, seq) = (hit.session.clone(), hit.seq);
+            let show = cx.listener(move |this: &mut Self, _, _, _| {
+                this.calls.shell.show_message(session.clone(), seq);
+            });
+            let from = format!("{who} \u{b7} {} \u{b7} {title}", list::ago(hit.at, now()));
+            let lines = v_flex()
+                .w_full()
+                .items_start()
+                .text_left()
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .whitespace_normal()
+                        .line_clamp(2)
+                        .child(hit.snippet.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(muted)
+                        .truncate()
+                        .child(from),
+                );
+            // A button, so that it has the keys and the look of the other rows. It is
+            // as high as its two or three lines.
+            let row = Button::new(("hit", at))
+                .ghost()
+                .w_full()
+                .h_auto()
+                .py_1()
+                .justify_start()
+                .accessibility_label(format!("{who} in {title}: {}", hit.snippet))
+                .on_click(show)
+                .child(lines);
+            Some(row.into_any_element())
+        };
+        let rows: Vec<AnyElement> = self.hits.iter().enumerate().filter_map(hit).collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let text = "In the conversations";
+        let head = div().id("found").role(Role::Status).aria_label(text);
+        let head = head.px_2().text_xs().text_color(muted).child(text);
+        let more = self.more.is_some().then(|| {
+            let more = cx.listener(|this: &mut Self, _, _, cx| this.look_for_more(cx));
+            let button = Button::new("more-hits").label("More messages");
+            button.ghost().xsmall().w_full().on_click(more)
+        });
+        let all = v_flex()
+            .id("hits")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_1()
+            .child(head)
+            .children(rows)
+            .children(more);
+        Some(all.into_any_element())
+    }
+
     fn row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
-        match &self.rows[at] {
+        let row = match &self.rows[at] {
             row @ Row::Group { .. } => self.group(at, row, cx),
             Row::Session { info, depth, mark } => self.session(at, info, *depth, *mark, cx),
-        }
+        };
+        // The list takes the height of its first row for all rows, and the row of a
+        // directory is lower than the one of a session.
+        h_flex().w_full().h_6().child(row).into_any_element()
     }
 
     fn filters(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -654,8 +798,19 @@ impl Render for Sessions {
             range.map(|at| this.row(at, cx)).collect::<Vec<_>>()
         });
         let list = uniform_list("sessions", self.rows.len(), rows);
+        let found = self.found(cx);
+        // With messages under it, the list of the sessions is only as high as its
+        // rows, up to a limit: the room below is for the messages.
+        let list = match found.is_some() {
+            true => {
+                let list = list.with_sizing_behavior(ListSizingBehavior::Infer);
+                list.flex_none().max_h_48()
+            }
+            false => list.flex_1().min_h_0(),
+        };
         let muted = cx.theme().muted_foreground;
-        let nothing = (self.rows.is_empty() && self.list.is_live()).then(|| {
+        let has_nothing = self.rows.is_empty() && found.is_none() && self.list.is_live();
+        let nothing = has_nothing.then(|| {
             let text = match self.list.sessions().is_empty() {
                 true => "No session yet.",
                 false => "No session fits.",
@@ -705,7 +860,8 @@ impl Render for Sessions {
                 line.text_sm().text_color(cx.theme().danger).child(error)
             }))
             .children(nothing)
-            .child(list.flex_1().min_h_0())
+            .child(list)
+            .children(found)
             .children(archived)
             .children(self.server(cx))
     }

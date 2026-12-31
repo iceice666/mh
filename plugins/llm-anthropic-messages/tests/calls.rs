@@ -176,7 +176,7 @@ async fn the_history_is_sent_back() {
         is_error,
     };
     request.messages = vec![
-        Message::User { text: "hi".into() },
+        Message::user("hi"),
         Message::Assistant {
             origin: None,
             content: vec![
@@ -200,7 +200,7 @@ async fn the_history_is_sent_back() {
                 summary: String::new(),
             }],
         },
-        Message::User { text: "go".into() },
+        Message::user("go"),
     ];
     request.tools = vec![ToolSpec {
         name: "n".into(),

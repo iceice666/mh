@@ -26,6 +26,9 @@ pub struct Model {
     /// The reasoning efforts that the model takes. Empty when it has no such setting,
     /// or when nothing says which ones it has.
     pub efforts: Vec<String>,
+    /// The media types of the pictures that the model takes. Empty when it takes
+    /// none, or when nothing says which ones.
+    pub images: Vec<String>,
     /// Something says that the model reasons. Only then a request asks for the
     /// readable form of the reasoning: a model that does not reason can refuse that.
     pub reasons: bool,
@@ -76,6 +79,7 @@ impl Catalog {
                 context_window: None,
                 max_output: None,
                 efforts: Vec::new(),
+                images: Vec::new(),
                 reasons: false,
                 price: None,
             })
@@ -201,6 +205,7 @@ fn named(provider: &Provider) -> impl Iterator<Item = Model> + '_ {
             context_window: model.context_window,
             max_output: model.max_output,
             efforts: model.efforts.clone(),
+            images: model.images.clone(),
             reasons: !model.efforts.is_empty(),
             price: model.price.map(Price::from),
         })
@@ -231,6 +236,13 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
         let efforts = reasoning["effort"].as_array().into_iter().flatten();
         let efforts = efforts.filter_map(Value::as_str).map(str::to_string);
         let efforts: Vec<String> = efforts.collect();
+        // The list names every kind of input. Only the pictures are of use here.
+        let inputs = entry["modalities"]["input"]
+            .as_array()
+            .into_iter()
+            .flatten();
+        let images = inputs.filter_map(Value::as_str);
+        let images = images.filter(|kind| kind.starts_with("image/"));
         Some(Model {
             name: entry["id"].as_str()?.to_string(),
             protocol: *protocol,
@@ -247,6 +259,7 @@ fn parse(provider: &Provider, body: &Value) -> Vec<Model> {
             max_output: entry["limit"]["output"].as_u64(),
             reasons: reasoning["supported"] == true || !efforts.is_empty(),
             efforts,
+            images: images.map(str::to_string).collect(),
             price: Price::parse(&entry["cost"]),
         })
     })
@@ -267,6 +280,7 @@ fn parse_plan(provider: &Provider, body: &Value) -> Vec<Model> {
             context_window: entry["context_window"].as_u64(),
             max_output: None,
             efforts: Vec::new(),
+            images: Vec::new(),
             reasons: false,
             price: None,
         })
@@ -294,6 +308,7 @@ mod tests {
         let provider = &providers(&settings, Path::new("/")).unwrap()[0];
         let body = json!({"data": [
             {"id": "a", "type": "chat", "limit": {"context": 10, "output": 3}, "recommended_api": "responses",
+             "modalities": {"input": ["text", "image/png", "image/jpeg", "video/mp4", "application/pdf"]},
              "capabilities": {"reasoning": {"supported": true, "effort": ["low", "max"]}},
              "cost": {"text": {"input": {"price": 2.0}, "output": {"price": 4.0}}},
              "api": {"responses": {"base_url": "https://opencode.ai/new/v1/"}}},
@@ -314,6 +329,11 @@ mod tests {
             reasons: context_window.is_some(),
             efforts: match context_window {
                 Some(_) => vec!["low".to_string(), "max".to_string()],
+                None => Vec::new(),
+            },
+            // Only the pictures of what the model takes in.
+            images: match context_window {
+                Some(_) => vec!["image/png".to_string(), "image/jpeg".to_string()],
                 None => Vec::new(),
             },
             price: context_window.map(|_| {

@@ -193,7 +193,7 @@ async fn a_broken_handler_is_not_a_rejection() {
             }
         })?;
         ctx.on::<ContextBuild>(|event: ContextBuild| async move {
-            let is_last = |m: &Message| matches!(m, Message::User { text } if text == "three");
+            let is_last = |m: &Message| matches!(m, Message::User { text, .. } if text == "three");
             Ok(match event.messages.iter().any(is_last) {
                 true => Intercept::Reject("no context".into()),
                 false => Intercept::Continue(event),
@@ -522,7 +522,7 @@ async fn an_interrupted_turn_is_ended_at_the_next_start() {
     let turn = TurnId::new("dead");
     let events = [
         SessionEvent::UserMessage {
-            input: UserInput { text: "x".into() },
+            input: UserInput::new("x"),
             queued: None,
         },
         SessionEvent::TurnStarted {
@@ -563,7 +563,7 @@ async fn one_broken_session_does_not_stop_the_others() {
     let session = a.session("broken").await;
     let started = [
         SessionEvent::UserMessage {
-            input: UserInput { text: "x".into() },
+            input: UserInput::new("x"),
             queued: None,
         },
         SessionEvent::TurnStarted {
@@ -582,7 +582,7 @@ async fn one_broken_session_does_not_stop_the_others() {
     let llm = FakeLlm::default();
     llm.push([Step::Reply(vec![text("ok")])]);
     let b = app(dir.path(), llm, vec![]).await;
-    let input = UserInput { text: "y".into() };
+    let input = UserInput::new("y");
     let prompt = b.agent.prompt_now(session, input, key("y")).await;
     let error = prompt.unwrap_err().to_string();
     assert!(error.contains("could not be ended"), "{error}");

@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use contract_agent::{
-    AgentError, ApprovalId, ModelId, ModelInfo, SessionEvent, SessionItem, Timestamp, Usage,
+    AgentError, ApprovalId, ModelId, ModelInfo, QuestionId, SessionEvent, SessionItem, Timestamp,
+    Usage,
 };
 use contract_remote::{LinkChanged, LinkState};
 use ui_native_api::Followed;
@@ -21,6 +22,8 @@ pub struct Status {
     running_since: Option<Timestamp>,
     /// The requests without an answer, and when the oldest of them came.
     asking: HashSet<ApprovalId>,
+    /// The questions of the agent that have no reply yet.
+    asked: HashSet<QuestionId>,
     asking_since: Option<Timestamp>,
 }
 
@@ -43,13 +46,22 @@ impl Status {
         match event {
             SessionEvent::TurnStarted { .. } => self.running_since = Some(at),
             SessionEvent::ApprovalRequested { approval, .. } => {
-                if self.asking.is_empty() {
+                if !self.waits() {
                     self.asking_since = Some(at);
                 }
                 self.asking.insert(approval);
             }
             SessionEvent::ApprovalResolved { approval, .. } => {
                 self.asking.remove(&approval);
+            }
+            SessionEvent::QuestionAsked { question, .. } => {
+                if !self.waits() {
+                    self.asking_since = Some(at);
+                }
+                self.asked.insert(question);
+            }
+            SessionEvent::QuestionAnswered { question, .. } => {
+                self.asked.remove(&question);
             }
             SessionEvent::SessionCreated {
                 model: Some(model), ..
@@ -85,6 +97,11 @@ impl Status {
         self.running_since.is_some()
     }
 
+    /// A request or a question waits for the user.
+    fn waits(&self) -> bool {
+        !self.asking.is_empty() || !self.asked.is_empty()
+    }
+
     /// The texts from left to right, at this time.
     pub fn parts(&self, now: Timestamp) -> Vec<String> {
         let mut parts = Vec::new();
@@ -92,7 +109,7 @@ impl Status {
         // what matters most.
         let since = |from: Timestamp| clock(now.0.saturating_sub(from.0) / 1000);
         match (self.running_since, self.asking_since) {
-            (Some(_), Some(asked)) if !self.asking.is_empty() => {
+            (Some(_), Some(asked)) if self.waits() => {
                 parts.push(format!("Waits for you {}", since(asked)));
             }
             (Some(started), _) => parts.push(format!("Running {}", since(started))),
@@ -168,6 +185,7 @@ mod tests {
             id: model.clone(),
             context_window: Some(200_000),
             efforts: Vec::new(),
+            images: Vec::new(),
         }];
         let mut event = |event| {
             let item = SessionItem::Durable {

@@ -47,6 +47,7 @@ impl Plugin for ToolShell {
                 "additionalProperties": false,
             }),
             effect: Effect::Any,
+            concurrent: false,
             run: ctx.callback(|(call, cx): (ToolCall, ToolCx)| async move {
                 let args: Args = match serde_json::from_value(call.arguments) {
                     Ok(args) => args,

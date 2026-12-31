@@ -270,6 +270,16 @@ pub struct App {
 
 /// `dir` gets the directories of mh, and `dir/work` is the default working directory.
 pub async fn app(dir: &Path, llm: FakeLlm, more: Vec<Arc<dyn Plugin>>) -> App {
+    app_with(dir, llm, more, None).await
+}
+
+/// `small` is the model of the agent for summaries and titles.
+pub async fn app_with(
+    dir: &Path,
+    llm: FakeLlm,
+    more: Vec<Arc<dyn Plugin>>,
+    small: Option<&str>,
+) -> App {
     let work = dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let paths = Paths::under(&dir.join("mh"));
@@ -303,7 +313,10 @@ pub async fn app(dir: &Path, llm: FakeLlm, more: Vec<Arc<dyn Plugin>>) -> App {
         Arc::new(llm.clone()),
         Arc::new(tools_core::ToolsCore::new(paths.data.clone())),
         Arc::new(tool_fs::ToolFs::new(own.into())),
-        Arc::new(agent_default::AgentDefault::new(work, paths.data.clone())),
+        Arc::new(
+            agent_default::AgentDefault::new(work, paths.data.clone())
+                .with_small_model(small.map(|model| model.parse().unwrap())),
+        ),
         probe,
     ];
     plugins.extend(more);
@@ -353,7 +366,7 @@ impl PromptNow for dyn AgentService {
 }
 
 pub fn input(text: &str) -> UserInput {
-    UserInput { text: text.into() }
+    UserInput::new(text)
 }
 
 impl App {
@@ -447,6 +460,7 @@ pub async fn find<T>(events: &mut EventStream, pick: impl Fn(SessionItem) -> Opt
 pub fn check_log(log: &[SessionEvent]) {
     let mut calls = Vec::new();
     let mut approvals = Vec::new();
+    let mut questions = Vec::new();
     let mut children = Vec::new();
     let mut waiting = Vec::new();
     let mut open = None;
@@ -491,6 +505,11 @@ pub fn check_log(log: &[SessionEvent]) {
                 let at = approvals.iter().position(|id| *id == approval);
                 approvals.remove(at.expect("an answer belongs to a request"));
             }
+            SessionEvent::QuestionAsked { question, .. } => questions.push(question),
+            SessionEvent::QuestionAnswered { question, .. } => {
+                let at = questions.iter().position(|id| *id == question);
+                questions.remove(at.expect("a reply belongs to a question"));
+            }
             SessionEvent::ChildSessionStarted { session, .. } => children.push(session),
             SessionEvent::ChildSessionEnded { session, .. } => children.retain(|c| *c != session),
             SessionEvent::TurnEnded { turn, outcome, .. } => {
@@ -500,6 +519,7 @@ pub fn check_log(log: &[SessionEvent]) {
                 }
                 assert!(calls.is_empty(), "calls without a result: {calls:?}");
                 assert!(approvals.is_empty(), "requests without an answer");
+                assert!(questions.is_empty(), "questions without a reply");
                 assert!(children.is_empty(), "children without an end");
             }
             _ => {}

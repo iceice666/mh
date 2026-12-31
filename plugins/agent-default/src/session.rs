@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use contract_agent::{
-    AgentId, Answer, ApprovalId, Effort, LiveEvent, Mode, ModelId, ParentTurn, QueueKind, QueuedId,
-    RenamedBy, ReplySnapshot, RequestKey, Rule, Seq, SessionEvent, SessionId, SessionOpts,
-    SessionState, Timestamp, TurnId, TurnOutcome, UserInput,
+    AgentId, Answer, ApprovalId, Effort, ForkPoint, LiveEvent, Mode, ModelId, ParentTurn, Question,
+    QuestionId, QueueKind, QueuedId, RenamedBy, Reply, ReplySnapshot, RequestKey, Rule, Seq,
+    SessionEvent, SessionId, SessionOpts, SessionState, Timestamp, TurnId, TurnOutcome, UserInput,
 };
 use contract_session::StoredEvent;
 use mh_core::CancellationToken;
@@ -24,6 +24,8 @@ pub struct Session {
     pub id: SessionId,
     pub agent: AgentId,
     pub parent: Option<ParentTurn>,
+    /// The session and the event that this one is a copy of, up to there.
+    pub forked_from: Option<ForkPoint>,
     pub cwd: PathBuf,
     /// The directory that the session counts to. It is `cwd` when nothing else was
     /// said.
@@ -74,6 +76,7 @@ pub struct Data {
     /// that was is in the log, after the `seq` here.
     pub steered: HashMap<RequestKey, (QueuedId, Seq)>,
     pub approvals: HashMap<ApprovalId, ApprovalState>,
+    pub questions: HashMap<QuestionId, QuestionState>,
     pub last_outcome: Option<TurnOutcome>,
     /// The turn in the log that has no `TurnEnded` yet, with the `seq` of `TurnStarted`.
     pub open_turn: Option<(TurnId, Seq)>,
@@ -82,6 +85,9 @@ pub struct Data {
     pub reply: Option<ReplySnapshot>,
     /// How much readable reasoning the attempt in progress has sent, in bytes.
     pub reasoned: u64,
+    /// The input tokens of the last model call, to see when the context gets full.
+    /// Not from the log: after a start, the first call says it again.
+    pub context: u64,
 }
 
 /// An input in the queue.
@@ -93,6 +99,15 @@ pub struct Waiting {
     pub how: QueueKind,
     /// Of its `InputQueued`.
     pub seq: Seq,
+}
+
+pub enum QuestionState {
+    Waiting {
+        reply: oneshot::Sender<Reply>,
+        /// What a reply has to fit to.
+        ask: Question,
+    },
+    Answered(Reply),
 }
 
 pub enum ApprovalState {
@@ -133,6 +148,7 @@ impl Session {
             effort,
             mode,
             project,
+            forked_from,
         } = created
         else {
             return None;
@@ -141,6 +157,7 @@ impl Session {
             id,
             agent,
             parent,
+            forked_from,
             project: project.clone().unwrap_or_else(|| cwd.clone()),
             first_project: project,
             cwd,
@@ -165,11 +182,13 @@ impl Session {
                 returned: HashMap::new(),
                 steered: HashMap::new(),
                 approvals: HashMap::new(),
+                questions: HashMap::new(),
                 last_outcome: None,
                 open_turn: None,
                 running: None,
                 reply: None,
                 reasoned: 0,
+                context: 0,
             }),
             live: broadcast::Sender::new(LIVE_CAPACITY),
             busy: watch::Sender::new(false),
@@ -307,6 +326,14 @@ impl Data {
                     let _ = waiting.send(answer.clone());
                 }
             }
+            SessionEvent::QuestionAnswered { question, reply } => {
+                let answered = QuestionState::Answered(reply.clone());
+                let before = self.questions.insert(question.clone(), answered);
+                if let Some(QuestionState::Waiting { reply: waiting, .. }) = before {
+                    // Nobody waits when the tool that asked is gone.
+                    let _ = waiting.send(reply.clone());
+                }
+            }
             // It is in the log now, so it is not in progress any more.
             SessionEvent::AssistantMessage { .. } => self.reply = None,
             SessionEvent::TurnEnded { outcome, .. } => {
@@ -357,8 +384,11 @@ impl Data {
 
     pub fn state(&self) -> SessionState {
         let is_waiting = |state: &ApprovalState| matches!(state, ApprovalState::Waiting { .. });
+        let asks = |state: &QuestionState| matches!(state, QuestionState::Waiting { .. });
         if self.approvals.values().any(is_waiting) {
             SessionState::WaitingApproval
+        } else if self.questions.values().any(asks) {
+            SessionState::WaitingAnswer
         } else if self.running.is_some() {
             SessionState::Running
         } else {

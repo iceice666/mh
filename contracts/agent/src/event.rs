@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 
 use contract_llm::{Block, Effort, ModelId, Origin, Usage};
-use contract_session::{AgentId, ApprovalId, NewEvent, QueuedId, SessionId, ToolCallId, TurnId};
+use contract_session::{
+    AgentId, ApprovalId, NewEvent, QuestionId, QueuedId, Seq, SessionId, ToolCallId, TurnId,
+};
 use contract_tools::{Mode, Rule, ToolCall, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Answer, ParentTurn, RequestKey, UserInput};
+use crate::{Answer, ForkPoint, ParentTurn, Question, Reply, RequestKey, UserInput};
 
 /// An event in the log. New kinds and new fields with a default value are compatible
 /// changes. Everything else needs a migration of the database.
@@ -31,6 +33,10 @@ pub enum SessionEvent {
         /// `None` is `cwd`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
+        /// The events after this one are copies, up to the place of the fork. Their
+        /// content is the one of the first session, and their `seq` is new.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forked_from: Option<ForkPoint>,
     },
     UserMessage {
         input: UserInput,
@@ -99,6 +105,17 @@ pub enum SessionEvent {
         approval: ApprovalId,
         answer: Answer,
     },
+    /// The agent wants to know something from the user. Each one has a
+    /// `QuestionAnswered` after it, at the latest when its turn ends.
+    QuestionAsked {
+        question: QuestionId,
+        turn: TurnId,
+        ask: Question,
+    },
+    QuestionAnswered {
+        question: QuestionId,
+        reply: Reply,
+    },
     ToolResult {
         turn: TurnId,
         call: ToolCallId,
@@ -120,7 +137,15 @@ pub enum SessionEvent {
         usage: Usage,
     },
     /// Reserved. Nothing writes it yet.
-    Compacted {},
+    /// A summary takes the place of the start of the history, in what the model gets.
+    /// The log keeps everything.
+    Compacted {
+        #[serde(default)]
+        summary: String,
+        /// The last event that the summary is about.
+        #[serde(default)]
+        covers: Seq,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +245,9 @@ impl SessionEvent {
     pub const APPROVAL_RESOLVED: &str = "approval_resolved";
     pub const TURN_ENDED: &str = "turn_ended";
 
-    const KINDS: [&str; 17] = [
+    pub const QUESTION_ANSWERED: &str = "question_answered";
+
+    const KINDS: [&str; 19] = [
         Self::SESSION_CREATED,
         Self::USER_MESSAGE,
         Self::TURN_STARTED,
@@ -233,12 +260,31 @@ impl SessionEvent {
         "assistant_message",
         "approval_requested",
         Self::APPROVAL_RESOLVED,
+        "question_asked",
+        Self::QUESTION_ANSWERED,
         "tool_result",
         "child_session_started",
         "child_session_ended",
         Self::TURN_ENDED,
         "compacted",
     ];
+
+    /// What the user or the model said in this event. The search finds a session by
+    /// it. Calls of tools and thoughts are not a part of it.
+    fn text(&self) -> Option<String> {
+        let text = match self {
+            Self::UserMessage { input, .. } => input.text.clone(),
+            Self::AssistantMessage { content, .. } => {
+                let texts = content.iter().filter_map(|block| match block {
+                    Block::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+                    _ => None,
+                });
+                texts.collect::<Vec<_>>().join("\n")
+            }
+            _ => return None,
+        };
+        Some(text).filter(|text| !text.trim().is_empty())
+    }
 
     pub fn to_new(&self) -> NewEvent {
         let value = serde_json::to_value(self).expect("session events are plain data");
@@ -249,6 +295,7 @@ impl SessionEvent {
                     _ => unreachable!("the enum is tagged with `kind`"),
                 },
                 json: map.remove("data").unwrap_or(Value::Null),
+                text: self.text(),
             },
             _ => unreachable!("the enum is adjacently tagged"),
         }
@@ -291,9 +338,13 @@ mod tests {
                 effort: Some(Effort("high".into())),
                 mode: Mode::AcceptEdits,
                 project: Some("/repo".into()),
+                forked_from: Some(ForkPoint {
+                    session: SessionId::new("first"),
+                    seq: 12,
+                }),
             },
             SessionEvent::UserMessage {
-                input: UserInput { text: "hi".into() },
+                input: UserInput::new("hi"),
                 queued: Some(QueuedId::new("q")),
             },
             SessionEvent::TurnStarted {
@@ -312,9 +363,7 @@ mod tests {
             SessionEvent::SessionArchived { archived: true },
             SessionEvent::InputQueued {
                 queued: QueuedId::new("q"),
-                input: UserInput {
-                    text: "then".into(),
-                },
+                input: UserInput::new("then"),
                 key: RequestKey("k2".into()),
                 how: QueueKind::Steer,
             },
@@ -353,6 +402,22 @@ mod tests {
                     }),
                 },
             },
+            SessionEvent::QuestionAsked {
+                question: QuestionId::new("q"),
+                turn: turn.clone(),
+                ask: Question {
+                    text: "Which one?".into(),
+                    options: vec![crate::QuestionOption {
+                        label: "this one".into(),
+                        description: None,
+                    }],
+                    multiple: true,
+                },
+            },
+            SessionEvent::QuestionAnswered {
+                question: QuestionId::new("q"),
+                reply: Reply::Options(vec![0]),
+            },
             SessionEvent::ToolResult {
                 turn: turn.clone(),
                 call: ToolCallId::new("c"),
@@ -372,7 +437,10 @@ mod tests {
                 outcome: TurnOutcome::Failed { reason: "x".into() },
                 usage: Usage::default(),
             },
-            SessionEvent::Compacted {},
+            SessionEvent::Compacted {
+                summary: "so far".into(),
+                covers: 7,
+            },
         ];
         assert_eq!(all.len(), SessionEvent::KINDS.len());
         for (event, kind) in all.iter().zip(SessionEvent::KINDS) {
@@ -400,12 +468,13 @@ mod tests {
                 effort: None,
                 mode: Mode::Ask,
                 project: None,
+                forked_from: None,
             })
         );
         assert_eq!(
             read("user_message", json!({"input": {"text": "hi"}})),
             Some(SessionEvent::UserMessage {
-                input: UserInput { text: "hi".into() },
+                input: UserInput::new("hi"),
                 queued: None,
             })
         );

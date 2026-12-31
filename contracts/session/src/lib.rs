@@ -47,6 +47,8 @@ ids! {
     /// The id that the model gave to a tool call. It goes back to the model unchanged.
     ToolCallId,
     ApprovalId,
+    /// A question of the agent that waits for the user.
+    QuestionId,
     /// An input that waits for the turn of its session to end.
     QueuedId,
     /// Chosen by the client. A request that is sent again with the same key has no
@@ -69,6 +71,12 @@ impl TurnId {
 }
 
 impl ApprovalId {
+    pub fn random() -> Self {
+        Self(uuid::Uuid::new_v4().to_string())
+    }
+}
+
+impl QuestionId {
     pub fn random() -> Self {
         Self(uuid::Uuid::new_v4().to_string())
     }
@@ -101,6 +109,24 @@ impl Timestamp {
 pub struct NewEvent {
     pub kind: String,
     pub json: serde_json::Value,
+    /// What [`SessionStore::search`] finds this event by. The store does not know the
+    /// kinds of the events, so the writer says which text of the event a person would
+    /// look for. `None` for an event that has none.
+    pub text: Option<String>,
+}
+
+/// An event that [`SessionStore::search`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub session: SessionId,
+    pub seq: Seq,
+    pub at: Timestamp,
+    pub kind: String,
+    /// A short part of the text, around the first of the words.
+    pub snippet: String,
+    /// The place of this event in the order of the search. The next page starts
+    /// before the place of the last event of this one.
+    pub place: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,8 +189,19 @@ pub trait SessionStore: Send + Sync {
     /// All sessions that have an event.
     async fn heads(&self) -> Result<Vec<SessionHead>, StoreError>;
 
-    /// Removes the whole log of a session. A session without a log is not an error.
-    /// It cannot be undone.
+    /// Up to `limit` events whose text has every word of `words`, in all sessions, the
+    /// newest first. A word is found anywhere in a text, also inside a longer word, and
+    /// upper and lower case are the same. `before` is the `place` of the last event of
+    /// the page before. Words that are all empty find nothing.
+    async fn search(
+        &self,
+        words: &str,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<Found>, StoreError>;
+
+    /// Removes the whole log of a session, and its texts from the search. A session
+    /// without a log is not an error. It cannot be undone.
     async fn delete(&self, session: &SessionId) -> Result<(), StoreError>;
 
     /// The commits from now on, in their order. A commit is announced before its

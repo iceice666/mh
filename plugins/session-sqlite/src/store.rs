@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use contract_session::{
-    Committed, NewEvent, Seq, SessionHead, SessionId, SessionStore, StoreError, StoredEvent,
+    Committed, Found, NewEvent, Seq, SessionHead, SessionId, SessionStore, StoreError, StoredEvent,
 };
 use mh_core::async_trait;
 use rusqlite::Connection;
@@ -109,7 +109,7 @@ fn write(
             }
             // In the order of the writes, so no batch from before comes after it.
             Request::Delete { session, reply } => {
-                let _ = reply.send(db::delete(&db, &session).map_err(store_error));
+                let _ = reply.send(db::delete(&mut db, &session).map_err(store_error));
             }
             Request::Stop => break,
         }
@@ -159,6 +159,17 @@ impl SessionStore for Store {
 
     async fn heads(&self) -> Result<Vec<SessionHead>, StoreError> {
         self.query(db::heads).await
+    }
+
+    async fn search(
+        &self,
+        words: &str,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<Found>, StoreError> {
+        let words = words.to_string();
+        self.query(move |reader| db::search(reader, &words, before, limit))
+            .await
     }
 
     async fn delete(&self, session: &SessionId) -> Result<(), StoreError> {

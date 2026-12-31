@@ -26,7 +26,7 @@ use ui_auth::UiAuth;
 use ui_native_api::testing::Screen;
 use window::{Plugins, Test, active, remote, says};
 
-const UI: [&str; 8] = [
+const UI: [&str; 9] = [
     "ui-auth",
     "ui-chat",
     "ui-files",
@@ -34,6 +34,7 @@ const UI: [&str; 8] = [
     "ui-sessions",
     "ui-shell",
     "ui-status",
+    "ui-tasks",
     "ui-terminal",
 ];
 
@@ -702,6 +703,7 @@ fn the_model_and_the_mode_of_a_session() {
         id: id.parse().unwrap(),
         context_window: Some(200_000),
         efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
+        images: Vec::new(),
     };
     *llm.models.lock().unwrap() = vec![
         model("fake/default", &["low", "high"]),
@@ -786,6 +788,7 @@ fn the_keys_and_the_models_in_the_settings() {
         id: id.parse().unwrap(),
         context_window: None,
         efforts: Vec::new(),
+        images: Vec::new(),
     };
     *llm.models.lock().unwrap() = vec![model("fake/default"), model("fake/plain")];
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
@@ -1290,7 +1293,7 @@ fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
 
 /// Without the plugins that have views on the right side and at the bottom.
 fn only_the_conversation(plugins: Plugins) -> Plugins {
-    let more = ["ui-review", "ui-files", "ui-terminal"];
+    let more = ["ui-review", "ui-files", "ui-terminal", "ui-tasks"];
     more.into_iter().fold(plugins, without)
 }
 

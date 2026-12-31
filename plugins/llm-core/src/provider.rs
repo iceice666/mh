@@ -49,6 +49,10 @@ pub struct ModelSettings {
     /// The reasoning efforts that the model takes. Without them it has no such setting.
     #[serde(default)]
     pub efforts: Vec<String>,
+    /// The media types of the pictures that the model takes, like `image/png`. Without
+    /// them it gets none.
+    #[serde(default)]
+    pub images: Vec<String>,
     /// In US dollars for a million tokens. Without it the cost of a call is not known.
     pub price: Option<Rates>,
 }

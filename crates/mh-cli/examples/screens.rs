@@ -108,6 +108,7 @@ fn main() -> anyhow::Result<()> {
         id: id.parse().unwrap(),
         context_window: Some(200_000),
         efforts: efforts.iter().map(|e| Effort(e.to_string())).collect(),
+        images: Vec::new(),
     };
     *llm.models.lock().unwrap() = vec![
         model("fake/default", &["low", "medium", "high"]),
@@ -213,6 +214,12 @@ fn main() -> anyhow::Result<()> {
         shell.reveal(view);
         picture(&mut drawing, name)?;
     }
+
+    // The search finds what was said, not only the titles.
+    drawing.press("secondary-k", "limit")?;
+    picture(&mut drawing, "search.png")?;
+    drawing.press("secondary-a backspace", "")?;
+    shell.show_session(Some(session.clone()));
 
     // The next turn waits for an answer.
     let (of, id) = (agent.clone(), session.clone());

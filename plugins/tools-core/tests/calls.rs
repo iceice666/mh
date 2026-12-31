@@ -32,6 +32,7 @@ fn def(ctx: &Context, probe: &Probe, name: &str, effect: Effect) -> ToolDef {
         description: String::new(),
         parameters: json!({}),
         effect,
+        concurrent: false,
         run: ctx.callback(move |(call, _): (ToolCall, ToolCx)| {
             let ran = ran.clone();
             async move {

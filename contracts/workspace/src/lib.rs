@@ -179,6 +179,23 @@ pub enum Revert {
 #[serde(transparent)]
 pub struct CommitId(pub String);
 
+/// The files of a working directory as they were at one moment. mh keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SnapshotId(pub String);
+
+/// The moment that the files of a working directory go back to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePoint {
+    /// Before the turn started. A turn that changed nothing has no snapshot: then it
+    /// is the first snapshot after it, which is the same.
+    BeforeTurn(TurnId),
+    /// What [`WorkspaceService::restore`] returned: the files as they were before
+    /// that call.
+    Snapshot(SnapshotId),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Branch {
     pub name: String,
@@ -213,6 +230,9 @@ pub enum WorkspaceError {
     /// The scope has no start to compare with, and why.
     #[error("{0}")]
     NoScope(String),
+    /// The session runs a turn, which can change the files at any moment.
+    #[error("the session is running a turn")]
+    Busy,
     /// The files are not as the request expects, so nothing was changed.
     #[error("{0}")]
     Conflict(String),
@@ -257,6 +277,15 @@ pub trait WorkspaceService: Send + Sync {
         message: String,
         paths: Vec<PathBuf>,
     ) -> Result<CommitId>;
+    /// Makes the files of the working directory as they were at `to`: what came
+    /// later is removed, what was changed or removed is put back. What git leaves
+    /// out is not touched, and neither is the conversation. Changes of the user in
+    /// that time go back too.
+    ///
+    /// Returns a snapshot of the files as they were before this call. A second call
+    /// with it takes this one back. [`WorkspaceError::Busy`] while a turn runs.
+    async fn restore(&self, session: SessionId, to: RestorePoint) -> Result<SnapshotId>;
+
     /// After a change in the working directory there is a signal. Who gets one asks
     /// again for what is on the screen, and also after a new subscription.
     async fn watch(&self, session: SessionId) -> Result<ChangeStream>;

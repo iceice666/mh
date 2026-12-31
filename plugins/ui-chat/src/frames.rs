@@ -122,9 +122,7 @@ fn turn(n: usize, at: &mut u64) -> Vec<SessionItem> {
         json!({"path": "src/lib.rs", "old": "let limit = 10;\n", "new": "let limit = 20;\n"});
     vec![
         next(SessionEvent::UserMessage {
-            input: UserInput {
-                text: format!("Question {n}: what does this file do?"),
-            },
+            input: UserInput::new(format!("Question {n}: what does this file do?")),
             queued: None,
         }),
         next(SessionEvent::TurnStarted {

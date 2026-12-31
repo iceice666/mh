@@ -13,7 +13,7 @@ mod transcript;
 mod tree;
 
 use contract_agent::AgentService;
-use contract_ui::{Slot, UiShell};
+use contract_ui::{Action, Command, DataContribution, Slot, UiShell};
 use contract_workspace::WorkspaceService;
 use mh_core::{Context, Manifest, Plugin, async_trait};
 use ui_native_api::{ViewFactory, ViewHost, ViewInfo};
@@ -48,6 +48,27 @@ impl Plugin for UiChat {
         });
         let info = ViewInfo::new("chat", "Conversation");
         views.add_view(&ctx, Slot::WorkspaceTabs, info, view)?;
+
+        // A long conversation costs more with each message. The user can make the
+        // model go on from a summary. The agent does the same when it has to.
+        let compact = DataContribution::Command(Command {
+            name: Some("chat.compact".to_string()),
+            title: "Summarise the conversation for the model".to_string(),
+            shortcut: None,
+            action: Action::new("chat.compact"),
+        });
+        let for_summary = agent.clone();
+        let on_compact = ctx.callback(move |action: Action| {
+            let agent = for_summary.clone();
+            async move {
+                let Some(session) = action.session else {
+                    return Err("There is no conversation to summarise yet.".to_string());
+                };
+                let done = agent.compact(session).await;
+                done.map(|()| None).map_err(|error| error.to_string())
+            }
+        });
+        shell.contribute(&ctx, compact, on_compact)?;
 
         let plugin = ctx.clone();
         let page =

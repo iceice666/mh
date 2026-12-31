@@ -102,6 +102,7 @@ impl Plugin for PtcQuickjs {
             }),
             // What a script changes, it changes with the calls of other tools.
             effect: Effect::None,
+            concurrent: false,
             run,
         };
         tools.register(&ctx, tool)?;

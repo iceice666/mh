@@ -120,7 +120,7 @@ async fn the_history_is_sent_back() {
     let (url, server) = serve(sse(&[done]), false).await;
     let mut request = request(url);
     request.messages = vec![
-        Message::User { text: "hi".into() },
+        Message::user("hi"),
         Message::Assistant {
             origin: None,
             content: vec![
@@ -188,7 +188,7 @@ async fn the_chatgpt_plan_gets_its_tools_in_the_input() {
     let (url, server) = serve(sse(&[done]), false).await;
     let mut request = request(url);
     request.auth = AuthKind::Siwc;
-    request.messages = vec![Message::User { text: "hi".into() }];
+    request.messages = vec![Message::user("hi")];
     request.tools = vec![ToolSpec {
         name: "n".into(),
         description: "d".into(),

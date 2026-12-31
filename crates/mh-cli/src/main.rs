@@ -41,6 +41,10 @@ enum Command {
         /// the server. A daemon has none
         #[arg(long, value_name = "DIR", conflicts_with = "session")]
         cwd: Option<PathBuf>,
+        /// A picture for the model: a PNG, JPEG, GIF or WebP file. Can be given
+        /// several times
+        #[arg(long, value_name = "FILE")]
+        image: Vec<PathBuf>,
         prompt: String,
     },
     /// Sign in with ChatGPT, for this machine or for another one
@@ -196,10 +200,12 @@ async fn start(args: Args, paths: Paths) -> anyhow::Result<ExitCode> {
             profile,
             session,
             cwd,
+            image,
             prompt,
         }) => {
             let request = cli_run::Request {
                 prompt,
+                images: image,
                 session: session.map(SessionId),
                 cwd,
                 // `run` finds that out from the profile.

@@ -80,7 +80,7 @@ fn turns(log: &[SessionEvent]) -> Vec<TurnId> {
 /// What the model got as the messages of the user, in its last call.
 fn said(llm: &FakeLlm) -> Vec<String> {
     let user = |message: &Message| match message {
-        Message::User { text } => Some(text.clone()),
+        Message::User { text, .. } => Some(text.clone()),
         _ => None,
     };
     llm.last_request()
@@ -193,6 +193,7 @@ fn gate() -> (Arc<dyn Plugin>, Gate) {
                 description: String::new(),
                 parameters: json!({"type": "object"}),
                 effect: Effect::None,
+                concurrent: false,
                 run,
             };
             ctx.require::<dyn ToolRegistry>()?.register(&ctx, tool)?;
@@ -245,7 +246,7 @@ async fn a_steer_goes_into_the_running_turn() {
     let second = llm.requests.lock().unwrap()[1].messages.clone();
     let last = second.last().unwrap();
     assert!(
-        matches!(last, Message::User { text } if text == "not like this"),
+        matches!(last, Message::User { text, .. } if text == "not like this"),
         "{last:?}"
     );
     let names = |log: &[SessionEvent]| -> Vec<QueuedId> {
@@ -434,14 +435,12 @@ async fn a_crash_gives_the_inputs_back() {
     let session = a.session("s").await;
     let turn = TurnId::new("dead");
     let user = |text_of: &str, queued: Option<&str>| SessionEvent::UserMessage {
-        input: UserInput {
-            text: text_of.into(),
-        },
+        input: UserInput::new(text_of),
         queued: queued.map(QueuedId::new),
     };
     let waits = |id: &str, how| SessionEvent::InputQueued {
         queued: QueuedId::new(id),
-        input: UserInput { text: id.into() },
+        input: UserInput::new(id),
         key: key(id),
         how,
     };

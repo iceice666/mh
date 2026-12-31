@@ -17,11 +17,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
 use contract_agent::{SessionEvent, TurnEnd};
-use contract_session::{RequestKey, SessionId, SessionStore, TurnId};
+use contract_session::{RequestKey, Seq, SessionId, SessionStore, TurnId};
 use contract_tools::{APPROVAL_PRIORITY, ToolBefore};
 use contract_workspace::{
     Branch, Change, ChangeKind, ChangeStream, CommitId, FileDiff, FileText, Listing, MAX_FOUND,
-    RepoStatus, Result, Revert, Scope, WorkspaceError, WorkspaceService, Worktree,
+    RepoStatus, RestorePoint, Result, Revert, Scope, SnapshotId, WorkspaceError, WorkspaceService,
+    Worktree,
 };
 use fs_confine::{Access, Confine};
 use mh_core::{Context, HandlerOpts, Intercept, Manifest, Plugin, async_trait};
@@ -186,6 +187,28 @@ impl Service {
         };
         cwds().insert(session.clone(), cwd.clone());
         Ok(cwd)
+    }
+
+    /// Whether the newest turn of the session has no end yet. The log says so: from
+    /// its end backwards, the first event of a turn is its start or its end.
+    async fn runs_a_turn(&self, session: &SessionId) -> Result<bool> {
+        const CHUNK: Seq = 256;
+        let heads = self.store.heads().await.map_err(internal)?;
+        let head = heads.into_iter().find(|head| head.session == *session);
+        let mut end = head.map_or(0, |head| head.last_seq);
+        while end > 0 {
+            let start = end.saturating_sub(CHUNK);
+            let read = self.store.read(session, start, (end - start) as u32).await;
+            for stored in read.map_err(internal)?.into_iter().rev() {
+                match stored.kind.as_str() {
+                    SessionEvent::TURN_STARTED => return Ok(true),
+                    SessionEvent::TURN_ENDED => return Ok(false),
+                    _ => {}
+                }
+            }
+            end = start;
+        }
+        Ok(false)
     }
 
     /// Before the first call of a turn that changes something.
@@ -718,6 +741,34 @@ impl WorkspaceService for Service {
             .run()
             .await?;
         Ok(CommitId(head.text()))
+    }
+
+    async fn restore(&self, session: SessionId, to: RestorePoint) -> Result<SnapshotId> {
+        let cwd = self.cwd(&session).await?;
+        if self.runs_a_turn(&session).await? {
+            return Err(WorkspaceError::Busy);
+        }
+        let old = match &to {
+            RestorePoint::BeforeTurn(turn) => {
+                let tree = self.snapshots.before_or_next(&cwd, &session, turn).await?;
+                let nothing = "mh has no snapshot of the files from that time";
+                tree.ok_or_else(|| WorkspaceError::NoScope(nothing.to_string()))?
+            }
+            RestorePoint::Snapshot(id) => {
+                let tree = self.snapshots.saved(&cwd, &session, &id.0).await?;
+                tree.ok_or_else(|| WorkspaceError::NotFound("snapshot".to_string()))?
+            }
+        };
+        // The files as they are now are kept first, so that this can be taken back.
+        let new = self.snapshots.save(&cwd, &session).await?;
+        let compare = Compare::Trees {
+            dir: self.snapshots.git_dir(&cwd),
+            old,
+            new: new.clone(),
+        };
+        let changes = self.changes_of(&compare, &cwd).await?;
+        self.revert_files(&compare, &cwd, &changes).await?;
+        Ok(SnapshotId(new))
     }
 
     async fn watch(&self, session: SessionId) -> Result<ChangeStream> {

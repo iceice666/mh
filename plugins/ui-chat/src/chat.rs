@@ -4,15 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use contract_agent::{
-    AgentError, AgentService, Answer, Effort, Mode, ModelId, ModelInfo, QueueKind, RequestKey,
-    SessionEvent, SessionId, SessionItem, TurnId, UnqueueReason, WhenBusy,
+    AgentError, AgentService, Answer, Effort, Image, MAX_INPUT_BYTES, Mode, ModelId, ModelInfo,
+    QueueKind, RequestKey, Seq, SessionEvent, SessionId, SessionItem, TurnId, UnqueueReason,
+    WhenBusy,
 };
 use contract_ui::{Insert, Prefs, UiShell, WhileBusy};
-use contract_workspace::{Scope, WorkspaceService};
+use contract_workspace::{RestorePoint, Scope, WorkspaceService};
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{
@@ -29,7 +31,7 @@ use ui_native_api::{Followed, follow, on_runtime};
 use crate::choice::{Choice, Choices};
 use crate::directory::{Directory, Done};
 use crate::row::{Row, RowEvent};
-use crate::send::{Prompt, Start, respond};
+use crate::send::{Prompt, Start, answer, respond};
 use crate::transcript::{Change, Returned, Transcript, Waiting, readable, tokens};
 use crate::tree::Tree;
 
@@ -73,6 +75,9 @@ pub struct Chat {
     input: Entity<TextareaState>,
     /// What the user has typed in the sessions that are not on the screen.
     drafts: HashMap<Option<SessionId>, String>,
+    /// The pictures that go with the next message of each session. They are not kept
+    /// between two starts of the window: they are too large for its state.
+    pictures: HashMap<Option<SessionId>, Vec<Image>>,
     /// The last prompt that did not arrive, or that is on its way.
     prompt: Option<Prompt>,
     is_sending: bool,
@@ -100,12 +105,14 @@ pub struct Chat {
     /// The last turn that ended in the part of the conversation that was there
     /// before. Its row gets the number of the files that it changed.
     ended: Option<TurnId>,
+    /// The message that the user wants to see, until its session is all there.
+    wanted: Option<(SessionId, Seq)>,
     /// Reads the events of the session. It ends when it is replaced.
     _follow: Option<Task<()>>,
     /// The place that the drafts belong to.
     place: String,
     placed: watch::Receiver<String>,
-    _tasks: [Task<()>; 5],
+    _tasks: [Task<()>; 6],
     _models: Task<()>,
     _inputs: [Subscription; 2],
 }
@@ -224,6 +231,25 @@ impl Chat {
                 }
             }
         });
+        // A message that another plugin of the window wants to show.
+        let mut messages = shell.shown_messages();
+        let take_messages = cx.spawn(async move |chat, cx| {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                let wanted = match messages.recv().await {
+                    Ok(wanted) => wanted,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                };
+                let taken = chat.update(cx, |chat: &mut Self, cx| {
+                    chat.wanted = Some(wanted);
+                    chat.go_to_wanted(cx);
+                });
+                if taken.is_err() {
+                    return;
+                }
+            }
+        });
         // The server that the window shows changed: the drafts are others.
         let mut placed = shell.place();
         let follow_place = cx.spawn_in(window, async move |chat, cx| {
@@ -251,6 +277,7 @@ impl Chat {
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             input,
             drafts: kept,
+            pictures: HashMap::new(),
             prompt: None,
             is_sending: false,
             error: None,
@@ -265,12 +292,14 @@ impl Chat {
             found: Vec::new(),
             search: 0,
             ended: None,
+            wanted: None,
             _follow: None,
             _tasks: [
                 switch,
                 follow_prefs,
                 follow_choice,
                 take_inserts,
+                take_messages,
                 follow_place,
             ],
             _models: Task::ready(()),
@@ -334,6 +363,10 @@ impl Chat {
             self.look_for_branches(cx);
         }
         self.found.clear();
+        // The user chose something else in the meantime.
+        if self.wanted.as_ref().map(|(of, _)| of) != session.as_ref() {
+            self.wanted = None;
+        }
         if session == self.session && self._follow.is_some() == session.is_some() {
             // The user chose the session that is there: the next keys are for it.
             self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -363,6 +396,104 @@ impl Chat {
         });
         self.keep_draft(cx);
         cx.notify();
+    }
+
+    /// The pictures of the next message of the session on the screen.
+    fn waiting_pictures(&self) -> &[Image] {
+        self.pictures.get(&self.session).map_or(&[], Vec::as_slice)
+    }
+
+    /// Puts pictures to the next message. One that is not a picture, or that makes
+    /// the message too large, is left out, and the user hears why.
+    fn add_pictures(&mut self, new: Vec<Image>, cx: &mut Context<Self>) {
+        let mut size: usize = self.waiting_pictures().iter().map(|p| p.data.len()).sum();
+        let mut taken = Vec::new();
+        for mut image in new {
+            let Some(kind) = image.kind() else {
+                let why = "Only PNG, JPEG, GIF and WebP pictures can go to a model.";
+                self.error = Some(why.to_string());
+                continue;
+            };
+            size += image.data.len();
+            if size > MAX_INPUT_BYTES {
+                let why = "The pictures are too large for one message.";
+                self.error = Some(why.to_string());
+                break;
+            }
+            image.media_type = kind.to_string();
+            taken.push(image);
+        }
+        if !taken.is_empty() {
+            let pictures = self.pictures.entry(self.session.clone()).or_default();
+            pictures.extend(taken);
+        }
+        cx.notify();
+    }
+
+    /// Takes the pictures of what the user pastes or drops. Returns whether there was
+    /// one: a text goes to the input as always.
+    fn take_clipboard(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let mut found = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => found.push(encoded(&image.bytes)),
+                ClipboardEntry::ExternalPaths(paths) => found.extend(pictures_in(paths.paths())),
+                _ => {}
+            }
+        }
+        let has_any = !found.is_empty();
+        self.add_pictures(found, cx);
+        has_any
+    }
+
+    /// The pictures that wait for the next message, and why the model would not take
+    /// them, before the user sends them.
+    fn picture_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pictures = self.waiting_pictures();
+        if pictures.is_empty() {
+            return None;
+        }
+        let mut chips = Vec::new();
+        for (at, picture) in pictures.iter().enumerate() {
+            let n = at + 1;
+            let kind = picture
+                .media_type
+                .trim_start_matches("image/")
+                .to_uppercase();
+            let size = picture.data.len() * 3 / 4 / 1024;
+            let remove = cx.listener(move |chat: &mut Self, _, _, cx| {
+                let session = chat.session.clone();
+                if let Some(pictures) = chat.pictures.get_mut(&session)
+                    && at < pictures.len()
+                {
+                    pictures.remove(at);
+                }
+                cx.notify();
+            });
+            let button = Button::new(("no-picture", at))
+                .label("\u{d7}")
+                .ghost()
+                .xsmall();
+            let button = button.accessibility_label(format!("Remove picture {n}"));
+            let label = format!("Picture {n}: {kind}, {size} KB");
+            let chip = h_flex().id(("picture", at)).role(Role::Note);
+            let chip = chip.aria_label(label.clone()).gap_1().text_sm();
+            chips.push(chip.child(label).child(button.on_click(remove)));
+        }
+        let (model, _, _) = self.settings();
+        let taken = self.info(&model).map(|info| info.images.as_slice());
+        let is_taken =
+            |picture: &Image| taken.is_some_and(|taken| taken.contains(&picture.media_type));
+        // The models can still be loading. Then nothing is known, and nothing is said.
+        let problem = (!self.models.is_empty() && !pictures.iter().all(is_taken)).then(|| {
+            let text = "The model of this session does not take these pictures. Choose \
+                        another model, or take them out.";
+            let line = div().id("no-pictures").role(Role::Alert).aria_label(text);
+            line.text_sm().text_color(cx.theme().danger).child(text)
+        });
+        let all = v_flex().gap_1();
+        let all = all.child(h_flex().flex_wrap().gap_2().children(chips));
+        Some(all.children(problem).into_any_element())
     }
 
     /// Asks whether the directory of the new session is a repository, where the
@@ -467,6 +598,23 @@ impl Chat {
         .detach();
     }
 
+    /// Brings the message that the user asked for into view, as soon as the whole
+    /// conversation is there: before that, new rows would move it away again.
+    fn go_to_wanted(&mut self, cx: &mut Context<Self>) {
+        let is_here = |(session, _): &(SessionId, Seq)| self.session.as_ref() == Some(session);
+        if !self.transcript.is_complete || !self.wanted.as_ref().is_some_and(is_here) {
+            return;
+        }
+        let Some((_, seq)) = self.wanted.take() else {
+            return;
+        };
+        if let Some(at) = self.transcript.message(seq) {
+            self.scroller
+                .update(cx, |state, cx| state.scroll_to_item(at, cx));
+            cx.notify();
+        }
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.ended = None;
         self.transcript = Transcript::default();
@@ -523,6 +671,7 @@ impl Chat {
                 for back in returned {
                     self.came_back(back, window, cx);
                 }
+                self.go_to_wanted(cx);
             }
         }
         cx.notify();
@@ -572,6 +721,35 @@ impl Chat {
         match event {
             RowEvent::Show(session) => self.shell.show_session(Some(session.clone())),
             RowEvent::Review => self.shell.reveal(REVIEW),
+            RowEvent::Fork(seq) => self.fork(*seq, cx),
+            RowEvent::AskRestore(turn) => {
+                let scope = Scope::SinceTurn(turn.clone());
+                self.with_files(row, cx, move |files, session| async move {
+                    let changes = files.changes(session, scope).await?;
+                    let paths = changes
+                        .iter()
+                        .map(|change| change.path.display().to_string());
+                    Ok(Shown::Files(paths.collect()))
+                });
+            }
+            RowEvent::Restore(turn) => {
+                let to = RestorePoint::BeforeTurn(turn.clone());
+                self.with_files(row, cx, move |files, session| async move {
+                    Ok(Shown::Restored(Some(files.restore(session, to).await?)))
+                });
+            }
+            RowEvent::UndoRestore(saved) => {
+                let to = RestorePoint::Snapshot(saved.clone());
+                self.with_files(row, cx, move |files, session| async move {
+                    files.restore(session, to).await?;
+                    Ok(Shown::Restored(None))
+                });
+            }
+            RowEvent::Reply(question, reply) => {
+                self.reply(question.clone(), reply.clone());
+                // The field of the question had the keys. They go back to the text.
+                self.input.update(cx, |input, cx| input.focus(window, cx));
+            }
             RowEvent::Resized => {
                 if let Some(at) = self.rows.iter().position(|other| other == row) {
                     self.scroller
@@ -600,6 +778,80 @@ impl Chat {
         }));
     }
 
+    /// Asks the workspace of the agent about the files of a turn, and gives the row
+    /// what it shows then.
+    fn with_files<F>(
+        &mut self,
+        row: &Entity<Row>,
+        cx: &mut Context<Self>,
+        call: impl FnOnce(Arc<dyn WorkspaceService>, SessionId) -> F,
+    ) where
+        F: Future<Output = Result<Shown, contract_workspace::WorkspaceError>> + Send + 'static,
+    {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let answer = on_runtime(&self.plugin, call(self.files.clone(), session));
+        let row = row.clone();
+        cx.spawn(async move |chat, cx| {
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            match answer {
+                Ok(Shown::Files(files)) => row.update(cx, |row, cx| row.ask_restore(files, cx)),
+                Ok(Shown::Restored(saved)) => row.update(cx, |row, cx| row.restored(saved, cx)),
+                Err(error) => {
+                    let _ = chat.update(cx, |chat: &mut Self, cx| {
+                        chat.error = Some(format!("The files were not changed: {error}"));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Makes a copy of the conversation up to the end of a turn, and shows it. The
+    /// first one stays as it is.
+    fn fork(&mut self, at: contract_agent::Seq, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let agent = self.agent.clone();
+        let key = RequestKey(uuid::Uuid::new_v4().to_string());
+        let made = on_runtime(&self.plugin, async move {
+            agent.fork_session(session, at, key).await
+        });
+        cx.spawn(async move |chat, cx| {
+            let Ok(made) = made.await else {
+                return;
+            };
+            let _ = chat.update(cx, |chat: &mut Self, cx| {
+                match made {
+                    Ok(copy) => chat.shell.show_session(Some(copy)),
+                    Err(error) => chat.error = Some(format!("No copy was made: {error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Sends what the user says to a question of the agent.
+    fn reply(&self, question: contract_agent::QuestionId, reply: contract_agent::Reply) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let (agent, shell) = (self.agent.clone(), self.shell.clone());
+        // It goes on when the user looks at another session.
+        drop(on_runtime(&self.plugin, async move {
+            let result = answer(&*agent, session, question, reply).await;
+            if let Err(error) = result {
+                shell.notify(format!("The answer was not taken: {error}"));
+            }
+        }));
+    }
+
     /// Puts a text at the end of what is in the input.
     fn append(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
@@ -619,12 +871,17 @@ impl Chat {
     fn came_back(&mut self, back: Returned, window: &mut Window, cx: &mut Context<Self>) {
         let is_mine = self.mine.remove(&back.key);
         match (back.reason, self.after.remove(&back.key)) {
-            (UnqueueReason::User, Some(After::Edit)) => self.append(&back.text, window, cx),
             (UnqueueReason::User, Some(After::Resend(busy))) => {
-                self.send_text(back.text, busy, window, cx);
+                self.send_text(back.text, back.images, busy, window, cx);
             }
-            // The turn stopped, and the user decides whether to send it again.
-            (UnqueueReason::TurnStopped, _) if is_mine => self.append(&back.text, window, cx),
+            // The message is the user's again, with its pictures. After a turn that
+            // stopped, the user decides whether to send it again.
+            (UnqueueReason::User, Some(After::Edit)) | (UnqueueReason::TurnStopped, _)
+                if is_mine || back.reason == UnqueueReason::User =>
+            {
+                self.append(&back.text, window, cx);
+                self.add_pictures(back.images, cx);
+            }
             _ => {}
         }
     }
@@ -664,17 +921,20 @@ impl Chat {
             (WhileBusy::Queue, false) | (WhileBusy::Steer, true) => WhenBusy::Queue,
             (WhileBusy::Steer, false) | (WhileBusy::Queue, true) => WhenBusy::Steer,
         };
-        self.send_text(text, wants, window, cx);
+        let images = self.pictures.get(&self.session).cloned();
+        self.send_text(text, images.unwrap_or_default(), wants, window, cx);
     }
 
     fn send_text(
         &mut self,
         text: String,
+        images: Vec<Image>,
         busy: WhenBusy,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if text.trim().is_empty() || self.is_sending {
+        // A picture alone is a message too.
+        if (text.trim().is_empty() && images.is_empty()) || self.is_sending {
             return;
         }
         let start = Start {
@@ -689,7 +949,7 @@ impl Chat {
         } else {
             start
         };
-        let new = Prompt::new(self.session.clone(), start, text, busy);
+        let new = Prompt::new(self.session.clone(), start, text, images, busy);
         let prompt = match self.prompt.take() {
             Some(old) if old.is_same(&new) => old,
             _ => new,
@@ -742,6 +1002,10 @@ impl Chat {
                 });
             } else if self.drafts.get(&from) == Some(&prompt.text) {
                 self.drafts.remove(&from);
+            }
+            // The pictures went with it. Others that came meanwhile stay.
+            if self.pictures.get(&from) == Some(&prompt.images) {
+                self.pictures.remove(&from);
             }
         } else {
             self.mine.remove(&prompt.key);
@@ -1008,7 +1272,7 @@ impl Chat {
             .ghost()
             .small();
         let menu = button.dropdown_menu(move |mut menu, _, _| {
-            for mode in [Mode::Ask, Mode::AcceptEdits, Mode::Full] {
+            for mode in [Mode::Ask, Mode::AcceptEdits, Mode::Full, Mode::Plan] {
                 let chat = chat.clone();
                 let item = PopupMenuItem::new(mode_label(mode)).checked(mode == current);
                 menu = menu.item(item.on_click(move |_, _, cx| {
@@ -1062,6 +1326,11 @@ impl Chat {
                 };
                 let text: String = readable(&waiting.text).chars().take(200).collect();
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let text = match waiting.images.len() {
+                    0 => text,
+                    1 => format!("{text} (1 picture)").trim().to_string(),
+                    n => format!("{text} ({n} pictures)").trim().to_string(),
+                };
                 let act = |after: fn(WhenBusy) -> Option<After>| {
                     let waiting = waiting.clone();
                     cx.listener(move |chat: &mut Self, _, _, _| {
@@ -1119,6 +1388,35 @@ fn mode_label(mode: Mode) -> &'static str {
         Mode::Full => "Full access",
         Mode::Plan => "Plan",
     }
+}
+
+/// A file or what the clipboard has, as a picture for a model. The agent finds its
+/// kind in its bytes.
+fn encoded(bytes: &[u8]) -> Image {
+    use base64::Engine as _;
+    Image {
+        media_type: String::new(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    }
+}
+
+/// The files that can be read. What is no picture is sorted out later, with a word
+/// for the user.
+fn pictures_in(paths: &[PathBuf]) -> Vec<Image> {
+    let read = |path: &PathBuf| std::fs::read(path).ok();
+    paths
+        .iter()
+        .filter_map(read)
+        .map(|bytes| encoded(&bytes))
+        .collect()
+}
+
+/// What a row shows after an answer about the files of its turn.
+enum Shown {
+    /// The files that a restore would change.
+    Files(Vec<String>),
+    /// The restore is done and can be taken back with this, or it was taken back.
+    Restored(Option<contract_workspace::SnapshotId>),
 }
 
 /// What the user has typed after an `@` at the end of the text. The `@` begins a
@@ -1197,6 +1495,15 @@ impl Render for Chat {
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
         // Before the input sees the keys: it moves the cursor with them.
+        // A picture in what the user pastes goes next to the text, not into it.
+        let weak = cx.weak_entity();
+        let on_paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
+            let taken = weak.update(cx, |chat, cx| chat.take_clipboard(item, cx));
+            taken.unwrap_or(false)
+        };
+        let dropped = cx.listener(|chat: &mut Self, paths: &ExternalPaths, _, cx| {
+            chat.add_pictures(pictures_in(paths.paths()), cx);
+        });
         let up = cx.listener(|chat: &mut Self, _: &MoveUp, window, cx| {
             if chat.recall(-1, window, cx) {
                 cx.stop_propagation();
@@ -1208,6 +1515,7 @@ impl Render for Chat {
             }
         });
         let composer = v_flex()
+            .on_drop(dropped)
             .p_3()
             .gap_2()
             .when(!is_new, |composer| {
@@ -1217,6 +1525,7 @@ impl Render for Chat {
             .children(self.directory(cx))
             .children(self.session.is_none().then(|| self.tree.clone()))
             .children(self.files_found(cx))
+            .children(self.picture_chips(cx))
             .child(
                 // The input passes Enter on after it told about it, and then it
                 // would also become a new line.
@@ -1224,7 +1533,11 @@ impl Render for Chat {
                     .capture_action(up)
                     .capture_action(down)
                     .on_action(|_: &Enter, _, _| {})
-                    .child(Textarea::new(&self.input).aria_label("Message")),
+                    .child(
+                        Textarea::new(&self.input)
+                            .aria_label("Message")
+                            .on_paste(on_paste),
+                    ),
             )
             .child(
                 h_flex()

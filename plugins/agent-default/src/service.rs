@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -6,21 +6,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contract_agent::{
     AgentDef, AgentError, AgentId, AgentInfo, AgentRegistry, AgentService, Answer, ApprovalId,
-    ApprovalRequest, Approvals, Effort, EventStream, Listing, MAX_INPUT_BYTES, MAX_NAMES, MAX_PAGE,
-    MAX_QUEUE, MAX_TITLE, Mode, ModelId, ModelInfo, Outcome, Prompted, ProviderId, ProviderInfo,
-    QueueKind, QueuedId, RegisterError, Remember, RenamedBy, RequestKey, Result, RuleId, RuleScope,
-    Secret, Seq, SessionCursor, SessionEvent, SessionId, SessionInfo, SessionListStream,
-    SessionOpts, SessionPage, StoredRule, TurnId, UnqueueReason, UserInput, WhenBusy,
+    ApprovalRequest, Approvals, Effort, EventStream, ForkPoint, Listing, MAX_HITS, MAX_INPUT_BYTES,
+    MAX_NAMES, MAX_PAGE, MAX_QUEUE, MAX_SEARCH_BYTES, MAX_TITLE, Mode, ModelId, ModelInfo, Outcome,
+    Prompted, ProviderId, ProviderInfo, Question, QuestionId, Questions, QueueKind, QueuedId,
+    RegisterError, Remember, RenamedBy, Reply, RequestKey, Result, RuleId, RuleScope, SearchCursor,
+    SearchHit, SearchPage, Secret, Seq, SessionCursor, SessionEvent, SessionId, SessionInfo,
+    SessionListStream, SessionOpts, SessionPage, Speaker, StoredRule, ToolCx, TurnId,
+    UnqueueReason, UserInput, WhenBusy,
 };
 use contract_llm::{Llm, LlmErrorKind};
-use contract_session::SessionStore;
+use contract_session::{Found, SessionStore};
 use contract_tools::{Policy, ToolRegistry};
 use mh_core::{CancellationToken, Context, async_trait};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::follow;
 use crate::rules::Rules;
-use crate::session::{ApprovalState, Running, Session, decode, from_home};
+use crate::session::{ApprovalState, QuestionState, Running, Session, decode, from_home};
 use crate::turn::{Turn, read_log};
 
 /// How many changes a slow `watch_sessions` can be behind before it starts again.
@@ -37,6 +39,8 @@ pub struct Service {
     pub changes: broadcast::Sender<SessionId>,
     /// What the user allowed for whole directories.
     pub rules: Arc<Rules>,
+    /// For summaries and titles. `None` uses the model of the session.
+    pub small_model: Option<ModelId>,
     default_cwd: Option<PathBuf>,
     state: Mutex<State>,
     /// One `create_session` at a time, so that two with the same key make one session.
@@ -73,6 +77,7 @@ impl Service {
         ctx: &Context,
         default_cwd: Option<PathBuf>,
         data_dir: PathBuf,
+        small_model: Option<ModelId>,
         gone: CancellationToken,
     ) -> anyhow::Result<Arc<Self>> {
         let store = ctx.require::<dyn SessionStore>()?;
@@ -97,6 +102,7 @@ impl Service {
             SessionEvent::INPUT_QUEUED,
             SessionEvent::INPUT_UNQUEUED,
             SessionEvent::APPROVAL_RESOLVED,
+            SessionEvent::QUESTION_ANSWERED,
             SessionEvent::TURN_ENDED,
         ];
         let mut events = store.read_kinds(&kinds).await?;
@@ -141,6 +147,7 @@ impl Service {
             gone,
             changes: broadcast::Sender::new(LIST_CAPACITY),
             rules: Arc::new(rules),
+            small_model,
             default_cwd,
             state: Mutex::new(state),
             creating: tokio::sync::Mutex::new(()),
@@ -179,7 +186,16 @@ impl Service {
     /// The model that the next turn of the session uses.
     pub fn model(&self, session: &Session) -> Option<ModelId> {
         let own = session.data().model.clone();
-        self.model_for(&session.agent, own)
+        let of_agent = || self.agent(&session.agent)?.def.model.clone();
+        // A task goes on with the model of the session that gave it, when neither the
+        // task nor its agent names one.
+        let above = || {
+            let parent = self.session(&session.parent.as_ref()?.session).ok()?;
+            self.model(&parent)
+        };
+        own.or_else(of_agent)
+            .or_else(above)
+            .or_else(|| self.llm.default_model())
     }
 
     /// The model of an agent definition, when the session names this one or none.
@@ -244,6 +260,35 @@ impl Service {
             allowed.extend(rules.of(&session.project));
             (mode, allowed.into())
         })
+    }
+
+    /// The input with the kind of each picture as its bytes show it. A picture that the
+    /// model of the session does not take is refused here, before anything is written:
+    /// a provider can fail for it, or answer with nothing and without a word.
+    async fn with_pictures(&self, session: &Session, mut input: UserInput) -> Result<UserInput> {
+        if input.images.is_empty() {
+            return Ok(input);
+        }
+        let model = self.model(session).ok_or(AgentError::NoModel)?;
+        let models = self.llm.models().await;
+        let taken = models.into_iter().find(|listed| listed.id == model);
+        let taken = taken.map(|listed| listed.images).unwrap_or_default();
+        if taken.is_empty() {
+            let why = format!("the model {model} does not take pictures");
+            return Err(AgentError::NoImages(why));
+        }
+        for image in &mut input.images {
+            let Some(kind) = image.kind() else {
+                let why = "a picture is not a PNG, JPEG, GIF or WebP file";
+                return Err(AgentError::NoImages(why.to_string()));
+            };
+            if !taken.iter().any(|listed| listed == kind) {
+                let why = format!("the model {model} does not take pictures of the kind {kind}");
+                return Err(AgentError::NoImages(why));
+            }
+            image.media_type = kind.to_string();
+        }
+        Ok(input)
     }
 
     /// A level that the list of the model does not have is refused here. A provider
@@ -412,6 +457,7 @@ impl Service {
             effort: opts.effort,
             mode: opts.mode,
             project,
+            forked_from: None,
         };
         let stored = self.store.append(&id, vec![created.to_new()]).await;
         let stored = stored.map_err(internal)?;
@@ -419,6 +465,128 @@ impl Service {
         let made = Session::new(id.clone(), at, created);
         let (key, session) = made.expect("the event is `SessionCreated`");
         session.data().last_seq = stored[0].seq;
+        {
+            let mut state = self.state();
+            state.keys.insert(key, id.clone());
+            state.sessions.insert(id.clone(), Arc::new(session));
+        }
+        self.changed(&id);
+        Ok(id)
+    }
+
+    /// Makes a session with a copy of the events of `source` up to `at`.
+    async fn fork(
+        self: Arc<Self>,
+        source: Arc<Session>,
+        at: Seq,
+        key: RequestKey,
+    ) -> Result<SessionId> {
+        let _creating = self.creating.lock().await;
+        let point = ForkPoint {
+            session: source.id.clone(),
+            seq: at,
+        };
+        // Not in the `if`: the lock of the state would be held in its block.
+        let known = self.state().keys.get(&key).cloned();
+        if let Some(id) = known {
+            let same = self.session(&id)?.forked_from.as_ref() == Some(&point);
+            return if same {
+                Ok(id)
+            } else {
+                Err(AgentError::KeyConflict)
+            };
+        }
+        // A task belongs to the turn that gave it. It has no life of its own.
+        if source.parent.is_some() {
+            return Err(AgentError::SessionClosed);
+        }
+        // What is in the log does not change, so nothing has to be locked for this.
+        let mut events = read_log(&*self.store, &source.id, 0).await?;
+        events.retain(|(seq, _)| *seq <= at);
+        let ends_a_turn = matches!(
+            events.last(),
+            Some((seq, SessionEvent::TurnEnded { .. })) if *seq == at
+        );
+        if !ends_a_turn {
+            let why = "a session can be copied only at the end of a turn";
+            return Err(AgentError::InvalidFork(why.to_string()));
+        }
+        let mut events = events.into_iter();
+        let Some((
+            _,
+            SessionEvent::SessionCreated {
+                key: _,
+                parent: _,
+                forked_from: _,
+                agent,
+                model,
+                cwd,
+                cwd_is_default,
+                effort,
+                mode,
+                project,
+            },
+        )) = events.next()
+        else {
+            return Err(internal("the log does not begin with the session"));
+        };
+        if self.agent(&agent).is_none() {
+            return Err(AgentError::AgentUnavailable(agent));
+        }
+        // The copy starts like the first session started. The events that changed
+        // its model or its mode later are copied too, and do the same again.
+        let created = SessionEvent::SessionCreated {
+            key,
+            agent,
+            model,
+            parent: None,
+            cwd,
+            cwd_is_default,
+            effort,
+            mode,
+            project,
+            forked_from: Some(point),
+        };
+        let mut copies = vec![created.clone()];
+        // The events get new numbers. A summary names the number of an event.
+        let mut numbers: HashMap<Seq, Seq> = HashMap::new();
+        for (seq, event) in events {
+            let copy = match event {
+                // An input that waited is not copied, and neither is the word that
+                // an input came from the queue. The copy is not archived.
+                SessionEvent::InputQueued { .. }
+                | SessionEvent::InputUnqueued { .. }
+                | SessionEvent::SessionArchived { .. } => continue,
+                SessionEvent::UserMessage { input, .. } => SessionEvent::UserMessage {
+                    input,
+                    queued: None,
+                },
+                SessionEvent::Compacted { summary, covers } => match numbers.get(&covers) {
+                    Some(covers) => SessionEvent::Compacted {
+                        summary,
+                        covers: *covers,
+                    },
+                    None => continue,
+                },
+                other => other,
+            };
+            copies.push(copy);
+            numbers.insert(seq, copies.len() as Seq);
+        }
+        let id = SessionId::random();
+        let new: Vec<_> = copies.iter().map(SessionEvent::to_new).collect();
+        let stored = self.store.append(&id, new).await.map_err(internal)?;
+        let made = Session::new(id.clone(), stored[0].at, created);
+        let (key, session) = made.expect("the event is `SessionCreated`");
+        {
+            let mut data = session.data();
+            for (stored, event) in stored.iter().zip(&copies).skip(1) {
+                data.apply(stored.seq, stored.at, event);
+            }
+            if let Some(last) = stored.last() {
+                (data.last_seq, data.updated_at) = (last.seq, last.at);
+            }
+        }
         {
             let mut state = self.state();
             state.keys.insert(key, id.clone());
@@ -836,6 +1004,76 @@ impl Service {
     }
 }
 
+impl Service {
+    /// The user asks for a summary in the place of the history.
+    async fn compact_now(self: Arc<Self>, session: Arc<Session>) -> Result<()> {
+        // No turn can start while the summary is written: it would not be in it.
+        let _log = session.log.lock().await;
+        if session.data().running.is_some() {
+            return Err(AgentError::SessionBusy);
+        }
+        let model = self.model(&session).ok_or(AgentError::NoModel)?;
+        if let Some(compacted) = self.summary(&session, &model).await? {
+            self.append(&session, &[compacted]).await?;
+            session.data().context = 0;
+        }
+        Ok(())
+    }
+
+    /// Takes the reply of the user to a question.
+    async fn reply_to(
+        self: Arc<Self>,
+        session: Arc<Session>,
+        question: QuestionId,
+        reply: Reply,
+    ) -> Result<()> {
+        let _log = session.log.lock().await;
+        match session.data().questions.get(&question) {
+            None => return Err(not_found("question")),
+            Some(QuestionState::Answered(before)) if *before == reply => return Ok(()),
+            Some(QuestionState::Answered(before)) => {
+                return Err(AgentError::AlreadyAnswered(before.clone()));
+            }
+            Some(QuestionState::Waiting { ask, .. }) => {
+                ask.check(&reply).map_err(AgentError::InvalidAnswer)?;
+                if matches!(&reply, Reply::Text(text) if text.len() > MAX_INPUT_BYTES) {
+                    return Err(AgentError::TooLarge);
+                }
+            }
+        }
+        // This also wakes up the tool that asked.
+        let answered = SessionEvent::QuestionAnswered { question, reply };
+        self.append(&session, &[answered]).await?;
+        Ok(())
+    }
+
+    async fn ask_user(
+        self: Arc<Self>,
+        session: SessionId,
+        turn: TurnId,
+        ask: Question,
+    ) -> Result<oneshot::Receiver<Reply>> {
+        let session = self.session(&session)?;
+        let _log = session.log.lock().await;
+        // The end of the turn needs the same lock, so no question can follow it.
+        if session.token_of(&turn).is_none() {
+            return Err(not_found("running turn"));
+        }
+        let question = QuestionId::random();
+        let asked = SessionEvent::QuestionAsked {
+            question: question.clone(),
+            turn,
+            ask: ask.clone(),
+        };
+        self.append(&session, &[asked]).await?;
+        let (send, reply) = oneshot::channel();
+        let waiting = QuestionState::Waiting { reply: send, ask };
+        session.data().questions.insert(question, waiting);
+        self.changed(&session.id);
+        Ok(reply)
+    }
+}
+
 fn invalid(path: &Path, why: impl std::fmt::Display) -> AgentError {
     AgentError::InvalidCwd(format!("{}: {why}", path.display()))
 }
@@ -938,10 +1176,11 @@ impl AgentService for Handle {
         key: RequestKey,
         busy: WhenBusy,
     ) -> Result<Prompted> {
-        if input.text.len() > MAX_INPUT_BYTES {
+        if input.size() > MAX_INPUT_BYTES {
             return Err(AgentError::TooLarge);
         }
         let session = self.find(&session).await?;
+        let input = self.0.with_pictures(&session, input).await?;
         self.detached(self.0.clone().start(session, input, key, busy))
             .await
     }
@@ -965,6 +1204,43 @@ impl AgentService for Handle {
 
     async fn delete_session(&self, session: SessionId) -> Result<()> {
         self.detached(self.0.clone().delete(session)).await
+    }
+
+    async fn search(
+        &self,
+        text: String,
+        after: Option<SearchCursor>,
+        limit: u32,
+    ) -> Result<SearchPage> {
+        if text.len() > MAX_SEARCH_BYTES {
+            return Err(AgentError::TooLarge);
+        }
+        let limit = limit.clamp(1, MAX_HITS);
+        // One more than asked for says whether there is a next page.
+        let before = after.map(|cursor| cursor.0);
+        let found = self.store.search(&text, before, limit + 1).await;
+        let mut found = found.map_err(internal)?;
+        let more = found.len() > limit as usize;
+        found.truncate(limit as usize);
+        let next = found.last().filter(|_| more);
+        let next = next.map(|last| SearchCursor(last.place));
+        // A log that the agent could not read is no session of it.
+        let known: HashSet<SessionId> = self.sessions().iter().map(|s| s.id.clone()).collect();
+        let hit = |found: Found| SearchHit {
+            by: match found.kind.as_str() {
+                SessionEvent::USER_MESSAGE => Speaker::User,
+                _ => Speaker::Model,
+            },
+            session: found.session,
+            seq: found.seq,
+            at: found.at,
+            snippet: found.snippet,
+        };
+        let hits = found.into_iter().filter(|f| known.contains(&f.session));
+        Ok(SearchPage {
+            hits: hits.map(hit).collect(),
+            next,
+        })
     }
 
     async fn list_rules(&self, dir: Option<PathBuf>) -> Result<Vec<StoredRule>> {
@@ -1014,6 +1290,27 @@ impl AgentService for Handle {
     ) -> Result<()> {
         let session = self.find(&session).await?;
         self.detached(self.0.clone().answer(session, approval, answer))
+            .await
+    }
+
+    async fn compact(&self, session: SessionId) -> Result<()> {
+        let session = self.find(&session).await?;
+        self.detached(self.0.clone().compact_now(session)).await
+    }
+
+    async fn fork_session(
+        &self,
+        session: SessionId,
+        at: Seq,
+        key: RequestKey,
+    ) -> Result<SessionId> {
+        let session = self.find(&session).await?;
+        self.detached(self.0.clone().fork(session, at, key)).await
+    }
+
+    async fn answer(&self, session: SessionId, question: QuestionId, reply: Reply) -> Result<()> {
+        let session = self.find(&session).await?;
+        self.detached(self.0.clone().reply_to(session, question, reply))
             .await
     }
 
@@ -1082,6 +1379,17 @@ impl Service {
                 self.changed(&session.id);
             }
         }
+    }
+}
+
+#[async_trait]
+impl Questions for Handle {
+    async fn ask(&self, cx: &ToolCx, question: Question) -> Result<Reply> {
+        let (session, turn) = (cx.session.clone(), cx.turn.clone());
+        let asked = self.0.clone().ask_user(session, turn, question);
+        let reply = self.detached(asked).await?;
+        let ended = |_| internal("the turn ended before there was a reply");
+        reply.await.map_err(ended)
     }
 }
 

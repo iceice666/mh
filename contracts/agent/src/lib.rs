@@ -10,12 +10,13 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 pub use contract_auth::{AuthKind, ProviderId};
 pub use contract_llm::{
-    Effort, KeySource, Message, ModelId, ModelInfo, ProviderInfo, Secret, Usage,
+    Effort, Image, KeySource, Message, ModelId, ModelInfo, ProviderInfo, Secret, Usage,
 };
 pub use contract_session::{
-    AgentId, ApprovalId, QueuedId, RequestKey, Seq, SessionId, Timestamp, ToolCallId, TurnId,
+    AgentId, ApprovalId, QuestionId, QueuedId, RequestKey, Seq, SessionId, Timestamp, ToolCallId,
+    TurnId,
 };
-pub use contract_tools::{Mode, Rule, ToolCall, ToolFilter};
+pub use contract_tools::{Mode, Rule, ToolCall, ToolCx, ToolFilter};
 use futures_util::stream::BoxStream;
 use mh_core::{Context, Event, Interception, Notification};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,12 @@ pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most sessions on one page of `list_sessions`.
 pub const MAX_PAGE: u32 = 200;
+
+/// The most hits on one page of `search`.
+pub const MAX_HITS: u32 = 50;
+
+/// The longest text of a `search`, in bytes.
+pub const MAX_SEARCH_BYTES: usize = 1024;
 
 /// The most names in a [`Listing`].
 pub const MAX_NAMES: usize = 2000;
@@ -102,6 +109,13 @@ pub struct ParentTurn {
     pub turn: TurnId,
 }
 
+/// Where a session was copied from: all events of that session up to this one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkPoint {
+    pub session: SessionId,
+    pub seq: Seq,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: SessionId,
@@ -155,6 +169,8 @@ pub enum SessionState {
     Idle,
     Running,
     WaitingApproval,
+    /// The agent asked the user something, see [`Questions`].
+    WaitingAnswer,
 }
 
 /// Where the next page of `list_sessions` starts.
@@ -171,6 +187,37 @@ pub struct SessionPage {
     pub next: Option<SessionCursor>,
 }
 
+/// Who wrote a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speaker {
+    User,
+    Model,
+}
+
+/// A message that `search` found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub session: SessionId,
+    /// The `UserMessage` or the `AssistantMessage` with the words.
+    pub seq: Seq,
+    pub at: Timestamp,
+    pub by: Speaker,
+    /// One line of the message, around the first of the words.
+    pub snippet: String,
+}
+
+/// Where the next page of `search` starts. Only the agent that gave it can read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchCursor(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    /// `None` on the last page.
+    pub next: Option<SearchCursor>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
     pub id: AgentId,
@@ -181,6 +228,25 @@ pub struct AgentInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInput {
     pub text: String,
+    /// Pictures for the model. They count for [`MAX_INPUT_BYTES`] like the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
+}
+
+impl UserInput {
+    /// An input with a text and nothing else.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// The bytes that count for the limit of an input.
+    pub fn size(&self) -> usize {
+        let images = self.images.iter().map(|image| image.data.len());
+        self.text.len() + images.sum::<usize>()
+    }
 }
 
 /// What `prompt` does when the session runs a turn. Without a running turn, all three
@@ -392,6 +458,9 @@ pub enum AgentError {
     NoDirectory,
     #[error("the approval request was already answered")]
     AlreadyResolved(Answer),
+    /// The question has another answer already.
+    #[error("the question was already answered")]
+    AlreadyAnswered(Reply),
     #[error("{MAX_QUEUE} inputs already wait for this session")]
     QueueFull,
     /// The input waited, and went back to the user before a turn took it.
@@ -399,6 +468,12 @@ pub enum AgentError {
     Unqueued,
     #[error("the model has no reasoning effort `{0}`")]
     InvalidEffort(Effort),
+    /// The session cannot be copied at this place, and why.
+    #[error("{0}")]
+    InvalidFork(String),
+    /// The model of the session does not take a picture of the input, and why.
+    #[error("{0}")]
+    NoImages(String),
     #[error("the answer cannot be used: {0}")]
     InvalidAnswer(String),
     #[error("the title cannot be used: {0}")]
@@ -496,6 +571,35 @@ pub trait AgentService: Send + Sync {
     async fn respond(&self, session: SessionId, approval: ApprovalId, answer: Answer)
     -> Result<()>;
 
+    /// Makes a new session with a copy of the events of `session` up to `at`, which
+    /// has to be the end of a turn. The two sessions have nothing to do with each
+    /// other after that. No file is touched. `key` works like the one of
+    /// [`create_session`](Self::create_session).
+    async fn fork_session(&self, session: SessionId, at: Seq, key: RequestKey)
+    -> Result<SessionId>;
+
+    /// The messages of the user and of the model that have every word of `text`, in
+    /// all sessions, the newest first. Archived sessions are searched too, deleted ones
+    /// are not. A word is found anywhere in a message, also inside a longer word, and
+    /// upper and lower case are the same. `limit` is at most [`MAX_HITS`]. A text
+    /// without a word finds nothing, and one over [`MAX_SEARCH_BYTES`] is
+    /// [`AgentError::TooLarge`].
+    async fn search(
+        &self,
+        text: String,
+        after: Option<SearchCursor>,
+        limit: u32,
+    ) -> Result<SearchPage>;
+
+    /// Puts a summary in the place of the history so far, for the model. The user
+    /// still sees everything. [`AgentError::SessionBusy`] while a turn runs: then the
+    /// agent does it by itself when the context of the model gets full.
+    async fn compact(&self, session: SessionId) -> Result<()>;
+
+    /// Answers a question of the agent. The same reply again is fine, another one is
+    /// [`AgentError::AlreadyAnswered`].
+    async fn answer(&self, session: SessionId, question: QuestionId, reply: Reply) -> Result<()>;
+
     /// The events after `after`, then the new ones. `None` starts at the beginning.
     async fn subscribe(&self, session: SessionId, after: Option<Seq>) -> Result<EventStream>;
 }
@@ -540,6 +644,83 @@ pub struct ApprovalRequest {
     pub offers: Vec<Rule>,
 }
 
+/// Something that the agent wants to know from the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub text: String,
+    /// What the user can choose from. Without any, the user can only write.
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    /// The user can choose more than one option.
+    #[serde(default)]
+    pub multiple: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    /// What this choice means, in more words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// What the user says to a [`Question`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    /// The places of the chosen options in [`Question::options`], counted from 0.
+    Options(Vec<usize>),
+    Text(String),
+    /// The user leaves the decision to the agent.
+    Skipped,
+}
+
+impl Question {
+    /// Why `reply` is no answer to this question.
+    pub fn check(&self, reply: &Reply) -> Result<(), String> {
+        match reply {
+            Reply::Skipped | Reply::Text(_) => Ok(()),
+            Reply::Options(chosen) => {
+                let mut places = chosen.clone();
+                places.sort_unstable();
+                places.dedup();
+                if places.len() != chosen.len() || chosen.is_empty() {
+                    Err("choose each option one time, and one of them at least".to_string())
+                } else if places.iter().any(|place| *place >= self.options.len()) {
+                    Err("the question has no such option".to_string())
+                } else if places.len() > 1 && !self.multiple {
+                    Err("the question takes one option".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// The reply in words, for the model.
+    pub fn said(&self, reply: &Reply) -> String {
+        match reply {
+            Reply::Text(text) => text.clone(),
+            Reply::Skipped => "The user gave no answer: decide by yourself.".to_string(),
+            Reply::Options(chosen) => {
+                let label = |place: &usize| self.options.get(*place).map(|o| o.label.as_str());
+                let labels: Vec<&str> = chosen.iter().filter_map(label).collect();
+                labels.join("\n")
+            }
+        }
+    }
+}
+
+/// Provided by `agent-default`, like [`Approvals`].
+#[async_trait]
+pub trait Questions: Send + Sync {
+    /// Writes the question to the log and waits for the reply of the user.
+    ///
+    /// Returns an error when the turn has ended or ends before there is a reply. The
+    /// log gets [`Reply::Skipped`] for the question then.
+    async fn ask(&self, cx: &ToolCx, question: Question) -> Result<Reply>;
+}
+
 #[async_trait]
 pub trait Approvals: Send + Sync {
     /// Writes the request to the log and waits for the answer of the user.
@@ -573,6 +754,12 @@ pub struct ContextBuild {
     pub session: SessionId,
     pub agent: AgentId,
     pub turn: TurnId,
+    /// The working directory of the session.
+    #[serde(default)]
+    pub cwd: PathBuf,
+    /// The mode of the session at this moment.
+    #[serde(default)]
+    pub mode: Mode,
     pub messages: Vec<Message>,
 }
 

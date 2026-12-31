@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use contract_agent::{
-    AgentError, AgentId, AgentService, Answer, ApprovalId, Effort, Mode, ModelId, Prompted,
-    RequestKey, SessionId, SessionOpts, UserInput, WhenBusy,
+    AgentError, AgentId, AgentService, Answer, ApprovalId, Effort, Image, Mode, ModelId, Prompted,
+    QuestionId, Reply, RequestKey, SessionId, SessionOpts, UserInput, WhenBusy,
 };
 use contract_workspace::{WorkspaceError, WorkspaceService};
 use uuid::Uuid;
@@ -20,6 +20,8 @@ pub struct Prompt {
     /// What a new session starts with.
     pub start: Start,
     pub text: String,
+    /// Pictures that go with the text.
+    pub images: Vec<Image>,
     /// What happens when the session runs a turn.
     pub busy: WhenBusy,
     session_key: RequestKey,
@@ -46,11 +48,18 @@ fn new_key() -> RequestKey {
 }
 
 impl Prompt {
-    pub fn new(session: Option<SessionId>, start: Start, text: String, busy: WhenBusy) -> Self {
+    pub fn new(
+        session: Option<SessionId>,
+        start: Start,
+        text: String,
+        images: Vec<Image>,
+        busy: WhenBusy,
+    ) -> Self {
         Self {
             session,
             start,
             text,
+            images,
             busy,
             session_key: new_key(),
             tree_key: new_key(),
@@ -60,7 +69,7 @@ impl Prompt {
 
     pub fn is_same(&self, other: &Self) -> bool {
         let what = |p: &Self| (p.session.clone(), p.start.clone(), p.busy);
-        what(self) == what(other) && self.text == other.text
+        what(self) == what(other) && self.text == other.text && self.images == other.images
     }
 
     /// Returns the session, and what became of the prompt. The session can be there also
@@ -98,9 +107,28 @@ impl Prompt {
                 }
             }
         };
-        let input = UserInput { text: self.text };
+        let input = UserInput {
+            text: self.text,
+            images: self.images,
+        };
         let sent = agent.prompt(session.clone(), input, self.key, self.busy);
         (Some(session), sent.await)
+    }
+}
+
+/// Answers a question of the agent, with the same patience as [`respond`].
+pub async fn answer(
+    agent: &dyn AgentService,
+    session: SessionId,
+    question: QuestionId,
+    reply: Reply,
+) -> Result<(), AgentError> {
+    loop {
+        let sent = agent.answer(session.clone(), question.clone(), reply.clone());
+        match sent.await {
+            Err(AgentError::Transport(_)) => tokio::time::sleep(RETRY).await,
+            result => return result,
+        }
     }
 }
 
