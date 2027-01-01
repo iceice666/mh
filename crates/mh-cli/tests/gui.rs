@@ -984,11 +984,11 @@ fn the_selectors_apply_concrete_defaults() {
     let ultra = test.screen.center("Set effort to ultra");
     let persistent = test.screen.center("Set effort to persistent");
     assert_eq!((medium.0, max.0), (high.0, high.0));
-    assert!(medium.1 < high.1 && high.1 < max.1);
+    assert!(max.1 < high.1 && high.1 < medium.1);
     assert!(low.0 < medium.0 && xhigh.0 > high.0 && ultra.0 > max.0);
-    assert!(persistent.0 == ultra.0 && persistent.1 > ultra.1);
+    assert!(persistent.0 == ultra.0 && persistent.1 < ultra.1);
     // Releasing outside the gate does not change the session.
-    test.screen.drag(high, (high.0, medium.1 - 65.));
+    test.screen.drag(high, (high.0, persistent.1 - 65.));
     assert!(test.screen.has("Effort medium"));
     // Passing through High in a drag changes the session only on release.
     test.screen.drag(medium, max);
@@ -1002,10 +1002,21 @@ fn the_selectors_apply_concrete_defaults() {
     assert_eq!(changes, 1);
     assert!(!test.screen.can_click("Set effort to high"));
     test.screen.click("Effort max");
-    test.screen.press("up right escape");
+    test.screen.press("down right escape");
     assert!(test.screen.can_click("Effort max"));
     test.screen.click("Effort max");
-    test.screen.press("up right enter");
+    test.screen.press("down right enter");
+    test.screen.shows("Effort xhigh");
+    test.screen.click("Effort xhigh");
+    test.screen.press("end up enter");
+    test.screen.shows("Effort high");
+    // Release in the gap, just short of XHigh. Its magnet should catch the
+    // handle even though the pointer never reached the button itself.
+    test.screen.click("Effort high");
+    let high = test.screen.center("Set effort to high");
+    let xhigh = test.screen.center("Set effort to xhigh");
+    test.screen
+        .drag(high, (high.0 + (xhigh.0 - high.0) * 0.54, high.1));
     test.screen.shows("Effort xhigh");
     test.screen.click("Effort xhigh");
     test.screen.click("Set effort to persistent");
