@@ -364,6 +364,12 @@ default_model = "<provider>/<model>"
 - 沒有 systemd 的 Linux 不支援，用 `mh --profile server`。
 - 啟動時的錯誤寫在 state 目錄的 `daemon.log`，其餘的 log 跟平常一樣在 `mh.log`。
 
+### 手機遙控（計畫）
+
+[手機遙控](remote-control.md#連線與授權)在 daemon 的 profile 額外啟用 `remote-web`，預設關閉。沿用 `mh daemon start` 和 `mh --profile remote`，不必把 `[plugin.rpc-server]` 的 `bind` 改成對外位址。手機選專案時明確指定 daemon 上的工作目錄。
+
+規劃中的 `[plugin.remote-web]` 需要設定監聽位址、HTTPS 入口和允許的專案根目錄。裝置在電腦上配對與撤銷，不共用 `rpc-server` 的 token。`mh remote enable`、`pair`、`status`、`devices`、`revoke <device>` 是命令草案，尚未實作，不是目前能用的設定或指令。
+
 ## macOS 的 app
 
 `just app` 建好 `target/mh.app` 並打開它，`just bundle` 只建不開。兩個都是在 dev shell 裡執行 `packaging/macos/bundle.sh`：release build、`Info.plist`、圖示、簽章。

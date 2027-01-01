@@ -26,6 +26,7 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 | [agent.md](agent.md) | `AgentService`、session 事件、agent loop、tool、tool 核准 |
 | [llm-auth.md](llm-auth.md) | LLM provider、Sign in with ChatGPT、在 server 上登入 |
 | [remote.md](remote.md) | `rpc-server`、`rpc-client`、訊息格式、連線狀態、失敗語意 |
+| [remote-control.md](remote-control.md) | 手機遙控計畫：透過 VPN 接手 daemon 上的任務、開新 session；RC1 到 RC6 的驗收條件 |
 | [ui.md](ui.md) | Slot、貢獻、執行緒、gpui；步驟 6 到 8 的版面、設定、通知和 UI 插件 |
 | [workspace.md](workspace.md) | 步驟 7：`WorkspaceService`、快照、worktree、`TerminalService` |
 | [mockups/](mockups/) | 視窗的 mockup：HTML 和截圖 |
@@ -48,7 +49,7 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 
 - Rust 插件的動態載入和熱重載。
 - WASM 插件。
-- TUI、Web、Discord 這些其他前端。
+- TUI、Web、Discord 這些其他前端。之後另排了[手機版 Web](remote-control.md)。
 - 任意 Service 的遠端代理；遠端只開 agent、登入、agent 端插件的 UI 貢獻這三條。步驟 7 再開檔案和終端機兩條。
 - 遠端的檔案瀏覽和終端機。排在步驟 7。
 - 產生 RPC stub 和 JS binding 的 proc macro。RPC 的排在步驟 7。
