@@ -5,7 +5,7 @@
 
 mod event;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 pub use contract_auth::{AuthKind, ProviderId};
@@ -223,6 +223,46 @@ pub struct AgentInfo {
     pub id: AgentId,
     pub description: String,
     pub model: Option<ModelId>,
+}
+
+/// A role that the user wrote in a file on the machine of the agent: `agents/<id>.md` in
+/// the config directory, or `.mh/agents/<id>.md` in a repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleInfo {
+    pub id: AgentId,
+    pub description: String,
+    /// `None` uses the model of the session that gives the task.
+    #[serde(default)]
+    pub model: Option<ModelId>,
+    /// `None` is every tool. `Some([])` is no tool.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// The body of the file.
+    pub prompt: String,
+}
+
+/// A role file that cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleProblem {
+    /// The name of the file, without the directory.
+    pub file: String,
+    pub problem: String,
+}
+
+/// One tool, as a role can name it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleTool {
+    pub name: String,
+    pub description: String,
+}
+
+/// What the settings page of the roles needs to know: the roles of the config
+/// directory, the files that cannot be used, and the tools of the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Roles {
+    pub roles: Vec<RoleInfo>,
+    pub problems: Vec<RoleProblem>,
+    pub tools: Vec<RoleTool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +514,9 @@ pub enum AgentError {
     TooLarge,
     #[error("there is no model: name one in the session, the agent definition or the settings")]
     NoModel,
+    /// A role cannot be saved, and why.
+    #[error("the role cannot be used: {0}")]
+    InvalidRole(String),
     #[error("the working directory cannot be used: {0}")]
     InvalidCwd(String),
     #[error("choose a working directory: this agent has no default")]
@@ -523,6 +566,8 @@ pub type Result<T, E = AgentError> = std::result::Result<T, E>;
 /// A request that has begun is finished also when its future is dropped.
 #[async_trait]
 pub trait AgentService: Send + Sync {
+    /// The agents that a plugin registered and the roles of the config directory. A
+    /// role of a project is not in it: that one depends on the directory of the session.
     /// For an agent without its own model, reports the server's default model.
     async fn list_agents(&self) -> Result<Vec<AgentInfo>>;
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;
@@ -583,6 +628,18 @@ pub trait AgentService: Send + Sync {
     async fn list_rules(&self, dir: Option<PathBuf>) -> Result<Vec<StoredRule>>;
 
     async fn remove_rule(&self, rule: RuleId) -> Result<()>;
+
+    /// The roles in `agents/` of the config directory, the files that cannot be used,
+    /// and the tools that a role can name. The roles of a project are not in it.
+    async fn list_roles(&self) -> Result<Roles>;
+
+    /// Writes the role to `agents/<id>.md` in the config directory, or replaces it. The
+    /// id of an agent that a plugin registered is [`AgentError::InvalidRole`].
+    async fn save_role(&self, role: RoleInfo) -> Result<()>;
+
+    /// Removes `agents/<id>.md` from the config directory. A file that is not there is
+    /// no error.
+    async fn delete_role(&self, id: AgentId) -> Result<()>;
 
     async fn list_providers(&self) -> Result<Vec<ProviderInfo>>;
 
@@ -653,7 +710,15 @@ pub trait AgentRegistry: Send + Sync {
     /// The definition is removed when the scope of `ctx` ends. The running turns of its
     /// sessions are cancelled then.
     fn register(&self, ctx: &Context, def: AgentDef) -> Result<(), RegisterError>;
+    /// The agents that a plugin registered and the roles of the config directory.
     fn list(&self) -> Vec<AgentInfo>;
+    /// The definition that a session in `cwd` uses for `id`: a plugin's first, then
+    /// `.mh/agents/<id>.md` in the repository of `cwd`, then `agents/<id>.md` in the
+    /// config directory.
+    fn resolve(&self, id: &AgentId, cwd: &Path) -> Option<AgentDef>;
+    /// Every definition that a session in `cwd` can give a task to, sorted by id. A role
+    /// of the project takes the place of the one of the config directory.
+    fn list_at(&self, cwd: &Path) -> Vec<AgentDef>;
 }
 
 /// A call that waits for the user.

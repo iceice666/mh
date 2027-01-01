@@ -317,7 +317,7 @@ pub async fn app_with(
         Arc::new(tools_core::ToolsCore::new(paths.data.clone())),
         Arc::new(tool_fs::ToolFs::new(own.into())),
         Arc::new(
-            agent_default::AgentDefault::new(work, paths.data.clone())
+            agent_default::AgentDefault::new(work, paths.config.clone(), paths.data.clone())
                 .with_small_model(small.map(|model| model.parse().unwrap())),
         ),
         probe,

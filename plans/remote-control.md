@@ -44,7 +44,7 @@
 
 ### 新任務
 
-先選電腦上的專案，再選 Agent、模型與模式，輸入第一則訊息。Agent 和模型可用預設值，模式只提供 Ask、Plan。列出最近使用、預先設定的專案，也可以在允許的根目錄內挑資料夾，不做通用檔案瀏覽器。
+先選電腦上的專案，再選模型與模式，輸入第一則訊息。新的 session 一律用 `default`，沒有 Agent 的選單；模型可用預設值，模式只提供 Ask、Plan。列出最近使用、預先設定的專案，也可以在允許的根目錄內挑資料夾，不做通用檔案瀏覽器。
 
 Daemon 沒有預設工作目錄。畫面在送出前列出實際路徑；後端確認專案和目錄仍然可用，明確把電腦端的 `cwd` 傳給 `create_session`。建立成功後才送第一則 `prompt`，桌面和手機都從同一份 session 清單看到它。
 
@@ -59,14 +59,14 @@ Daemon 沒有預設工作目錄。畫面在送出前列出實際路徑；後端�
 | `GET /events` | SSE：`watch_sessions` 的初始清單和之後的變更 |
 | `GET /sessions/{id}/events` | SSE：`subscribe(session, after)` 重播對話、補上等待中的請求、接收即時輸出 |
 | `GET /projects` | 設定的專案和最近使用的目錄；選子目錄時在核准範圍內用 `list_directories` |
-| `GET /agents`、`GET /models` | `list_agents`、`list_models` |
+| `GET /models` | `list_models` |
 | `POST /sessions` | `create_session`，帶 `SessionOpts` 和 `RequestKey` |
 | `POST /sessions/{id}/prompt` | `prompt`，帶 `RequestKey` 和 `WhenBusy`；回傳 `TurnId` 或 `QueuedId` |
 | `POST /sessions/{id}/respond` | `respond`，帶 `ApprovalId`，允許時 `remember` 必須是 `None` |
 | `POST /sessions/{id}/answer` | `answer`，帶 `QuestionId` 和 `Reply` |
 | `POST /sessions/{id}/cancel` | 先核對 `TurnId` 屬於這個 session，再 `cancel(turn)` |
 
-實作限制：`/projects?path=…` 只列出範圍內目錄，建立時必須傳入畫面上的真實路徑。`/agents` 和 `/models` 回傳 ID 列表。排除 `creative` 及其 session；既有 Full 模式不接受手機 prompt。建立只收 `{key,cwd,agent,model,mode}`，訊息只收 `{key,text,busy}`，兩個 key 是不同 UUID。核准只收 `{approval,allow,note?}`，由 server 組成一次性答覆。問答用 `{question,reply}`，停止用 `{turn}`。衝突時 409 帶回已知答案，手機不覆寫。草稿和待確認的操作暫存於分頁的 `sessionStorage`，不自動重送。關閉分頁前先核對結果。
+實作限制：`/projects?path=…` 只列出範圍內目錄，建立時必須傳入畫面上的真實路徑。`/models` 回傳 ID 列表。排除 `creative` 及其 session；既有 Full 模式不接受手機 prompt。建立只收 `{key,cwd,model,mode}`：沒有 `agent` 時用 `default`，送了 `creative` 一律拒絕（舊的 client 帶 `agent` 也接受）。訊息只收 `{key,text,busy}`，兩個 key 是不同 UUID。核准只收 `{approval,allow,note?}`，由 server 組成一次性答覆。問答用 `{question,reply}`，停止用 `{turn}`。衝突時 409 帶回已知答案，手機不覆寫。草稿和待確認的操作暫存於分頁的 `sessionStorage`，不自動重送。關閉分頁前先核對結果。
 
 清單 SSE 的第一個 `snapshot` 含完整可見清單，再以 `session` 或 `removed` 更新。對話 SSE 以 `?after=<seq>` 續接，`ready` 取代尚未完成的回覆；`reset` 清空後重播。既有的待處理卡保留到對應的答覆或結束事件為止，沒有歷史就從 0 重建。兩種串流都有心跳，送出事件前重驗裝置，對話還會重驗專案與 cwd。
 
@@ -101,7 +101,7 @@ VPN 解決「連不連得到」，不等於這支手機有權讀對話或下指�
 | --- | --- | --- |
 | RC1 看得到 | 插件、靜態網頁、HTTPS、基本配對與撤銷、清單、歷史、即時串流和重連 | 桌面開始任務，手機透過 VPN 看同一份進度。鎖屏、切網後能補回事件；未配對或已撤銷的裝置不能讀取 |
 | RC2 能接手 | Inbox、核准、回答、送訊息、插話、排隊、停止、草稿與競爭處理 | 關掉桌面視窗，只靠手機把等待中的任務做完。兩端同時回答只有一份結果；停止舊 turn 不影響新 turn |
-| RC3 能發起 | 專案與目錄選擇、Agent、模型、Ask／Plan、新 session 和首則訊息 | 只開 daemon，手機開新任務，桌面稍後能接手。模擬兩次請求各自遺失回應，不多開 session、不重複送訊息；拒絕範圍外目錄 |
+| RC3 能發起 | 專案與目錄選擇、模型、Ask／Plan、新 session 和首則訊息 | 只開 daemon，手機開新任務，桌面稍後能接手。模擬兩次請求各自遺失回應，不多開 session、不重複送訊息；拒絕範圍外目錄 |
 | RC4 日常使用 | QR Code 配對、裝置管理介面、PWA 主畫面、深色模式、鍵盤、Markdown、圖片上傳與快速切換專案 | 從主畫面打開、切換專案、上傳圖片和撤銷另一支手機；撤銷不影響其他裝置 |
 | RC5 通知 | 評估 Web Push 或現有通知服務的外部依賴、隱私及平台限制，再做等待核准、等待回答、完成和失敗通知 | 點通知進對應的 session，重新核對狀態；不開通知也能用完整 MVP |
 | RC6 變更審閱 | Git 狀態、變更檔案、diff、背景命令和有限的檔案瀏覽；另評估 commit、restore 的確認與權限 | 手機能審閱本次工作。寫入操作結果不明時先重新讀取狀態，不自動重做。Terminal 不在這一階段內 |

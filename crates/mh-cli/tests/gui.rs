@@ -1067,8 +1067,8 @@ fn the_selectors_apply_concrete_defaults() {
     test.wait(async move { runtime.shutdown().await });
 }
 
-/// A menu keeps the items that it opens with. So nobody can open the ones with the models
-/// and the agents before the agent has said what they are.
+/// A menu keeps the items that it opens with. So nobody can open the one with the
+/// models before the agent has said what they are.
 #[test]
 fn the_menus_wait_for_their_items() {
     let dir = tempfile::tempdir().unwrap();
@@ -1090,6 +1090,8 @@ fn the_menus_wait_for_their_items() {
     test.screen.shows("No session yet.");
     test.screen.shows("Choose model");
     assert!(!test.screen.can_click("Choose model"));
+    // The agent of a new session is the default one, and it is not a menu.
+    test.screen.shows("Agent default");
     assert!(!test.screen.can_click("Agent default"));
     // The mode has nothing to wait for.
     assert!(test.screen.can_click("Ask before changes"));
@@ -1106,8 +1108,7 @@ fn the_menus_wait_for_their_items() {
     test.screen.click("fake/late");
     assert!(!test.screen.can_click("Choose model"));
     test.screen.press("escape");
-    test.screen.click("Agent default");
-    test.screen.shows("Agent explore");
+    assert!(says(&mut test.screen, "Agent default"));
     test.wait(async move { runtime.shutdown().await });
 }
 
@@ -1165,11 +1166,17 @@ fn a_command_after_a_slash() {
     test.screen.press("enter");
     test.screen.shows("Answer: You are welcome.");
     let request = llm.last_request();
-    assert_eq!(request.messages.len(), 2);
+    // The summary, the message, and the agents that the model can give a task to.
+    assert_eq!(request.messages.len(), 3);
     let first = format!("{:?}", request.messages[0]);
     assert!(
         first.contains("The user asked for the limit, which is 10."),
         "{first}"
+    );
+    let last = format!("{:?}", request.messages[2]);
+    assert!(
+        last.contains("The agents that you can give a task to with `task`"),
+        "{last}"
     );
 
     // The arrow keys move over the list, whichever commands it has. The one that is
@@ -1213,9 +1220,9 @@ fn a_command_after_a_slash() {
     test.wait(async move { runtime.shutdown().await });
 }
 
-/// The agent `explore` can only look.
+/// A new session uses the default agent: there is no menu to choose another one.
 #[test]
-fn a_session_with_another_agent() {
+fn a_new_session_uses_the_default_agent() {
     let dir = tempfile::tempdir().unwrap();
     let mut test = Test::new(Screen::new());
     let llm = FakeLlm::default();
@@ -1223,11 +1230,9 @@ fn a_session_with_another_agent() {
     let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
     let runtime = test.wait(launch(runtime, plugins)).unwrap();
     test.screen.resize(1200.0, 800.0);
-    test.screen.click("Agent default");
-    test.screen
-        .click("Agent explore: Finds something out in the files, and changes nothing.");
-    test.screen
-        .until("the choice", |screen| says(screen, "Agent explore"));
+    // The composer says which agent works, and it is not a menu.
+    test.screen.shows("Agent default");
+    assert!(!test.screen.can_click("Agent default"));
     test.screen.click("Message");
     test.screen.write("Where is the heron?");
     test.screen.press("enter");
@@ -1238,13 +1243,13 @@ fn a_session_with_another_agent() {
         .iter()
         .map(|t| t.name.clone())
         .collect();
-    assert!(tools.contains(&"read_file".to_string()), "{tools:?}");
-    assert!(!tools.contains(&"shell".to_string()), "{tools:?}");
+    assert!(tools.contains(&"shell".to_string()), "{tools:?}");
     // The session says who works in it, and the next one begins with the same agent.
-    assert!(says(&mut test.screen, "Agent explore"));
+    assert!(says(&mut test.screen, "Agent default"));
     test.screen.press("secondary-n");
     test.screen.shows("What should the agent work on?");
-    assert!(says(&mut test.screen, "Agent explore"));
+    assert!(says(&mut test.screen, "Agent default"));
+    assert!(!test.screen.can_click("Agent default"));
     test.wait(async move { runtime.shutdown().await });
 }
 
@@ -1272,11 +1277,14 @@ fn the_creative_agent_gets_plugin_tools() {
     let request = llm.last_request();
     assert!(!request.tools.iter().any(|tool| tool.name == "plugin_load"));
 
+    // A command starts the next new session with the creative agent.
     test.screen.press("secondary-n");
     test.screen.shows("What should the agent work on?");
-    test.screen.click("Agent default");
+    test.screen.press("secondary-shift-p");
     test.screen
-        .click("Agent creative: Builds and tests JavaScript and TypeScript plugins.");
+        .until("commands", |screen| screen.has("Run a command"));
+    test.screen.write("creative agent");
+    test.screen.press("enter");
     test.screen
         .until("the choice", |screen| says(screen, "Agent creative"));
     test.screen.click("Message");
@@ -1309,10 +1317,11 @@ fn the_creative_agent_gets_plugin_tools() {
         );
     }
 
+    // The command was for that session only: the next one is the default agent.
     assert!(says(&mut test.screen, "Agent creative"));
     test.screen.press("secondary-n");
     test.screen.shows("What should the agent work on?");
-    assert!(says(&mut test.screen, "Agent creative"));
+    assert!(says(&mut test.screen, "Agent default"));
     test.wait(async move { runtime.shutdown().await });
 }
 

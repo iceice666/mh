@@ -5,6 +5,7 @@
 //! one of the server, so the credentials go there and are never in a file here.
 
 mod page;
+mod roles;
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use tokio::sync::Mutex;
 use ui_native_api::{ViewFactory, ViewHost, ViewInfo};
 
 use crate::page::Accounts;
+use crate::roles::RolesPage;
 
 pub struct UiAuth {
     siwc: Siwc,
@@ -63,8 +65,19 @@ impl Plugin for UiAuth {
         );
         let page = ViewFactory::new(move |_, cx| Accounts::new(plugin, agent, auth, to, with, cx));
         let info = ViewInfo::new("settings.accounts", "Models and accounts").in_group("The agent");
-        ctx.require::<dyn ViewHost>()?
-            .add_view(&ctx, Slot::Settings, info, page)?;
+        let views = ctx.require::<dyn ViewHost>()?;
+        views.add_view(&ctx, Slot::Settings, info, page)?;
+
+        // The roles that the user wrote in `agents/` of the config directory. A role
+        // of a project is a file in the repository, and stays a file.
+        let (plugin, agent, to) = (
+            ctx.clone(),
+            ctx.require::<dyn AgentService>()?,
+            shell.clone(),
+        );
+        let page = ViewFactory::new(move |_, cx| RolesPage::new(plugin, agent, to, cx));
+        let info = ViewInfo::new("settings.roles", "Roles").in_group("The agent");
+        views.add_view(&ctx, Slot::Settings, info, page)?;
         let on_action = ctx.callback(move |_: Action| {
             let sign_in = sign_in.clone();
             async move { sign_in.run().await }

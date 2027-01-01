@@ -9,18 +9,19 @@ use contract_agent::{
     ApprovalRequest, Approvals, Effort, EventStream, ForkPoint, Listing, MAX_HITS, MAX_INPUT_BYTES,
     MAX_NAMES, MAX_PAGE, MAX_QUEUE, MAX_SEARCH_BYTES, MAX_TITLE, Mode, ModelId, ModelInfo, Outcome,
     Prompted, ProviderId, ProviderInfo, Question, QuestionId, Questions, QueueKind, QueuedId,
-    RegisterError, Remember, RenamedBy, Reply, RequestKey, Result, RuleId, RuleScope, SearchCursor,
-    SearchHit, SearchPage, Secret, Seq, SessionCursor, SessionEvent, SessionId, SessionInfo,
-    SessionListStream, SessionOpts, SessionPage, Speaker, StoredRule, ToolCx, TurnId,
-    UnqueueReason, UserInput, WhenBusy,
+    RegisterError, Remember, RenamedBy, Reply, RequestKey, Result, RoleInfo, RoleProblem, RoleTool,
+    Roles, RuleId, RuleScope, SearchCursor, SearchHit, SearchPage, Secret, Seq, SessionCursor,
+    SessionEvent, SessionId, SessionInfo, SessionListStream, SessionOpts, SessionPage, Speaker,
+    StoredRule, ToolCx, TurnId, UnqueueReason, UserInput, WhenBusy,
 };
 use contract_llm::{Llm, LlmErrorKind};
 use contract_session::{Found, SessionStore};
-use contract_tools::{Policy, ToolRegistry};
+use contract_tools::{Policy, ToolFilter, ToolRegistry};
 use mh_core::{CancellationToken, Context, async_trait};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::follow;
+use crate::roles;
 use crate::rules::Rules;
 use crate::session::{ApprovalState, QuestionState, Running, Session, decode, from_home};
 use crate::turn::{Turn, read_log};
@@ -43,6 +44,8 @@ pub struct Service {
     pub small_model: tokio::sync::watch::Receiver<Option<ModelId>>,
     activity: Arc<tokio::sync::RwLock<()>>,
     default_cwd: Option<PathBuf>,
+    /// The config directory, which has the roles in `agents/`.
+    config: PathBuf,
     state: Mutex<State>,
     /// One `create_session` at a time, so that two with the same key make one session.
     creating: tokio::sync::Mutex<()>,
@@ -77,6 +80,7 @@ impl Service {
     pub async fn load(
         ctx: &Context,
         default_cwd: Option<PathBuf>,
+        config: PathBuf,
         data_dir: PathBuf,
         small_model: tokio::sync::watch::Receiver<Option<ModelId>>,
         activity: Arc<tokio::sync::RwLock<()>>,
@@ -126,6 +130,23 @@ impl Service {
                 data.updated_at = head.updated_at;
             }
         }
+        // A session of a role that the user wrote in a file gets its definition back.
+        // A definition that a plugin registers with the same id wins over it, when it
+        // comes.
+        let global = roles::map_of(&config.join(roles::DIR));
+        let mut projects: HashMap<PathBuf, BTreeMap<AgentId, RoleInfo>> = HashMap::new();
+        for session in state.sessions.values() {
+            let root = roles::project_root(&session.cwd);
+            let of_project = projects
+                .entry(root.clone())
+                .or_insert_with(|| roles::map_of(&root.join(roles::PROJECT_DIR)));
+            let found = of_project
+                .get(&session.agent)
+                .or_else(|| global.get(&session.agent));
+            if let Some(role) = found {
+                let _ = session.role.set(Arc::new(roles::def(role)));
+            }
+        }
         // The inputs that went into a turn are named only by messages.
         for session in state.sessions.values() {
             let Some(first) = session.data().settle_queue() else {
@@ -152,6 +173,7 @@ impl Service {
             small_model,
             activity,
             default_cwd,
+            config,
             state: Mutex::new(state),
             creating: tokio::sync::Mutex::new(()),
         }))
@@ -186,10 +208,35 @@ impl Service {
         agent.filter(|agent| !agent.gone.is_cancelled())
     }
 
+    /// The definition that a session works with: the one that a plugin registered,
+    /// else the role that the user wrote in a file.
+    pub fn agent_of(&self, session: &Session) -> Option<Agent> {
+        if let Some(agent) = self.agent(&session.agent) {
+            return Some(agent);
+        }
+        let def = session.role.get()?.clone();
+        Some(Agent {
+            def,
+            gone: self.gone.clone(),
+        })
+    }
+
+    /// The definition for `id` in `cwd`, from a plugin or from a file.
+    fn resolve_agent(&self, id: &AgentId, cwd: &Path) -> Option<Agent> {
+        if let Some(agent) = self.agent(id) {
+            return Some(agent);
+        }
+        let role = roles::resolve(&self.config, id, cwd)?;
+        Some(Agent {
+            def: Arc::new(roles::def(&role)),
+            gone: self.gone.clone(),
+        })
+    }
+
     /// The model that the next turn of the session uses.
     pub fn model(&self, session: &Session) -> Option<ModelId> {
         let own = session.data().model.clone();
-        let of_agent = || self.agent(&session.agent)?.def.model.clone();
+        let of_agent = || self.agent_of(session)?.def.model.clone();
         // A task goes on with the model of the session that gave it, when neither the
         // task nor its agent names one.
         let above = || {
@@ -201,9 +248,9 @@ impl Service {
             .or_else(|| self.llm.default_model())
     }
 
-    /// The model of an agent definition, when the session names this one or none.
-    fn model_for(&self, agent: &AgentId, own: Option<ModelId>) -> Option<ModelId> {
-        own.or_else(|| self.agent(agent)?.def.model.clone())
+    /// The model of a session with an agent definition, when the session names none.
+    fn model_with(&self, def: Option<&AgentDef>, own: Option<ModelId>) -> Option<ModelId> {
+        own.or_else(|| def?.model.clone())
             .or_else(|| self.llm.default_model())
     }
 
@@ -413,13 +460,22 @@ impl Service {
                 Err(AgentError::KeyConflict)
             };
         }
-        if self.agent(&opts.agent).is_none() {
-            return Err(AgentError::AgentUnavailable(opts.agent));
-        }
-        let model = self.model_for(&opts.agent, opts.model.clone());
-        self.check_effort(model, opts.effort.as_ref()).await?;
         let cwd_is_default = opts.cwd.is_none();
         let cwd = self.directory(opts.cwd.as_deref())?;
+        // A role of a project is only for the sessions of that project.
+        let registered = self.agent(&opts.agent);
+        let file_def = match registered {
+            Some(_) => None,
+            None => roles::resolve(&self.config, &opts.agent, &cwd)
+                .map(|role| Arc::new(roles::def(&role))),
+        };
+        let def = match (registered, &file_def) {
+            (Some(agent), _) => agent.def,
+            (None, Some(def)) => def.clone(),
+            (None, None) => return Err(AgentError::AgentUnavailable(opts.agent)),
+        };
+        let model = self.model_with(Some(&def), opts.model.clone());
+        self.check_effort(model, opts.effort.as_ref()).await?;
         let project = match &opts.project {
             Some(project) => Some(self.directory(Some(project))?),
             None => None,
@@ -471,6 +527,9 @@ impl Service {
         let made = Session::new(id.clone(), at, created);
         let (key, session) = made.expect("the event is `SessionCreated`");
         session.data().last_seq = stored[0].seq;
+        if let Some(def) = file_def {
+            let _ = session.role.set(def);
+        }
         {
             let mut state = self.state();
             state.keys.insert(key, id.clone());
@@ -536,7 +595,14 @@ impl Service {
         else {
             return Err(internal("the log does not begin with the session"));
         };
-        if self.agent(&agent).is_none() {
+        let registered = self.agent(&agent);
+        let file_def = match registered {
+            Some(_) => None,
+            None => {
+                roles::resolve(&self.config, &agent, &cwd).map(|role| Arc::new(roles::def(&role)))
+            }
+        };
+        if registered.is_none() && file_def.is_none() {
             return Err(AgentError::AgentUnavailable(agent));
         }
         // The copy starts like the first session started. The events that changed
@@ -584,6 +650,9 @@ impl Service {
         let stored = self.store.append(&id, new).await.map_err(internal)?;
         let made = Session::new(id.clone(), stored[0].at, created);
         let (key, session) = made.expect("the event is `SessionCreated`");
+        if let Some(def) = file_def {
+            let _ = session.role.set(def);
+        }
         {
             let mut data = session.data();
             for (stored, event) in stored.iter().zip(&copies).skip(1) {
@@ -720,7 +789,7 @@ impl Service {
         }
 
         let cancel = self.token_for(&session)?;
-        let agent = self.agent(&session.agent);
+        let agent = self.agent_of(&session);
         let turn = Turn {
             id: TurnId::random(),
             session: session.clone(),
@@ -788,7 +857,7 @@ impl Service {
         let turn = Turn {
             id: TurnId::random(),
             session: session.clone(),
-            agent: self.agent(&session.agent)?,
+            agent: self.agent_of(session)?,
             model: self.model(session)?,
             effort: session.data().effort.clone(),
             cancel,
@@ -938,7 +1007,8 @@ impl Service {
                 return Ok(());
             }
         }
-        let used = self.model_for(&session.agent, model.clone());
+        let def = self.agent_of(&session).map(|agent| agent.def);
+        let used = self.model_with(def.as_deref(), model.clone());
         self.check_effort(used, effort.as_ref()).await?;
         let changed = SessionEvent::ModelChanged { model, effort };
         self.append(&session, &[changed]).await?;
@@ -1284,6 +1354,76 @@ impl AgentService for Handle {
         removed.map_err(internal)?.map_err(internal)
     }
 
+    async fn list_roles(&self) -> Result<Roles> {
+        let config = self.config.clone();
+        let tools = self
+            .tools
+            .list(&ToolFilter::All)
+            .into_iter()
+            .map(|tool| RoleTool {
+                name: tool.name,
+                description: tool.description,
+            })
+            .collect();
+        let read = move || roles::settings(&config, tools);
+        let mut listed = tokio::task::spawn_blocking(read)
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        let registered: HashSet<AgentId> = {
+            let state = self.state();
+            state
+                .agents
+                .values()
+                .filter(|agent| !agent.gone.is_cancelled())
+                .map(|agent| agent.def.id.clone())
+                .collect()
+        };
+        // A file with the id of an agent that a plugin registered can never be used.
+        let mut kept = Vec::new();
+        for role in listed.roles {
+            match registered.contains(&role.id) {
+                true => listed.problems.push(RoleProblem {
+                    file: format!("{}.md", role.id),
+                    problem: format!("`{}` is an agent that a plugin registered", role.id),
+                }),
+                false => kept.push(role),
+            }
+        }
+        listed.roles = kept;
+        listed.problems.sort_by(|a, b| a.file.cmp(&b.file));
+        Ok(listed)
+    }
+
+    async fn save_role(&self, role: RoleInfo) -> Result<()> {
+        roles::check(&role).map_err(AgentError::InvalidRole)?;
+        if self.agent(&role.id).is_some() {
+            let why = format!("`{}` is an agent that a plugin registered", role.id);
+            return Err(AgentError::InvalidRole(why));
+        }
+        if let Some(names) = &role.tools {
+            let known: HashSet<String> = self
+                .tools
+                .list(&ToolFilter::All)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            if let Some(name) = names.iter().find(|name| !known.contains(*name)) {
+                let why = format!("there is no tool `{name}`");
+                return Err(AgentError::InvalidRole(why));
+            }
+        }
+        let config = self.config.clone();
+        let written = tokio::task::spawn_blocking(move || roles::write(&config, &role)).await;
+        written.map_err(internal)?.map_err(internal)
+    }
+
+    async fn delete_role(&self, id: AgentId) -> Result<()> {
+        let config = self.config.clone();
+        let removed = tokio::task::spawn_blocking(move || roles::delete(&config, &id)).await;
+        removed.map_err(internal)?.map_err(internal)
+    }
+
     async fn list_providers(&self) -> Result<Vec<ProviderInfo>> {
         Ok(self.llm.providers())
     }
@@ -1387,13 +1527,52 @@ impl AgentRegistry for Handle {
     }
 
     fn list(&self) -> Vec<AgentInfo> {
-        let state = self.state();
-        let info = |agent: &Agent| AgentInfo {
-            id: agent.def.id.clone(),
-            description: agent.def.description.clone(),
-            model: agent.def.model.clone(),
+        let mut agents: BTreeMap<AgentId, AgentInfo> = {
+            let state = self.state();
+            let info = |agent: &Agent| AgentInfo {
+                id: agent.def.id.clone(),
+                description: agent.def.description.clone(),
+                model: agent.def.model.clone(),
+            };
+            state
+                .agents
+                .values()
+                .filter(|agent| !agent.gone.is_cancelled())
+                .map(|agent| (agent.def.id.clone(), info(agent)))
+                .collect()
         };
-        state.agents.values().map(info).collect()
+        for role in roles::map_of(&self.config.join(roles::DIR)).into_values() {
+            agents.entry(role.id.clone()).or_insert_with(|| AgentInfo {
+                id: role.id.clone(),
+                description: role.description.clone(),
+                model: role.model.clone(),
+            });
+        }
+        agents.into_values().collect()
+    }
+
+    fn resolve(&self, id: &AgentId, cwd: &Path) -> Option<AgentDef> {
+        self.resolve_agent(id, cwd)
+            .map(|agent| agent.def.as_ref().clone())
+    }
+
+    fn list_at(&self, cwd: &Path) -> Vec<AgentDef> {
+        let registered: Vec<_> = {
+            let state = self.state();
+            state
+                .agents
+                .values()
+                .filter(|agent| !agent.gone.is_cancelled())
+                .map(|agent| (agent.def.id.clone(), agent.def.as_ref().clone()))
+                .collect()
+        };
+        let mut agents: BTreeMap<AgentId, AgentDef> = registered.into_iter().collect();
+        for role in roles::list_for(&self.config, cwd) {
+            agents
+                .entry(role.id.clone())
+                .or_insert_with(|| roles::def(&role));
+        }
+        agents.into_values().collect()
     }
 }
 

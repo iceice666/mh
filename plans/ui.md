@@ -316,11 +316,11 @@ fn machine(&self) -> String;
 - `window.toml` 裡不認識的欄位是錯誤，跟 [profile](profiles.md) 一樣。但它讀不了時視窗照常打開，用預設值，並顯示錯在哪一行，因為這個檔案是設定頁寫的。
 - `window.json` 讀不了就當成沒有。寫入是原子性的，內容變了之後等 1 秒才寫（建議值）。
 - 同一台機器開兩個視窗時，兩個檔案都是後寫的贏。
-- 視窗記住上次選的 agent 定義、模型、推理強度和模式。沒選模型時，直接顯示 agent 定義的模型，沒有才用伺服器的 `default_model`；兩者都沒有就請使用者選模型。沒選強度、或模型不支援選過的強度時，預選 `medium`，沒有就用清單中的第一個支援等級。選單沒有 `Default` 項目。開新 session 時把選好的值帶在 `SessionOpts` 上。`mh run` 的行為不變。
+- 視窗記住上次選的模型、推理強度和模式。沒選模型時，直接顯示 `default` 定義的模型，沒有才用伺服器的 `default_model`；兩者都沒有就請使用者選模型。沒選強度、或模型不支援選過的強度時，預選 `medium`，沒有就用清單中的第一個支援等級。選單沒有 `Default` 項目。開新 session 時把選好的值帶在 `SessionOpts` 上，agent 是 `default`（`creative` 的 command 除外，見下）。`mh run` 的行為不變。
 - 模型和強度有兩個地方可以改：輸入框底下，和 Models and accounts 那一頁。兩邊是同一個值，由 `ui-chat` 保存，透過 `UiShell` 的 `model` 互相看到。
 - 外觀有跟著系統、淺色和深色三種，預設跟著系統。
 - 改快捷鍵要一個穩定的名稱，所以 `Command` 多一個 `name`。`window.toml` 的 `[shortcuts]` 用它當 key；沒有 `name` 的 Command 不能改鍵。使用者設的快捷鍵優先於[衝突的規則](#slot)。
-- Agent 那一端的設定，視窗能改的只有兩樣：[API key](agent.md#provider-和-api-key) 和[記住的核准規則](agent.md#模式和記住的規則)，各有自己的呼叫。其餘的，例如插件清單、provider 和各種上限，還是改 profile 再重啟。mh 不做通用的設定寫回，因為插件的設定是[建構時拿到的](profiles.md)。
+- Agent 那一端的設定，視窗能改的只有三樣：[API key](agent.md#provider-和-api-key)、[記住的核准規則](agent.md#模式和記住的規則)和[自訂 role](agent.md#自訂-role)，各有自己的呼叫。其餘的，例如插件清單、provider 和各種上限，還是改 profile 再重啟。mh 不做通用的設定寫回，因為插件的設定是[建構時拿到的](profiles.md)。
 
 設定頁是 `settings` 這個 slot 裡的 view，一頁一個。`ui-shell` 畫外框：返回、搜尋，以及照 `group` 分組的導覽。打開設定時它蓋住其他六個 slot，快捷鍵是 `secondary-,`。
 
@@ -332,6 +332,7 @@ fn machine(&self) -> String;
 | Notifications | `ui-shell` | 哪幾種事件要發[系統通知](#系統通知) | 6 |
 | Models and accounts | `ui-auth` | 新 session 的模型和強度、每個 provider 的狀態、登入和登出、API key，以及模型選單要列哪些模型 | 6 |
 | Permissions | `ui-chat` | 新 session 的模式、記住的規則 | 6 |
+| Roles | `ui-auth` | 設定目錄的[role](agent.md#自訂-role)：列出、新增、編輯、刪除，以及讀不進來的檔案 | 8 |
 | Archived sessions | `ui-sessions` | 列出、還原、刪除 | 6 |
 | Connections | `ui-status` | 存下來的 server：新增、移除、切換 | 7 |
 | Worktrees | `ui-review` | 列出 mh 開的 worktree，移除用不到的 | 7 |
@@ -424,11 +425,11 @@ pub struct Alert {
 - Turn 被取消或失敗時，退回的訊息回到輸入框，接在草稿後面。
 - 輸入框是空的時，上下鍵叫出這個 session 送過的訊息。
 - 打 `/` 在輸入框上面列出 Command，跟 `secondary-shift-p` 是同一份清單，順序也一樣，也帶著使用者自己改過的快捷鍵。每個詞都要在標題或名稱裡，不管大小寫和順序。上下鍵移動，Enter 執行，Esc 收起；執行或收起之後，`/` 和後面的文字一起消失。一個都不符合時不是清單，那一行照原樣是一則訊息。清單一次顯示 8 個，其他的寫在最後一行。
-- 輸入框底下有一排：agent 定義、模型和推理強度、[模式](agent.md#模式和記住的規則)、context 用了多少、Stop 或 Send。Agent 定義只有新的 session 可以改。
+- 輸入框底下有一排：agent 的名稱、模型和推理強度、[模式](agent.md#模式和記住的規則)、context 用了多少、Stop 或 Send。Agent 不是選單：新的 session 一律用 `default`。`ui-chat` 註冊 `New session with the creative agent` 這個 Command，執行時把下一個新 session 的 agent 設成 `creative`（profile 沒有那個定義時回錯誤）；它是一次性的，送出或換到別的 session 之後就回到 `default`。標籤顯示目前 session 的定義，或下一個新 session 的定義。
 - 模型選單可以搜尋，照 provider 分組，最近用過的排在最上面。設定頁可以隱藏用不到的模型。不能調強度的模型不顯示強度。
 - 推理強度平常只顯示目前的等級。點開後，中央的直排檔由下往上是 Med、High、Max，較低的等級從左邊接入，其他等級從對應的主檔向右分支。只列模型支援的等級。點選或拖曳都能換檔。拖曳時，滑塊會吸附到鄰近的檔位，放開才套用；在排檔區外放開則回到原檔。也能用方向鍵沿著檔槽移動，Home 跳到最上面的主檔，End 跳到最下面的主檔，Enter 確認、Esc 取消。Turn 進行中只能看，不能改。
 - 預覽時滑塊沿檔槽滑動，轉彎不抄捷徑，到位時稍微回彈（約 160 ms）。等級生效後，按鈕上的文字隨升降檔向上或向下滾動（約 140 ms）。動畫不阻擋操作；開啟「減少動態效果」時直接顯示結果。
-- 選單的內容在打開的那一刻就定了。所以 agent 定義和模型的選單，要等 agent 說過它有哪些之後才能按，設定頁上的那一個也一樣。
+- 選單的內容在打開的那一刻就定了。所以模型的選單要等 agent 說過它有哪些之後才能按，設定頁上的那一個也一樣。
 - 新的 session 是一個置中的大輸入框，底下選目錄，選法跟[第一版](#第一版的-ui-插件)一樣。步驟 7 加上機器、分支和「開一個新的 worktree」。Agent 在同一個 process 時，機器只是寫著 This Mac；連到 server 時可以從那裡切到另一台，跟側欄底下的那一個一樣。
 - 步驟 7：打 `@` 列出[名稱相符的檔案](workspace.md#workspaceservice)，選了之後在文字裡留下路徑。
 - 步驟 8：可以貼上或拖進[圖片](agent.md#圖片)。模型不收圖片時，送出之前就說明。

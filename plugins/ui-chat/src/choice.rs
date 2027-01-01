@@ -17,14 +17,27 @@ const MAX_RECENT: usize = 5;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Choice {
-    /// `None` is the agent that every server has.
-    pub agent: Option<AgentId>,
     /// `None` is the default model of the agent.
     pub model: Option<ModelId>,
     pub effort: Option<Effort>,
     pub mode: Mode,
     /// The models that the user chose, the newest first.
     pub recent: Vec<ModelId>,
+}
+
+/// The agent of the next new session, when a command named one. `None` is the agent
+/// that every server has.
+#[derive(Clone, Default)]
+pub struct Pending(Arc<watch::Sender<Option<AgentId>>>);
+
+impl Pending {
+    pub fn watch(&self) -> watch::Receiver<Option<AgentId>> {
+        self.0.subscribe()
+    }
+
+    pub fn set(&self, agent: Option<AgentId>) {
+        self.0.send_replace(agent);
+    }
 }
 
 impl Choice {
@@ -68,7 +81,6 @@ impl Choices {
     fn tell(&self) {
         let now = self.get();
         self.shell.set_model(ModelChoice {
-            agent: now.agent.map(|agent| agent.to_string()),
             model: now.model.map(|model| model.to_string()),
             effort: now.effort.map(|effort| effort.0),
         });

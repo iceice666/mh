@@ -6,16 +6,18 @@
 //! Also the agent `explore`, which can only look.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use contract_agent::{
-    AgentDef, AgentId, AgentRegistry, AgentService, ParentTurn, Prompted, RequestKey, SessionEvent,
-    SessionId, SessionItem, SessionOpts, ToolFilter, TurnOutcome, UserInput, WhenBusy,
+    AgentDef, AgentId, AgentRegistry, AgentService, ContextBuild, Message, ParentTurn, Prompted,
+    RequestKey, SessionEvent, SessionId, SessionItem, SessionOpts, ToolFilter, TurnOutcome,
+    UserInput, WhenBusy,
 };
 use contract_llm::Block;
 use contract_tools::{Effect, ToolCall, ToolCx, ToolDef, ToolOutput, ToolRegistry};
 use futures_util::StreamExt as _;
-use mh_core::{Context, Manifest, Plugin, async_trait};
+use mh_core::{Context, Intercept, Manifest, Plugin, async_trait};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -67,13 +69,12 @@ impl Plugin for ToolTask {
         let made = Made::default();
         let tool = ToolDef {
             name: TASK.to_string(),
-            description: format!(
-                "Gives a task to another agent and returns its last message. The other \
-                 agent starts with nothing but the task: say all that it needs to know. \
-                 Use `{EXPLORE}` to find something out that takes many files to read, and \
-                 `default` for a piece of work that changes something. Several tasks in \
-                 one reply run at the same time."
-            ),
+            description: "Gives a task to another agent and returns its last message. The \
+                 other agent starts with nothing but the task: say all that it needs to \
+                 know. The ids of the agents that you can give a task to, and what each \
+                 is for, are at the end of the request. Several tasks in one reply run \
+                 at the same time."
+                .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -96,6 +97,33 @@ impl Plugin for ToolTask {
             }),
         };
         ctx.require::<dyn ToolRegistry>()?.register(&ctx, tool)?;
+
+        // At the end, so that the start of the request stays as it was, and only for an
+        // agent that can give tasks.
+        ctx.on::<ContextBuild>({
+            let agents = agents.clone();
+            move |mut event: ContextBuild| {
+                let agents = agents.clone();
+                async move {
+                    let can = agents
+                        .resolve(&event.agent, &event.cwd)
+                        .is_some_and(|def| def.tools.allows(TASK));
+                    if can {
+                        let roles = agents.list_at(&event.cwd);
+                        if !roles.is_empty() {
+                            let mut text = String::from(
+                                "The agents that you can give a task to with `task`, by id:",
+                            );
+                            for role in roles {
+                                let _ = write!(text, "\n- {}: {}", role.id, role.description);
+                            }
+                            event.messages.push(Message::user(text));
+                        }
+                    }
+                    Ok(Intercept::Continue(event))
+                }
+            }
+        })?;
         Ok(())
     }
 }

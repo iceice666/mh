@@ -22,7 +22,7 @@
 
 ## 用 creative 開發插件
 
-在新對話的 Agent 選單選 `creative`。它由 `js-host` 註冊，`desktop` 和 `server` 都有。遠端連線時，插件在 server 上執行和儲存。這是另一個 Agent，不是另一種核准模式。
+用命令面板的 `New session with the creative agent` 開一個新對話。它由 `js-host` 註冊，`desktop` 和 `server` 都有；profile 沒有 `js-host` 時命令回錯誤。遠端連線時，插件在 server 上執行和儲存。這是另一個 Agent，不是另一種核准模式，而且只有那一個新 session 用它，之後的新 session 回到 `default`。
 
 1. **試作**：例如「先做一個臨時面板，顯示目前時間」。核准 `plugin_load` 後立即生效，換 session 仍在。臨時插件與正式版共用 `manifest`、`apply(ctx)`、QuickJS 和子 scope。修改時重新載入同名插件，不必重新編譯 mh。
 2. **安裝**：確認行為後，請 `creative` 儲存。`plugin_save` 將同一份原始碼寫到設定目錄的 `plugins/<name>/index.ts` 或 `index.js`。不覆蓋既有目錄，也不重新執行 `apply`；現有狀態繼續用。之後改檔案會熱重載，下次啟動會從目錄載入。

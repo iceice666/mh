@@ -28,7 +28,6 @@ pub fn router(web: Web) -> Router {
         .route("/sessions/{id}/answer", post(api::answer))
         .route("/sessions/{id}/cancel", post(api::cancel))
         .route("/projects", get(api::projects))
-        .route("/agents", get(api::agents))
         .route("/models", get(api::models))
         .route_layer(middleware::from_fn_with_state(web.clone(), login));
     Router::new()

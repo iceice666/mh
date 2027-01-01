@@ -128,7 +128,11 @@ impl Table {
     pub fn built_in() -> Self {
         let mut table = Self::empty();
         table.add_with("agent-default", |host, config| {
-            let agent = agent_default::AgentDefault::new(host.cwd.clone(), host.paths.data.clone());
+            let agent = agent_default::AgentDefault::new(
+                host.cwd.clone(),
+                host.paths.config.clone(),
+                host.paths.data.clone(),
+            );
             agent.with_settings(config)
         });
         table.add("agent-instructions", |host| {

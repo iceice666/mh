@@ -61,7 +61,7 @@ function unpair() {
   creation.projects = creation.editor = null;
   settingsRequest++;
   directoryRequest++;
-  for (const id of ['cards','log','pending','live','progress','composer','first','picker','agent','model',
+  for (const id of ['cards','log','pending','live','progress','composer','first','picker','model',
     'title','project','path','meta','cwd','homeNote','configError','command','pairError']) $(id).replaceChildren();
   $('code').value = '';
   show('pair');
@@ -501,7 +501,7 @@ function editor(owner, target) {
     if (first) $('settings').disabled = locked || !creation.loaded;
     const full = !first && sessions.get(owner.id)?.mode === 'full';
     send.disabled = full || !online() || !!draft.sending || !d.text.trim() ||
-      (first && !locked && (!creation.loaded || !d.cwd || !d.agent));
+      (first && !locked && (!creation.loaded || !d.cwd));
     send.textContent = draft.sending ? '傳送中…' : locked ? (first && !d.session ? '重試建立' : '重試傳送')
       : first ? '建立並傳送' : '傳送';
     note.textContent = [full && '請先在桌面關閉完整權限，再從手機傳送。', draft.note, locked && !draft.sending ?
@@ -530,7 +530,7 @@ function editor(owner, target) {
     if (!online() || send.disabled || draft.sending) return;
     const d = draft.data;
     if (!d.prompt) {
-      if (first) d.create = {key: crypto.randomUUID(), cwd:d.cwd, agent:d.agent, model:d.model, mode:d.mode};
+      if (first) d.create = {key: crypto.randomUUID(), cwd:d.cwd, model:d.model, mode:d.mode};
       d.prompt = {key: crypto.randomUUID(), text:d.text, busy:owner.turn ? busy.value : 'reject'};
       save(draft);
     }
@@ -621,20 +621,13 @@ async function loadSettings() {
   $('configError').textContent = '正在載入專案…';
   const d = creation.draft.data;
   $('cwd').textContent = d.cwd || '尚未選擇';
-  $('agent').replaceChildren(new Option(d.agent || '—', d.agent || ''));
   $('model').replaceChildren(new Option(d.model || '預設', d.model || ''));
   $('mode').value = d.mode || 'ask';
   try {
-    const [projects, agents, models] = await Promise.all(['/projects','/agents','/models'].map(path => api(path)));
+    const [projects, models] = await Promise.all(['/projects','/models'].map(path => api(path)));
     if (request !== settingsRequest || page !== 'new') return;
-    if (!agents.length) throw new Error('沒有可用的 Agent');
     creation.projects = projects;
-    if (d.prompt) {
-      if (!agents.includes(d.agent)) agents.push(d.agent);
-      if (d.model && !models.includes(d.model)) models.push(d.model);
-    }
-    $('agent').replaceChildren(...agents.map(a => new Option(a,a)));
-    $('agent').value = agents.includes(d.agent) ? d.agent : agents.includes('default') ? 'default' : agents[0];
+    if (d.prompt && d.model && !models.includes(d.model)) models.push(d.model);
     $('model').replaceChildren(new Option('使用預設模型',''), ...models.map(m => new Option(m,m)));
     $('model').value = models.includes(d.model) ? d.model : '';
     $('configError').textContent = '';
@@ -644,19 +637,19 @@ async function loadSettings() {
     if (!d.cwd) projectsList();
   } catch (e) {
     if (request !== settingsRequest || page !== 'new') return;
-    $('configError').textContent = e.result?.error || '無法載入，請確認連線與可用的 Agent。';
+    $('configError').textContent = e.result?.error || '無法載入，請確認連線。';
     $('reload').hidden = false;
   }
 }
 function settingsChanged() {
   const d = creation.draft.data;
   if (!d.prompt) {
-    Object.assign(d, {agent:$('agent').value, model:$('model').value || null, mode:$('mode').value});
+    Object.assign(d, {model:$('model').value || null, mode:$('mode').value});
     save(creation.draft);
   }
   creation.editor.update();
 }
-for (const id of ['agent','model','mode']) $(id).onchange = settingsChanged;
+for (const id of ['model','mode']) $(id).onchange = settingsChanged;
 const picker = $('picker');
 $('browse').onclick = () => {
   if (picker.hidden) projectsList();

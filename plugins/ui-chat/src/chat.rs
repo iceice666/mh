@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, watch};
 use ui_native_api::look::{self, IconName, colors, icon, icon_button, short_path, u};
 use ui_native_api::{Followed, follow, on_runtime};
 
-use crate::choice::{Choice, Choices};
+use crate::choice::{Choice, Choices, Pending};
 use crate::directory::{Directory, Done};
 use crate::machine::Machine;
 use crate::row::{Changed, Row, RowEvent, is_asking};
@@ -85,6 +85,8 @@ pub struct Services {
     pub shell: Arc<dyn UiShell>,
     /// The servers that the client knows. `None` when the agent is in this process.
     pub servers: Option<Arc<dyn Connections>>,
+    /// The agent of the next new session, when a command named one.
+    pub pending: Pending,
 }
 
 pub struct Chat {
@@ -123,6 +125,9 @@ pub struct Chat {
     /// What a new session starts with.
     choices: Choices,
     choice: Choice,
+    pending: Pending,
+    /// The agent of the next new session, when a command named one.
+    next_agent: Option<AgentId>,
     prefs: Prefs,
     /// The keys of the inputs that this window sent, and that can wait in a queue.
     mine: HashSet<RequestKey>,
@@ -151,7 +156,7 @@ pub struct Chat {
     /// The place that the drafts belong to.
     place: String,
     placed: watch::Receiver<String>,
-    _tasks: [Task<()>; 7],
+    _tasks: [Task<()>; 8],
     _models: Task<()>,
     _inputs: [Subscription; 2],
 }
@@ -183,6 +188,7 @@ impl Chat {
             files,
             shell,
             servers,
+            pending,
         } = services;
         let machine = Machine {
             plugin: plugin.clone(),
@@ -322,6 +328,21 @@ impl Chat {
                 }
             }
         });
+        // The agent of the next new session, when a command named one.
+        let mut next = pending.watch();
+        let next_agent = next.borrow_and_update().clone();
+        let follow_pending = cx.spawn(async move |chat, cx| {
+            loop {
+                let now = next.borrow_and_update().clone();
+                let set = chat.update(cx, |chat: &mut Self, cx| {
+                    chat.next_agent = now;
+                    cx.notify();
+                });
+                if set.is_err() || next.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
         let placed = shell.place();
         let place = placed.borrow().clone();
         let kept = drafts(&shell);
@@ -352,6 +373,8 @@ impl Chat {
             machine,
             choice: choices.get(),
             choices,
+            pending,
+            next_agent,
             mine: HashSet::new(),
             after: HashMap::new(),
             recalled: None,
@@ -372,6 +395,7 @@ impl Chat {
                 take_messages,
                 follow_place,
                 follow_commands,
+                follow_pending,
             ],
             _models: Task::ready(()),
             _inputs: [on_input, on_directory],
@@ -430,6 +454,10 @@ impl Chat {
     /// Shows another session. The text of the input stays with its session.
     fn show(&mut self, session: Option<SessionId>, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_place(window, cx);
+        // The agent of the next new session is for that one only.
+        if session.is_some() && self.next_agent.is_some() {
+            self.pending.set(None);
+        }
         self.load_models(cx);
         self.load_home(cx);
         let (lines, hint) = match session.is_some() {
@@ -1346,7 +1374,7 @@ impl Chat {
         } else {
             let (model, effort, mode) = self.settings();
             Start {
-                agent: Some(self.agent_of_now()),
+                agent: self.next_agent.clone(),
                 model,
                 effort,
                 mode,
@@ -1418,6 +1446,8 @@ impl Chat {
         if from.is_none()
             && let Some(session) = session.clone()
         {
+            // The agent that a command chose was for this session only.
+            self.pending.set(None);
             if error.is_some() {
                 // The session is there, but it did not get the text.
                 self.prompt = None;
@@ -1654,52 +1684,23 @@ impl Chat {
         }
     }
 
-    /// The agent of the session on the screen, or of the next new one. One that is gone
-    /// since the last time cannot start a session.
+    /// The agent of the session on the screen, or of the next new one.
     fn agent_of_now(&self) -> AgentId {
-        let all = &self.agents;
-        let is_there = |id: &AgentId| all.is_empty() || all.iter().any(|agent| agent.id == *id);
         let chosen = match self.session {
             Some(_) => self.transcript.agent.clone(),
-            None => self.choice.agent.clone().filter(is_there),
+            None => self.next_agent.clone(),
         };
         chosen.unwrap_or_else(|| AgentId::new(send::DEFAULT))
     }
 
-    /// Which agent works. Only a new session can have another one.
-    fn agent_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Which agent works. There is no menu: a command starts a new session with the
+    /// creative agent, and every other new session uses the default one.
+    fn agent_label(&self) -> AnyElement {
         let now = self.agent_of_now();
         let label = format!("Agent {now}");
         let shown = div().child(now.to_string());
-        if self.session.is_some() {
-            let shown = shown.id("agent").role(Role::Label).aria_label(label);
-            return shown.px(u(7.)).into_any_element();
-        }
-        let (chat, agents) = (cx.weak_entity(), self.agents.clone());
-        let button = self.when_listed(chooser("agent", label, shown, cx), cx);
-        let menu = button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
-            for agent in &agents {
-                let (chat, id) = (chat.clone(), agent.id.clone());
-                let (name, about) = (agent.id.to_string(), agent.description.clone());
-                let label = format!("Agent {name}: {about}");
-                let item = PopupMenuItem::element(move |_, cx| {
-                    let about = div()
-                        .text_size(u(12.))
-                        .text_color(colors(cx).muted)
-                        .child(about.clone());
-                    v_flex().py(u(2.)).child(name.clone()).child(about)
-                });
-                let item = item.accessibility_label(label).checked(agent.id == now);
-                menu = menu.item(item.on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    let _ = chat.update(cx, |chat, _| {
-                        chat.choices.change(|choice| choice.agent = Some(id));
-                    });
-                }));
-            }
-            menu
-        });
-        menu.into_any_element()
+        let shown = shown.id("agent").role(Role::Label).aria_label(label);
+        shown.px(u(7.)).into_any_element()
     }
 
     /// What the list of the models says about a model.
@@ -1995,7 +1996,7 @@ impl Chat {
             .text_size(u(12.))
             .text_color(c.soft)
             .child(add.ml(u(-6.)))
-            .child(self.agent_menu(cx))
+            .child(self.agent_label())
             .child(self.model_menu(cx))
             .children(self.effort_shifter(cx))
             .child(self.mode_menu(cx))

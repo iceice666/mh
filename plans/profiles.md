@@ -240,6 +240,7 @@ allow_remote_credential_import = false
 | `snapshots/`：[每個 turn 的快照](workspace.md#快照) | Agent | 資料目錄 | 7 |
 | mh 開的 [worktree](workspace.md#worktree) | Agent | `$XDG_DATA_HOME/mh-worktrees/`，不在 mh 自己的目錄裡 | 7 |
 | `AGENTS.md`：每個 session 都讀的[指示檔](agent.md#指示檔) | Agent | 設定目錄 | 8 |
+| `agents/*.md`：[自訂 role](agent.md#自訂-role)；專案的 role 在 repo 的 `.mh/agents/` | Agent | 設定目錄 | 8 |
 | `shell-jobs.json`：[背景命令](agent.md#背景命令)的重啟記錄，不含 pid | Agent | 資料目錄 | A |
 
 ## Agent 的 direnv 環境

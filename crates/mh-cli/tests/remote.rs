@@ -788,6 +788,55 @@ async fn a_search_from_far() {
     app.stop().await;
 }
 
+/// The roles of the server are saved, listed and removed through the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_from_far() {
+    use contract_agent::{AgentId, RoleInfo};
+    let dir = tempfile::tempdir().unwrap();
+    let addr = free_addr();
+    let app = app(
+        dir.path(),
+        FakeLlm::default(),
+        rpc_server(dir.path(), addr, "agent.service"),
+    )
+    .await;
+    let client = Client::start(dir.path(), addr).await;
+
+    let listed = client.agent.list_roles().await.unwrap();
+    assert!(listed.roles.is_empty());
+    assert!(listed.problems.is_empty());
+    assert!(listed.tools.iter().any(|tool| tool.name == "read_file"));
+    let reviewer = RoleInfo {
+        id: AgentId::new("reviewer"),
+        description: "Reviews a change.".to_string(),
+        model: Some("fake/reviewer".parse().unwrap()),
+        tools: Some(vec!["read_file".to_string()]),
+        prompt: "You review changes.".to_string(),
+    };
+    let id = reviewer.id.clone();
+    client.agent.save_role(reviewer.clone()).await.unwrap();
+    let file = dir.path().join("mh/config/agents/reviewer.md");
+    assert!(file.exists());
+    // The server's own list of agents has it too.
+    let agents = app.agent.list_agents().await.unwrap();
+    assert!(agents.iter().any(|info| info.id == id));
+    let listed = client.agent.list_roles().await.unwrap();
+    assert_eq!(listed.roles.len(), 1);
+    assert_eq!(listed.roles[0], reviewer);
+    let reserved = RoleInfo {
+        id: AgentId::new("default"),
+        ..reviewer
+    };
+    let refused = client.agent.save_role(reserved).await.unwrap_err();
+    assert!(matches!(refused, AgentError::InvalidRole(_)), "{refused:?}");
+
+    client.agent.delete_role(id).await.unwrap();
+    assert!(!file.exists());
+    assert!(client.agent.list_roles().await.unwrap().roles.is_empty());
+    client.runtime.shutdown().await;
+    app.stop().await;
+}
+
 /// A question of the agent is answered through the connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_from_far() {

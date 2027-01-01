@@ -191,8 +191,6 @@ pub enum AlertKind {
 /// The model that a new session starts with. The names are the ones of the agent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {
-    /// The selected agent. `None` is the default agent.
-    pub agent: Option<String>,
     /// Like `openai/gpt-6-luna`. `None` is the default model of the agent.
     pub model: Option<String>,
     /// The chosen reasoning effort, like `medium`. `None` lets the picker preselect a level.

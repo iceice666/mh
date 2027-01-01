@@ -173,7 +173,13 @@ async fn a_prompt_with_several_tools() {
     assert!(!home.path().join("work/b").exists());
     assert!(!home.path().join("work/c").exists());
     let last = bodies.lock().unwrap().last().unwrap().clone();
-    let result = last["input"].as_array().unwrap().last().unwrap().clone();
+    // The list of the roles comes after the results, at the end of the request.
+    let inputs = last["input"].as_array().unwrap();
+    let result = inputs
+        .iter()
+        .rev()
+        .find(|item| item["output"].is_string())
+        .unwrap();
     assert!(
         result["output"]
             .as_str()
@@ -189,7 +195,11 @@ async fn a_prompt_with_several_tools() {
     assert!(status.status.success(), "{err}");
     assert_eq!(out, "again\n");
     let inputs = bodies.lock().unwrap().last().unwrap()["input"].clone();
-    assert_eq!(inputs.as_array().unwrap().len(), 11);
+    let items = inputs.as_array().unwrap();
+    // The messages of the session stay the same; the list of the roles is one more.
+    assert!(roles_note(items.last().unwrap()));
+    let counted = items.iter().filter(|item| !roles_note(item)).count();
+    assert_eq!(counted, 11);
 
     // The key is in no file.
     let files = std::process::Command::new("grep")
@@ -357,6 +367,14 @@ async fn until(mh: &mut Child, part: &str) -> String {
     seen
 }
 
+/// The note that `tool-task` adds at the end of a request: the agents that the model
+/// can give a task to.
+fn roles_note(item: &Value) -> bool {
+    item["content"]
+        .as_str()
+        .is_some_and(|text| text.starts_with("The agents that you can give a task to"))
+}
+
 /// What the model got as the results of its calls, in the last request.
 fn results(bodies: &Mutex<Vec<Value>>) -> Vec<String> {
     let last = bodies.lock().unwrap().last().unwrap()["input"].clone();
@@ -473,7 +491,14 @@ async fn a_killed_process_leaves_a_session_that_goes_on() {
     let mut fourth = more("again").spawn().unwrap();
     until_requests(&bodies, 4).await;
     let last = bodies.lock().unwrap()[3]["input"].clone();
-    let last = last.as_array().unwrap().last().unwrap()["content"].clone();
+    let last = last
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|item| !roles_note(item))
+        .unwrap()["content"]
+        .clone();
     assert_eq!(last, "again");
     interrupt(&mut fourth).await;
     let outcomes = outcomes(home.path());

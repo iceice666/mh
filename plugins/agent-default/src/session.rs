@@ -3,12 +3,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use contract_agent::{
-    AgentId, Answer, ApprovalId, Effort, ForkPoint, LiveEvent, Mode, ModelId, ParentTurn, Question,
-    QuestionId, QueueKind, QueuedId, RenamedBy, Reply, ReplySnapshot, RequestKey, Rule, Seq,
-    SessionEvent, SessionId, SessionOpts, SessionState, Timestamp, TurnId, TurnOutcome, UserInput,
+    AgentDef, AgentId, Answer, ApprovalId, Effort, ForkPoint, LiveEvent, Mode, ModelId, ParentTurn,
+    Question, QuestionId, QueueKind, QueuedId, RenamedBy, Reply, ReplySnapshot, RequestKey, Rule,
+    Seq, SessionEvent, SessionId, SessionOpts, SessionState, Timestamp, TurnId, TurnOutcome,
+    UserInput,
 };
 use contract_session::StoredEvent;
 use mh_core::CancellationToken;
@@ -23,6 +24,9 @@ const TITLE_LENGTH: usize = 60;
 pub struct Session {
     pub id: SessionId,
     pub agent: AgentId,
+    /// The definition of the role that the user wrote in a file. A definition that a
+    /// plugin registered with the same id wins over it.
+    pub role: OnceLock<Arc<AgentDef>>,
     pub parent: Option<ParentTurn>,
     /// The session and the event that this one is a copy of, up to there.
     pub forked_from: Option<ForkPoint>,
@@ -156,6 +160,7 @@ impl Session {
         let session = Self {
             id,
             agent,
+            role: OnceLock::new(),
             parent,
             forked_from,
             project: project.clone().unwrap_or_else(|| cwd.clone()),

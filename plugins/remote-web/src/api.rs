@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 
 use crate::{Server, Web};
 
+/// The agent of every new session: the phone does not choose one.
+const DEFAULT_AGENT: &str = "default";
+
 pub struct Error(StatusCode, Value);
 pub type Result<T = Json<Value>> = std::result::Result<T, Error>;
 impl IntoResponse for Error {
@@ -116,17 +119,6 @@ pub async fn sessions(State(web): State<Web>) -> Result {
 pub async fn session(State(web): State<Web>, Path(id): Path<SessionId>) -> Result {
     Ok(Json(summary(&web.find(&id).await?)))
 }
-pub async fn agents(State(web): State<Web>) -> Result {
-    let agents: Vec<_> = web
-        .agent
-        .list_agents()
-        .await?
-        .into_iter()
-        .map(|a| a.id)
-        .filter(|a| a.as_str() != CREATIVE)
-        .collect();
-    Ok(Json(json!(agents)))
-}
 pub async fn models(State(web): State<Web>) -> Result {
     let ids: Vec<_> = web
         .agent
@@ -190,13 +182,16 @@ fn key(value: &str) -> Result<RequestKey> {
 pub struct Create {
     key: String,
     cwd: PathBuf,
-    agent: AgentId,
+    /// Left out by the page: every session of the phone starts with the default agent.
+    #[serde(default)]
+    agent: Option<AgentId>,
     model: Option<ModelId>,
     mode: Mode,
 }
 pub async fn create(State(web): State<Web>, Json(body): Json<Create>) -> Result {
     let key = key(&body.key)?;
-    if !matches!(body.mode, Mode::Ask | Mode::Plan) || body.agent.as_str() == CREATIVE {
+    let agent = body.agent.unwrap_or_else(|| AgentId::new(DEFAULT_AGENT));
+    if !matches!(body.mode, Mode::Ask | Mode::Plan) || agent.as_str() == CREATIVE {
         return Err(bad());
     }
     if let Some(model) = &body.model
@@ -209,7 +204,7 @@ pub async fn create(State(web): State<Web>, Json(body): Json<Create>) -> Result 
     {
         return Err(bad());
     }
-    let mut opts = SessionOpts::new(body.agent);
+    let mut opts = SessionOpts::new(agent);
     // The picker shows canonical directories. Do not follow a newly substituted
     // alias to a different project, even if both are within the allowed roots.
     if web.directory(&body.cwd).as_ref() != Some(&body.cwd) {

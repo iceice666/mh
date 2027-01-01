@@ -94,10 +94,10 @@ async fn agent_method(
     may_set_key: bool,
 ) {
     use agent::{
-        AnswerQuestion, Cancel, Compact, CreateSession, DeleteSession, ForkSession, ListAgents,
-        ListDirectories, ListModels, ListProviders, ListRules, ListSessions, Prompt, RemoveRule,
-        RenameSession, Respond, Search, SetApiKey, SetArchived, SetMode, SetModel, Subscribe,
-        Unqueue, WatchSessions,
+        AnswerQuestion, Cancel, Compact, CreateSession, DeleteRole, DeleteSession, ForkSession,
+        ListAgents, ListDirectories, ListModels, ListProviders, ListRoles, ListRules, ListSessions,
+        Prompt, RemoveRule, RenameSession, Respond, SaveRole, Search, SetApiKey, SetArchived,
+        SetMode, SetModel, Subscribe, Unqueue, WatchSessions,
     };
     match method {
         ListAgents::NAME => {
@@ -155,6 +155,18 @@ async fn agent_method(
         RemoveRule::NAME => {
             let result = call(params, |p: RemoveRule| to.remove_rule(p.rule)).await;
             client.reply(id, result).await;
+        }
+        ListRoles::NAME => {
+            let result = call(params, |ListRoles {}| to.list_roles()).await;
+            client.reply(id, result).await;
+        }
+        SaveRole::NAME => {
+            let run = |p: SaveRole| to.save_role(p.role);
+            client.reply(id, call(params, run).await).await;
+        }
+        DeleteRole::NAME => {
+            let run = |p: DeleteRole| to.delete_role(p.id);
+            client.reply(id, call(params, run).await).await;
         }
         ListProviders::NAME => {
             let result = call(params, |ListProviders {}| to.list_providers()).await;
@@ -272,10 +284,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use contract_agent::{
-        AgentInfo, Answer, ApprovalId, Effort, EventStream, Listing, Mode, ModelId, ModelInfo,
-        Prompted, ProviderId, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey, Result,
-        RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor, SessionId, SessionListStream,
-        SessionOpts, SessionPage, StoredRule, TurnId, UserInput, WhenBusy,
+        AgentId, AgentInfo, Answer, ApprovalId, Effort, EventStream, Listing, Mode, ModelId,
+        ModelInfo, Prompted, ProviderId, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey,
+        Result, RoleInfo, Roles, RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor,
+        SessionId, SessionListStream, SessionOpts, SessionPage, StoredRule, TurnId, UserInput,
+        WhenBusy,
     };
     use mh_core::async_trait;
 
@@ -350,6 +363,15 @@ mod tests {
             unimplemented!()
         }
         async fn remove_rule(&self, _: RuleId) -> Result<()> {
+            unimplemented!()
+        }
+        async fn list_roles(&self) -> Result<Roles> {
+            unimplemented!()
+        }
+        async fn save_role(&self, _: RoleInfo) -> Result<()> {
+            unimplemented!()
+        }
+        async fn delete_role(&self, _: AgentId) -> Result<()> {
             unimplemented!()
         }
         async fn list_providers(&self) -> Result<Vec<ProviderInfo>> {

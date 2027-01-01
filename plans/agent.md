@@ -166,6 +166,12 @@ async fn fork_session(&self, session: SessionId, at: Seq, key: RequestKey)
 /// `limit` 最多是 `MAX_HITS`。
 async fn search(&self, text: String, after: Option<SearchCursor>, limit: u32)
     -> Result<SearchPage>;
+
+/// 見「自訂 role」。`list_roles` 回傳設定目錄的 role、讀不進來的檔案和 tool 清單；
+/// `save_role` 寫回 `agents/<id>.md`，`delete_role` 刪掉它。
+async fn list_roles(&self) -> Result<Roles>;
+async fn save_role(&self, role: RoleInfo) -> Result<()>;
+async fn delete_role(&self, id: AgentId) -> Result<()>;
 ```
 
 型別多出來的欄位：
@@ -291,13 +297,17 @@ pub enum Prompted {
 
 ## Agent 定義
 
-Agent 定義由插件註冊，不寫在 profile 裡。
+Agent 定義由插件註冊，或由使用者寫在[檔案裡](#自訂-role)。不寫在 profile 裡。
 
 ```rust
 pub trait AgentRegistry: Send + Sync {
     /// 註冊者的 scope 結束時自動移除。
     fn register(&self, ctx: &Context, def: AgentDef) -> Result<()>;
     fn list(&self) -> Vec<AgentInfo>;
+    /// 一個 session 在 `cwd` 用的定義：插件的、專案檔的、設定目錄檔的。
+    fn resolve(&self, id: &AgentId, cwd: &Path) -> Option<AgentDef>;
+    /// 一個 session 在 `cwd` 可以指派的定義，照 id 排。
+    fn list_at(&self, cwd: &Path) -> Vec<AgentDef>;
 }
 
 pub struct AgentDef {
@@ -317,7 +327,20 @@ pub struct AgentDef {
 - `AgentDef` 是純資料，所以 Rust 和 TS 插件都能註冊。
 - `ToolFilter` 是一份 tool 名稱的允許清單，或「全部」。
 - 需要改變 loop 行為的 agent，由同一個插件監聽 `context.build` 和 `tool.before`，再依事件上的 `agent` 決定要不要介入。
-- `AgentService::list_agents` 回傳這份清單；定義沒指定模型時，回報伺服器的 `default_model`。
+- `AgentService::list_agents` 回傳插件註冊的定義和設定目錄的 role；定義沒指定模型時，回報伺服器的 `default_model`。專案的 role 要看目錄，不在這份清單裡。
+
+### 自訂 role
+
+角色是使用者寫的檔案，給 `task` 把工作交給另一個 agent 用；新的 session 還是用 `default`（唯一的例外是 `creative` 的 command，見 [ui.md](ui.md#視窗的設定和狀態)）。
+
+- 位置：設定目錄的 `agents/<id>.md`，和 repo 根目錄的 `.mh/agents/<id>.md`。repo 的根目錄是從 `cwd` 往上找第一個有 `.git` 的目錄；不在 repo 裡時就是 `cwd` 自己。
+- 格式：`+++` 包住的 TOML frontmatter，下面是 system prompt。`description` 和 prompt 必填而且不能是空的；`model` 選填，是 `provider/model`；`tools` 選填，是 tool 名稱的清單，省略表示全部，`[]` 表示沒有。不認識的欄位是錯誤。
+- 檔名去掉 `.md` 就是 id。只能用 1 到 64 個 ASCII 英數字、`-` 和 `_`，第一個字元是英數字。
+- 優先順序：插件註冊的定義、專案的檔案、設定目錄的檔案。和插件同名的檔案被忽略；專案的 role 蓋過設定目錄的。讀不進來的檔案跳過並記 warning。
+- Session 建立時（以及啟動時讀回既有的 session 時）解析一次，放在 session 上。之後改檔案，對新的 session 生效；`task` 開的子 session 每次都是新的。
+- `AgentRegistry::resolve` 和 `list_at` 照 session 的 `cwd` 找檔案。專案的 role 只在那個 repo 的 session 裡看得到。
+- 設定目錄的 role 可以用 `AgentService::list_roles` 讀（連同讀不進來的檔案和可用的 tool 清單）、`save_role` 寫回 `agents/<id>.md`、`delete_role` 刪除。插件註冊的 id 不能寫成 role；`tools` 裡不存在的 tool 也拒絕。專案的 role 只用手改檔。
+- `RoleInfo` 是檔案裡的資料：`id`、`description`、`model`、`tools`、`prompt`。寫檔是原子性的（暫存檔加改名，0600，目錄 0700），跟 `rules.json` 一樣。
 
 ## Session 事件
 
@@ -484,7 +507,7 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 | `Llm` | 把訊息和 tool 定義送給模型，文字邊收邊送進 sink，最後回傳整則回覆 | `llm-core` 加三個協定插件 |
 | `ToolRegistry` | 註冊和列出 tool；執行一次完整的 tool 呼叫 | `tools-core`，另有檔案和 shell 兩個 tool 插件 |
 | `SessionStore` | 寫入和讀取事件 log | `session-sqlite` |
-| `AgentRegistry` | 註冊和列出 agent 定義 | 由 `agent-default` 提供 |
+| `AgentRegistry` | 註冊 agent 定義、列出[自訂 role](#自訂-role)，以及照目錄找定義 | 由 `agent-default` 提供 |
 | `Approvals` | 寫入核准請求，等使用者回答 | 由 `agent-default` 提供 |
 | `Questions` | 步驟 8：寫入問題，等使用者回答，見[問使用者](#問使用者) | 由 `agent-default` 提供 |
 | `ShellJobs` | 背景命令的列表、讀取、停止與訂閱，見[背景命令](#背景命令) | `tool-shell`；`rpc-client` 轉給 server |
@@ -733,6 +756,7 @@ pub enum Reply {
 ### 子 agent
 
 - `tool-task` 註冊 `task`，參數是 agent 定義的 id 和交給它的文字。它照[多 agent](#多-agent) 的做法開一個子 session、`prompt`、等它的 `TurnEnded`，把最後一則回覆的文字當成結果。
+- `task` 的說明不點名定義。模型在每個請求的最後看到可以指派的 agent 清單（`id: description`），由 `tool-task` 在 `context.build` 加，只在該 session 的 agent 允許 `task` 時。清單是 `AgentRegistry::list_at` 的結果，所以包含[自訂 role](#自訂-role)。
 - `task` 的 `effect` 是 `None`。它自己不改東西，子 session 裡的呼叫各自走核准。
 - 它另外註冊一個 agent 定義 `explore`，只能用唯讀的 tool，給「找出某個東西在哪裡」這種工作。
 - 子 session 用父 session 的 `cwd` 和當時的模式。定義沒有指定模型時，也用父 session 的模型。

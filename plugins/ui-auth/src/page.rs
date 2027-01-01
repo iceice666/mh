@@ -372,14 +372,10 @@ impl Accounts {
                 .as_deref()
                 .and_then(|id| id.parse().ok())
                 .or_else(|| {
+                    // The agent of every new session is the default one.
                     let agents = &self.loaded.as_ref()?.agents;
-                    let find = |id| agents.iter().find(|agent| agent.id.as_str() == id);
-                    now.agent
-                        .as_deref()
-                        .and_then(find)
-                        .or_else(|| find("default"))?
-                        .model
-                        .clone()
+                    let default = agents.iter().find(|agent| agent.id.as_str() == "default")?;
+                    default.model.clone()
                 });
         let name = current
             .as_ref()
@@ -419,7 +415,6 @@ impl Accounts {
             .find(|info| Some(&info.id) == current.as_ref());
         let wanted = now.effort.clone().map(Effort);
         let level = info.and_then(|info| info.preferred_effort(wanted.as_ref()));
-        let agent = now.agent.clone();
         let with_effort: Vec<_> = models
             .iter()
             .filter(|info| {
@@ -437,7 +432,6 @@ impl Accounts {
         }
         .popover(trigger, Anchor::BottomRight, move |model, _| {
             shell.set_model(ModelChoice {
-                agent: agent.clone(),
                 model: Some(model.to_string()),
                 effort: keep.clone().filter(|_| with_effort.contains(&model)),
             });

@@ -108,7 +108,6 @@ test('pair, replay, decide, recover both lost writes and revoke', {
     }
     if (!paired) return json({error:'unauthorized'},401);
     if (path === '/sessions') return json(sessions);
-    if (path === '/agents') return json(['other','default']);
     if (path === '/models') return json(['model']);
     if (path === '/projects') {
       const dir = url.searchParams.get('path');
@@ -212,7 +211,7 @@ test('pair, replay, decide, recover both lost writes and revoke', {
   assert.deepEqual(create,recreate);
   assert.deepEqual(prompt,reprompt);
   assert.notEqual(create.key,prompt.key);
-  assert.deepEqual(create,{key:create.key,agent:'default',cwd:'/repo/src & test',model:null,mode:'plan'});
+  assert.deepEqual(create,{key:create.key,cwd:'/repo/src & test',model:null,mode:'plan'});
   assert.deepEqual(prompt,{key:prompt.key,text:'測試',busy:'reject'});
   for (const {headers} of writes) {
     assert.equal(headers['x-mh-request'],'1');

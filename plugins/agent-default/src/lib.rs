@@ -4,6 +4,7 @@
 
 mod compact;
 mod follow;
+mod roles;
 mod rules;
 mod service;
 mod session;
@@ -42,6 +43,7 @@ struct Settings {
 
 pub struct AgentDefault {
     default_cwd: Option<PathBuf>,
+    config_dir: PathBuf,
     data_dir: PathBuf,
     small_model: tokio::sync::watch::Sender<Option<ModelId>>,
     activity: Arc<tokio::sync::RwLock<()>>,
@@ -59,10 +61,16 @@ impl AgentDefault {
     }
 
     /// `default_cwd` is for sessions that do not name a working directory. Without one,
-    /// they have to. `data_dir` gets the rules that the user keeps for a directory.
-    pub fn new(default_cwd: impl Into<Option<PathBuf>>, data_dir: PathBuf) -> Self {
+    /// they have to. `config_dir` gets the roles in `agents/`, and `data_dir` the rules
+    /// that the user keeps for a directory.
+    pub fn new(
+        default_cwd: impl Into<Option<PathBuf>>,
+        config_dir: PathBuf,
+        data_dir: PathBuf,
+    ) -> Self {
         Self {
             default_cwd: default_cwd.into(),
+            config_dir,
             data_dir,
             small_model: tokio::sync::watch::channel(None).0,
             activity: Arc::default(),
@@ -112,10 +120,22 @@ impl Plugin for AgentDefault {
             let gone = gone.clone();
             async move { gone.cancel() }
         })?;
-        let (cwd, data_dir) = (self.default_cwd.clone(), self.data_dir.clone());
+        let (cwd, config_dir, data_dir) = (
+            self.default_cwd.clone(),
+            self.config_dir.clone(),
+            self.data_dir.clone(),
+        );
         let small = self.small_model.subscribe();
-        let service =
-            Service::load(&ctx, cwd, data_dir, small, self.activity.clone(), gone).await?;
+        let service = Service::load(
+            &ctx,
+            cwd,
+            config_dir,
+            data_dir,
+            small,
+            self.activity.clone(),
+            gone,
+        )
+        .await?;
         let service = Handle(service);
         service.repair().await;
         service.register(

@@ -51,10 +51,10 @@ pub mod agent {
     use std::path::PathBuf;
 
     use contract_agent::{
-        AGENT_SERVICE, AgentError, AgentInfo, Answer, ApprovalId, Effort, Listing, Mode, ModelId,
-        ModelInfo, Prompted, ProviderId, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey,
-        RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor, SessionId, SessionOpts,
-        SessionPage, StoredRule, TurnId, UserInput, WhenBusy,
+        AGENT_SERVICE, AgentError, AgentId, AgentInfo, Answer, ApprovalId, Effort, Listing, Mode,
+        ModelId, ModelInfo, Prompted, ProviderId, ProviderInfo, QuestionId, QueuedId, Reply,
+        RequestKey, RoleInfo, Roles, RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor,
+        SessionId, SessionOpts, SessionPage, StoredRule, TurnId, UserInput, WhenBusy,
     };
 
     use super::Subscribed;
@@ -76,6 +76,9 @@ pub mod agent {
         "agent.service.delete_session" DeleteSession { session: SessionId } -> ();
         "agent.service.list_rules" ListRules { dir: Option<PathBuf> } -> Vec<StoredRule>;
         "agent.service.remove_rule" RemoveRule { rule: RuleId } -> ();
+        "agent.service.list_roles" ListRoles {} -> Roles;
+        "agent.service.save_role" SaveRole { role: RoleInfo } -> ();
+        "agent.service.delete_role" DeleteRole { id: AgentId } -> ();
         "agent.service.list_providers" ListProviders {} -> Vec<ProviderInfo>;
         "agent.service.set_api_key" SetApiKey { provider: ProviderId, key: Option<Secret> } -> ();
         "agent.service.respond" Respond { session: SessionId, approval: ApprovalId, answer: Answer } -> ();

@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use contract_agent::{
-    AgentInfo, AgentService, Answer, ApprovalId, Effort, EventStream, Listing, Mode, ModelId,
-    ModelInfo, Prompted, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey,
-    Result as AgentResult, RuleId, SearchCursor, SearchPage, Secret, Seq, SessionCursor, SessionId,
-    SessionListStream, SessionOpts, SessionPage, StoredRule, TurnId, UserInput, WhenBusy,
+    AgentId, AgentInfo, AgentService, Answer, ApprovalId, Effort, EventStream, Listing, Mode,
+    ModelId, ModelInfo, Prompted, ProviderInfo, QuestionId, QueuedId, Reply, RequestKey,
+    Result as AgentResult, RoleInfo, Roles, RuleId, SearchCursor, SearchPage, Secret, Seq,
+    SessionCursor, SessionId, SessionListStream, SessionOpts, SessionPage, StoredRule, TurnId,
+    UserInput, WhenBusy,
 };
 use contract_auth::{AccountInfo, AuthError, AuthService, CredentialRecord, HostId, ProviderId};
 use contract_ui::{Action, ContributionId, UiError, UiFeed, UiFeedStream};
@@ -131,6 +132,18 @@ impl AgentService for Remote {
 
     async fn remove_rule(&self, rule: RuleId) -> AgentResult<()> {
         self.call(agent::RemoveRule { rule }).await
+    }
+
+    async fn list_roles(&self) -> AgentResult<Roles> {
+        self.call(agent::ListRoles {}).await
+    }
+
+    async fn save_role(&self, role: RoleInfo) -> AgentResult<()> {
+        self.call(agent::SaveRole { role }).await
+    }
+
+    async fn delete_role(&self, id: AgentId) -> AgentResult<()> {
+        self.call(agent::DeleteRole { id }).await
     }
 
     async fn list_providers(&self) -> AgentResult<Vec<ProviderInfo>> {
