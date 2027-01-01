@@ -4,7 +4,7 @@
 
 |  | Rust | JavaScript |
 | --- | --- | --- |
-| 載入 | 編進 binary，由 profile 依名稱啟用 | `js-host` 插件在執行期從目錄載入 |
+| 載入 | 編進 binary，由 profile 依名稱啟用 | `js-host` 在執行期從目錄或記憶體載入 |
 | 熱重載 | 沒有；改完要重新編譯 | 有；dispose scope 後重新載入檔案 |
 | 能做的事 | 全部 | Tool、事件 handler、agent 定義、命令、狀態列項目、底部面板 |
 | 不能做的事 | — | 畫面 view、提供 local contract |
@@ -20,11 +20,82 @@
 - 有些插件停用之後就沒有地方能再啟用：`host-admin` 自己、把 Command 送到使用者面前的 `ui-shell` 和 `rpc-server`，以及這三個直接或間接依賴的插件。`mh-cli` 在建構 `host-admin` 時依 profile 算出這張清單，它不替這些插件註冊 Command。
 - `host-admin` 在 agent 那一端，所以 `remote` 的使用者看到的是 server 的插件。第一版沒有停用 remote client 自己插件的入口。
 
+## 用 creative 開發插件
+
+在新對話的 Agent 選單選 `creative`。它由 `js-host` 註冊，`desktop` 和 `server` 都有。遠端連線時，插件在 server 上執行和儲存。這是另一個 Agent，不是另一種核准模式。
+
+1. **試作**：例如「先做一個臨時面板，顯示目前時間」。核准 `plugin_load` 後立即生效，換 session 仍在。臨時插件與正式版共用 `manifest`、`apply(ctx)`、QuickJS 和子 scope。修改時重新載入同名插件，不必重新編譯 mh。
+2. **安裝**：確認行為後，請 `creative` 儲存。`plugin_save` 將同一份原始碼寫到設定目錄的 `plugins/<name>/index.ts` 或 `index.js`。不覆蓋既有目錄，也不重新執行 `apply`；現有狀態繼續用。之後改檔案會熱重載，下次啟動會從目錄載入。
+3. **改寫成 Rust**：需要原生功能時，在 mh 的原始碼目錄請 Agent 按已驗證的行為寫測試和 Rust crate，在 `crates/mh-cli/src/plugins.rs` 註冊並加入 profile。切換前移走同名 JS 版，避免重複註冊。這一步不是自動轉譯。
+
+只有 `creative` 可以直接呼叫以下工具；`run_script` 和其他工具不能巢狀呼叫它們。JS 的 `tool.before`、`tool.after` 不處理這些管理呼叫。
+
+| 工具 | 用途 |
+| --- | --- |
+| `plugin_list()` | 列出名稱、臨時或已安裝、是否執行中，以及臨時版本的 `revision`。已安裝插件用目錄名查詢。 |
+| `plugin_permissions({name})` | 查詢 profile 對指定名稱的臨時、安裝權限上限，不回傳 Secret 值、環境變數名稱或認證端點。 |
+| `plugin_load({name, code, language?, permissions?})` | 載入或替換一個臨時插件。單檔，最多 512 KiB；`language` 是 `ts`（預設）或 `js`，只能 import `mh`。名稱限 1–80 個 ASCII 英數字、`-`、`_`，不能取 `node_modules`，且須等於 `manifest.name`。 |
+| `plugin_read({name})` | 讀取臨時或已載入插件的入口原始碼，保留 TS 型別。 |
+| `plugin_logs({name})` | 讀取最近的 console 和錯誤紀錄，每個名稱最多 100 筆，每筆最多 2048 bytes。 |
+| `plugin_save({name, revision})` | 安裝正在執行的臨時版本。若別的 session 已改版則拒絕，須先重新確認內容。 |
+| `plugin_unload({name, revision})` | 卸載指定臨時版本，撤回它註冊的項目，不刪除磁碟檔案。 |
+
+`js-host` 停用或結束時，未儲存的插件不再執行；工具參數和結果仍會留在 session log。更新若在執行 `apply` 之前失敗，舊版繼續執行；若 `apply` 失敗，會嘗試用舊原始碼重建，插件內部狀態會重設。
+
+**只載入你信任的程式碼**。`creative` 和臨時插件不能用 `shell`、`shell_*`、`run_script` 或 `task`；要執行原生測試可開 `default` session。儲存不會擴張目前實例的權限。`approval-default` 會逐次詢問載入、替換、儲存和卸載，即使是 Full access；Plan 模式則拒絕。原始碼和 console 可能傳給模型，不要放入密鑰。
+
+## 插件權限和 Secret
+
+`manifest.requires` 決定插件能用哪些 registry。註冊 UI 或工具仍只需要對應的 `requires`。其他敏感能力**預設不開放**，要同時有以下授權：
+
+1. 插件在 `manifest.permissions` 宣告所需子集。不能靠修改執行中的 JS 物件增加權限。
+2. 使用者在執行 agent 的 profile 設定 `[plugin.js-host.grants.<名稱>]`。有權限的插件目錄名必須等於 `manifest.name`；勿將有授權的目錄指向不信任的來源。
+3. 臨時插件要使用敏感能力，使用者還須在 `[plugin.js-host]` 的 `drafts` 明列名稱，`plugin_load` 的 `permissions` 須和 manifest 一致。核准畫面會顯示權限和程式碼。無權限的原型不需要這些設定。
+
+| `permissions` 及 `grants` 欄位 | 授權範圍 |
+| --- | --- |
+| `secrets` | 允許呼叫的認證操作別名。只授權固定請求，不開放一般網路。 |
+| `network` | `fetch` 的 HTTP(S) origin 清單，例如 `https://api.example.org`，不含路徑或尾斜線。含連接埠時需一致。不跟隨重新導向，不能改 `Host`。 |
+| `tools` | `cx.call` 可呼叫的工具名稱，還須通過呼叫者的工具清單及正常核准。不要授權不信任的工具或可間接存取密鑰的程式。 |
+| `events` | `tool.before`、`tool.after`、`context.build` 的子集。可看到跨 session 的內容，攔截事件可拒絕。 |
+| `agents`、`rewrite`、`approve` | 僅安裝版可設為 `true`，分別允許註冊 Agent、改寫攔截事件、核准一般工具。後兩者仍須取得對應事件。 |
+
+### 設定認證操作
+
+在 `~/.config/mh/desktop.toml`（遠端為 server 上的 `server.toml`）合併以下區塊。這是示意端點，替換為你信任、只回傳所需 JSON 的 HTTPS API。不要將密鑰寫入 profile、JS 程式碼、URL、聊天或 log。
+
+```toml
+[plugin.js-host]
+drafts = ["quota"]
+
+[plugin.js-host.secrets.usage]
+url = "https://api.example.org/v1/usage"
+env = "QUOTA_API_KEY"
+key_file = "quota"  # 選填，對應設定目錄的 keys/quota
+auth = "bearer"     # 或 x-api-key、x-auth-token
+
+[plugin.js-host.grants.quota]
+secrets = ["usage"]
+```
+
+[quota 範例](../js/examples/quota/index.ts) 只宣告 `permissions: { secrets: ["usage"] }`，在 `apply` 用 `await ctx.secrets.request("usage")`。JS 不能指定網址、方法、標頭或金鑰來源。Host 固定用 GET，不跟隨重新導向，僅回傳成功的 JSON（最多 2 MiB），不傳回 HTTP 標頭或原始錯誤。Host 拒絕包含該金鑰明文的回應，包括 JSON 跳脫字元；無法防止惡意服務以其他編碼洩漏金鑰。不要使用回顯服務。
+
+`env` 和 `key_file` 至少指定一項。每次請求依序查行程環境、mh 設定目錄的 `.env`、`keys/` 下的指定檔名，不讀專案的 `.env`；檔案建議 `0600`。輪替時更新來源，不必改插件。撤權時移除對應 grant 或項目，若移除整個 grant 也要移除 `drafts` 的名稱。確認 profile 已成功套用，或重啟 mh；無效的 profile 不會取代先前設定。重新載入 `js-host` 會丟棄臨時實例，變更設定前先保留程式碼。
+
+### 舊插件遷移
+
+舊版使用 `fetch`、`cx.call`、`ctx.on`、註冊 Agent 或自動核准的插件，都需補上 `manifest.permissions` 和對應的 profile 授權。模組最上層不能發請求，移到 `apply`。例如下方 `word-count` 需要：
+
+```toml
+[plugin.js-host.grants.word-count]
+events = ["tool.before"]
+```
+
 ## JS 插件
 
 - 引擎是 QuickJS-NG，透過 rquickjs 綁定。Rust 的 future 和 JS 的 Promise 可以互轉，所以 Service 呼叫在 JS 這邊是 `await`。
 - 插件可以是 `.js` 或 `.ts`，是一個 ES module，預設匯出 `apply(ctx)`，另外匯出 `manifest`。每個插件在 `~/.config/mh/plugins/` 底下有自己的目錄，入口是裡面的 `index.ts` 或 `index.js`，兩個都有就載入失敗。目錄可以是 symlink，指到的地方有變動時也會重新載入。名稱以 `.` 開頭的目錄和 `node_modules` 跳過。
-- 插件的名稱是 manifest 的 `name`，可以跟目錄不同名。兩個插件不能同名。
+- 插件的名稱是 manifest 的 `name`，不要求敏感權限的已安裝插件可以跟目錄不同名。兩個插件不能同名。
 - `js-host` 在載入 `.ts` 時把它轉成 JS。轉譯用 oxc，只去掉型別，不做型別檢查。結果不快取：500 行的檔案在 release build 用不到 1 毫秒。oxc 釘在確切的版號，理由見[依賴規則](architecture.md#repository-結構)。
 - 錯誤裡的行號是轉譯後的，跟 `.ts` 可能不同；語法錯誤的行號是原檔的。
 - 型別定義是 `js/types/index.d.ts`，型別檢查交給編輯器。`js/types/tsconfig.json` 是可以複製到 `plugins` 目錄的範本，`js/examples` 有範例。
@@ -50,7 +121,7 @@ JS 插件能用的東西：
 | Tool 的呼叫 context | `run` 的第二個參數。有 session、agent、cwd，以及 `call(名稱, 參數)` |
 
 - 沒有檔案和 process 的 API。需要時用呼叫 context 的 `call` 去呼叫 `tool-fs` 和 `tool-shell`，走[同一條流程](agent.md#tool)，包括核准。
-- 隔離是為了穩定，不是安全邊界。JS 插件是使用者自己裝的程式，而且能核准 tool 呼叫，要當成受信任的程式碼。記憶體上限和時限防的是寫壞的插件拖垮 mh。
+- 隔離是為了穩定，不是安全邊界。JS 插件是使用者自己裝的程式，授權後甚至能核准 tool 呼叫，要當成受信任的程式碼。記憶體上限和時限防的是寫壞的插件拖垮 mh。
 
 ```ts
 import { reject, type Component, type Context, type Manifest } from "mh";
@@ -58,6 +129,7 @@ import { reject, type Component, type Context, type Manifest } from "mh";
 export const manifest: Manifest = {
   name: "word-count",
   api: 1,
+  permissions: { events: ["tool.before"] },
   requires: ["tools.registry", "ui.registry"],
 };
 
@@ -133,7 +205,7 @@ export default async function apply(ctx: Context) {
 | 回傳 `reject(理由)` | 拒絕 |
 | 丟出例外 | Handler 出錯 |
 
-要核准一個呼叫，就回傳 `approve(event)`。插件名稱和呼叫內容的雜湊由 `js-host` 在 Rust 這邊補上，JS 不用自己算。
+已安裝且有 `approve` 和 `tool.before` 權限的插件可回傳 `approve(event)` 核准一般呼叫。插件名稱和呼叫內容的雜湊由 `js-host` 在 Rust 這邊補上，JS 不用自己算。
 
 透過 `ctx` 註冊的東西在 scope 結束時自動撤回，JS 插件不需要自己寫清理。只有插件在 mh 以外留下的東西要用 `ctx.effect` 收，例如向別的 server 登記過的東西。它最多跑 1 秒，插件是被中止的就不跑。
 

@@ -1249,6 +1249,74 @@ fn a_session_with_another_agent() {
 }
 
 #[test]
+fn the_creative_agent_gets_plugin_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    llm.push([
+        Step::Reply(vec![text("I cannot load plugins.")]),
+        Step::Reply(vec![call("preview", "plugin_load", json!({
+            "name": "demo",
+            "code": "export const manifest = { name: 'demo', api: 1, requires: ['ui.registry'] }; export default ctx => ctx.require('ui.registry').addStatusItem({text: 'Demo running'});"
+        }))]),
+        Step::Reply(vec![text("I can load plugins.")]),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.resize(1200.0, 800.0);
+
+    test.screen.click("Message");
+    test.screen.write("Can you load plugins?");
+    test.screen.press("enter");
+    test.screen.shows("Answer: I cannot load plugins.");
+    let request = llm.last_request();
+    assert!(!request.tools.iter().any(|tool| tool.name == "plugin_load"));
+
+    test.screen.press("secondary-n");
+    test.screen.shows("What should the agent work on?");
+    test.screen.click("Agent default");
+    test.screen
+        .click("Agent creative: Builds and tests JavaScript and TypeScript plugins.");
+    test.screen
+        .until("the choice", |screen| says(screen, "Agent creative"));
+    test.screen.click("Message");
+    test.screen.write("Can you load plugins?");
+    test.screen.press("enter");
+    test.screen.shows("Run this temporary plugin?");
+    test.screen.shows("Check requested access");
+    test.screen.click("Approve");
+    test.screen.shows("Answer: I can load plugins.");
+    test.screen.shows("Demo running");
+    let request = llm.last_request();
+    assert!(
+        !request
+            .tools
+            .iter()
+            .any(|tool| matches!(tool.name.as_str(), "shell" | "task" | "run_script"))
+    );
+    for name in [
+        "plugin_permissions",
+        "plugin_load",
+        "plugin_read",
+        "plugin_list",
+        "plugin_logs",
+        "plugin_save",
+        "plugin_unload",
+    ] {
+        assert!(
+            request.tools.iter().any(|tool| tool.name == name),
+            "missing {name}"
+        );
+    }
+
+    assert!(says(&mut test.screen, "Agent creative"));
+    test.screen.press("secondary-n");
+    test.screen.shows("What should the agent work on?");
+    assert!(says(&mut test.screen, "Agent creative"));
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
 fn the_keys_and_the_models_in_the_settings() {
     use contract_agent::{Effort, ModelInfo};
 
@@ -1906,12 +1974,13 @@ fn a_plugin_in_typescript_on_both_kinds_of_program() {
         let plugin = config.join("plugins/word-count");
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(plugin.join("index.ts"), WORD_COUNT).unwrap();
+        let grant = "[plugin.js-host.grants.word-count]\nevents = ['tool.before']\n";
 
         let mut running = Vec::new();
         if is_remote {
             let addr = free_addr();
             let block = format!("[plugin.rpc-server]\nbind = \"{addr}\"\n");
-            let profile = format!("[profile]\nextends = \"server\"\n{block}");
+            let profile = format!("[profile]\nextends = \"server\"\n{block}{grant}");
             std::fs::write(config.join("server.toml"), profile).unwrap();
             std::fs::write(config.join("token"), format!("{TOKEN}\n")).unwrap();
             let (runtime, plugins) = test.plugins(&dir.join(agent), "server", &llm);
@@ -1920,6 +1989,11 @@ fn a_plugin_in_typescript_on_both_kinds_of_program() {
             running.push(test.wait(launch(runtime, plugins)).unwrap());
             test.screen.shows("Connected");
         } else {
+            std::fs::write(
+                config.join("desktop.toml"),
+                format!("[profile]\nextends = 'desktop'\n{grant}"),
+            )
+            .unwrap();
             let (runtime, plugins) = test.profile(dir, "desktop", &llm);
             running.push(test.wait(launch(runtime, plugins)).unwrap());
             test.screen.click("Show Word count");

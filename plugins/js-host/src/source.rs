@@ -15,6 +15,7 @@ use oxc::parser::Parser;
 use oxc::semantic::SemanticBuilder;
 use oxc::span::SourceType;
 use oxc::transformer::{TransformOptions, Transformer};
+use sha2::{Digest, Sha256};
 
 /// The module with `reject` and `approve`.
 const MH: &str = "mh";
@@ -28,6 +29,42 @@ const TARGET: &str = "es2023";
 pub struct Source {
     pub entry: &'static str,
     pub modules: Arc<Modules>,
+    /// Keep the original entry, not the output of the TypeScript compiler.
+    pub original: Arc<str>,
+}
+
+impl Source {
+    pub fn memory(entry: &'static str, text: String) -> Result<Self, String> {
+        let original = Arc::from(text.as_str());
+        let module = compile(entry, text)?;
+        if module.imports.iter().any(|name| name != MH) {
+            return Err("a temporary plugin may only import `mh`".into());
+        }
+        let modules = Modules::from([(MH.into(), MH_SOURCE.into()), (entry.into(), module.code)]);
+        Ok(Self {
+            entry,
+            original,
+            modules: Arc::new(modules),
+        })
+    }
+
+    /// A save approved in one session must not install another session's edit.
+    pub fn revision(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.entry);
+        hash.update(self.original.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    /// Publish the complete directory at once. Neither an empty directory nor a
+    /// symlink made between the load and the save may be replaced.
+    pub fn install(&self, dir: &Path) -> std::io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let stage = tempfile::tempdir_in(dir.parent().unwrap())?;
+        fs::write(stage.path().join(self.entry), self.original.as_bytes())?;
+        renameat_with(CWD, stage.path(), CWD, dir, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
 }
 
 /// Reads the entry and everything that it imports. `Ok(None)` means that the directory is
@@ -46,12 +83,16 @@ pub fn read(dir: &Path) -> Result<Option<Source>, String> {
         _ => return Err("there are both an index.ts and an index.js".to_string()),
     };
     let mut modules = Modules::from([(MH.to_string(), MH_SOURCE.to_string())]);
+    let mut original = Arc::from("");
     let mut open = vec![entry.to_string()];
     while let Some(name) = open.pop() {
         if modules.contains_key(&name) {
             continue;
         }
         let text = fs::read_to_string(dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
+        if name == entry {
+            original = Arc::from(text.as_str());
+        }
         let module = compile(&name, text)?;
         for import in module.imports {
             open.extend(find(dir, &name, &import)?);
@@ -60,6 +101,7 @@ pub fn read(dir: &Path) -> Result<Option<Source>, String> {
     }
     Ok(Some(Source {
         entry,
+        original,
         modules: Arc::new(modules),
     }))
 }

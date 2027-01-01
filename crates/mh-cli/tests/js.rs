@@ -26,10 +26,14 @@ const SETTINGS: &str = "memory_limit_mb = 32\ncpu_timeout_ms = 300\nawait_timeou
 
 /// `js-host` with its settings, and the plugins that the tests need next to it.
 fn js(dir: &Path) -> Vec<Arc<dyn Plugin>> {
+    js_with(dir, "")
+}
+
+fn js_with(dir: &Path, policy: &str) -> Vec<Arc<dyn Plugin>> {
     let paths = Paths::under(&dir.join("mh"));
     std::fs::create_dir_all(&paths.config).unwrap();
     let names = r#"["js-host", "contrib-core", "tool-shell", "approval-default"]"#;
-    let profile = format!("[profile]\nplugins = {names}\n[plugin.js-host]\n{SETTINGS}\n");
+    let profile = format!("[profile]\nplugins = {names}\n[plugin.js-host]\n{SETTINGS}\n{policy}\n");
     std::fs::write(paths.config.join("js.toml"), profile).unwrap();
     let profiles = Profiles {
         builtin: &[],
@@ -49,12 +53,17 @@ fn write(dir: &Path, file: &str, text: &str) {
 
 /// A plugin `name` that can use all three registries. `body` is the body of `apply`.
 fn source(name: &str, body: &str) -> String {
+    requesting(name, body, json!({}))
+}
+
+fn requesting(name: &str, body: &str, permissions: Value) -> String {
     format!(
         r#"
         import {{ reject, approve, type Context }} from "mh";
         export const manifest = {{
           name: "{name}",
           api: 1,
+          permissions: {permissions},
           requires: ["tools.registry", "agent.registry", "ui.registry"],
         }};
         export default async function apply(ctx: Context) {{
@@ -138,7 +147,15 @@ async fn a_tool_and_a_handler_in_a_turn() {
         ]),
         Step::Reply(vec![text("done")]),
     ]);
-    let a = app(dir.path(), llm, js(dir.path())).await;
+    let a = app(
+        dir.path(),
+        llm,
+        js_with(
+            dir.path(),
+            "[plugin.js-host.grants.word-count]\nevents=['tool.before']",
+        ),
+    )
+    .await;
     let session = a.session("s").await;
     let turn = a.prompt(&session, "count").await;
     assert_eq!(a.ended(&session, &turn).await, TurnOutcome::Completed);
@@ -283,9 +300,18 @@ async fn a_promise_that_never_settles_fails_only_its_call() {
     let body = "tool('never', () => new Promise(() => {}));\n\
                 tool('fine', () => 'fine');\n\
                 ctx.on('tool.before', (e) => e.call.name === 'list_dir' ? new Promise(() => {}) : e);";
-    write(dir, "b/index.ts", &source("b", body));
+    write(
+        dir,
+        "b/index.ts",
+        &requesting("b", body, json!({"events":["tool.before"]})),
+    );
     let start = Instant::now();
-    let a = app(dir, FakeLlm::default(), js(dir)).await;
+    let a = app(
+        dir,
+        FakeLlm::default(),
+        js_with(dir, "[plugin.js-host.grants.b]\nevents=['tool.before']"),
+    )
+    .await;
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(!a.has_tool("never-there"));
     assert_eq!(
@@ -336,7 +362,11 @@ async fn unloading_a_plugin_cancels_its_tool() {
     let dir = dir.path();
     let body =
         "tool('slow', (_, cx) => cx.call('shell', { command: 'touch started; sleep 60' }), true)";
-    write(dir, "p/index.ts", &source("p", body));
+    write(
+        dir,
+        "p/index.ts",
+        &requesting("p", body, json!({"tools":["shell"]})),
+    );
     let llm = FakeLlm::default();
     llm.push([
         Step::Reply(vec![call("1", "slow", json!({}))]),
@@ -351,7 +381,7 @@ async fn unloading_a_plugin_cancels_its_tool() {
         ctx.on::<ToolBefore>(approve)?;
         Ok(())
     });
-    let mut plugins = js(dir);
+    let mut plugins = js_with(dir, "[plugin.js-host.grants.p]\ntools=['shell']");
     plugins.push(yes);
     let a = app(dir, llm, plugins).await;
     let session = a.session("s").await;
@@ -381,7 +411,11 @@ async fn a_tool_of_a_tool_needs_an_approval() {
                   try { return 'got ' + await cx.call('shell', { command }) }\n\
                   catch (error) { return 'failed: ' + error.message }\n\
                 })";
-    write(dir, "p/index.ts", &source("p", body));
+    write(
+        dir,
+        "p/index.ts",
+        &requesting("p", body, json!({"tools":["shell"]})),
+    );
     let llm = FakeLlm::default();
     llm.push([
         Step::Reply(vec![
@@ -390,7 +424,12 @@ async fn a_tool_of_a_tool_needs_an_approval() {
         ]),
         Step::Reply(vec![text("done")]),
     ]);
-    let a = app(dir, llm, js(dir)).await;
+    let a = app(
+        dir,
+        llm,
+        js_with(dir, "[plugin.js-host.grants.p]\ntools=['shell']"),
+    )
+    .await;
     let session = a.session("s").await;
     let turn = a.prompt(&session, "go").await;
     let mut events = a.agent.subscribe(session.clone(), None).await.unwrap();
@@ -456,7 +495,15 @@ async fn handlers_change_events() {
         ctx.require('agent.registry').register({
           id: 'js', description: 'd', systemPrompt: 'You are JS.', tools: ['read_file'],
         });";
-    write(dir, "p/index.ts", &source("p", body));
+    write(
+        dir,
+        "p/index.ts",
+        &requesting(
+            "p",
+            body,
+            json!({"events":["tool.before","tool.after","context.build"], "rewrite":true, "agents":true, "approve":true}),
+        ),
+    );
     let llm = FakeLlm::default();
     llm.push([
         Step::Reply(vec![
@@ -470,7 +517,7 @@ async fn handlers_change_events() {
         ]),
         Step::Reply(vec![text("done")]),
     ]);
-    let a = app(dir, llm, js(dir)).await;
+    let a = app(dir, llm, js_with(dir, "[plugin.js-host.grants.p]\nevents=['tool.before','tool.after','context.build']\napprove=true\nagents=true\nrewrite=true")).await;
     let session = a.session("s").await;
     let turn = a.prompt(&session, "go").await;
     let outcome = a.ended(&session, &turn).await;
@@ -550,7 +597,11 @@ async fn the_things_around_a_plugin() {
          tool('globals', () => [typeof process, typeof require, typeof host, typeof WebSocket]);
          ctx.effect(() => fetch('{url}/undone'));"
     );
-    write(dir, "p/index.ts", &source("p", &body));
+    write(
+        dir,
+        "p/index.ts",
+        &requesting("p", &body, json!({"network":[url, "http://127.0.0.1:1"]})),
+    );
     write(
         dir,
         "broken/index.js",
@@ -562,7 +613,15 @@ async fn the_things_around_a_plugin() {
         "export const manifest = { name: 'future', api: 2 }; export default () => {}",
     );
     write(dir, "empty/README.md", "");
-    let a = app(dir, FakeLlm::default(), js(dir)).await;
+    let a = app(
+        dir,
+        FakeLlm::default(),
+        js_with(
+            dir,
+            &format!("[plugin.js-host.grants.p]\nnetwork=['{url}','http://127.0.0.1:1']"),
+        ),
+    )
+    .await;
     assert_eq!(
         a.call("fetch", json!({})).await,
         ok(r#"[true,201,"1, 2",[1]]"#)
@@ -703,5 +762,392 @@ async fn items_in_the_window() {
         Err(UiError::NotFound)
     );
     drop((feed, items));
+    a.stop().await;
+}
+
+/// Run one tool in a fresh creative session. Even with full access, changes need a
+/// real one-time approval. Each session sees the plugins of the same host.
+async fn creative(
+    a: &App,
+    id: &str,
+    tool: &str,
+    args: Value,
+    answer: Option<Answer>,
+) -> ToolOutput {
+    let mut opts = contract_agent::SessionOpts::new(AgentId::new("creative"));
+    opts.mode = contract_agent::Mode::Full;
+    let session = a.agent.create_session(opts, common::key(id)).await.unwrap();
+    a.llm.push([
+        Step::Reply(vec![call(id, tool, args.clone())]),
+        Step::Reply(vec![text("done")]),
+    ]);
+    let turn = a.prompt(&session, id).await;
+    if let Some(answer) = answer {
+        let mut events = a.agent.subscribe(session.clone(), None).await.unwrap();
+        let approval = find(&mut events, |item| match item {
+            SessionItem::Durable {
+                event:
+                    SessionEvent::ApprovalRequested {
+                        approval,
+                        call,
+                        offers,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(call.name, tool);
+                assert_eq!(call.arguments, args);
+                assert!(offers.is_empty());
+                Some(approval)
+            }
+            _ => None,
+        })
+        .await;
+        a.agent
+            .respond(session.clone(), approval, answer)
+            .await
+            .unwrap();
+    }
+    assert_eq!(a.ended(&session, &turn).await, TurnOutcome::Completed);
+    let log = a.log(&session).await;
+    check_log(&log);
+    log.into_iter()
+        .find_map(|event| match event {
+            SessionEvent::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn parsed(output: ToolOutput) -> Value {
+    assert!(!output.is_error, "{output:?}");
+    serde_json::from_str(&output.content).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creative_prototype_to_installed_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let a = app(dir, FakeLlm::default(), js(dir)).await;
+    let path = dir.join("mh/config/plugins/meter");
+    let name = json!({"name":"meter"});
+    let code = source(
+        "meter",
+        "let n: number = 0; console.log('started'); tool('count_up', () => ++n);",
+    );
+    let load = json!({"name":"meter", "code":code});
+    let yes = || Some(Answer::approve());
+    assert!(matches!(
+        a.call("plugin_list", json!({})).await,
+        Err(CallError::NotAllowed(_))
+    ));
+    let no = creative(
+        &a,
+        "no",
+        "plugin_load",
+        load.clone(),
+        Some(Answer::reject()),
+    )
+    .await;
+    assert!(no.is_error && !a.has_tool("count_up"));
+    let info = parsed(creative(&a, "first", "plugin_load", load.clone(), yes()).await);
+    assert_eq!(info["temporary"], true);
+    assert!(
+        a.llm
+            .last_request()
+            .tools
+            .iter()
+            .any(|tool| tool.name == "count_up")
+    );
+    assert_eq!(a.call("count_up", json!({})).await, ok("1"));
+    let read = parsed(creative(&a, "read", "plugin_read", name.clone(), None).await);
+    assert_eq!(read["code"], code);
+    let bad = source(
+        "meter",
+        "tool('half', () => 0); throw new Error('broken apply')",
+    );
+    let error = creative(
+        &a,
+        "bad",
+        "plugin_load",
+        json!({"name":"meter", "code":bad}),
+        yes(),
+    )
+    .await;
+    assert!(error.is_error && error.content.contains("broken apply"));
+    assert!(!a.has_tool("half"));
+    assert_eq!(a.call("count_up", json!({})).await, ok("1"));
+    let logs = creative(&a, "logs", "plugin_logs", name.clone(), None).await;
+    assert!(logs.content.contains("started") && logs.content.contains("broken apply"));
+    let edited = code.replace("= 0;", "= 10;");
+    let update = json!({"name":"meter", "code":edited});
+    let next = parsed(creative(&a, "edit", "plugin_load", update, yes()).await);
+    assert_ne!(info["revision"], next["revision"]);
+    let list = parsed(creative(&a, "list", "plugin_list", json!({}), None).await);
+    assert_eq!(list, json!([next]));
+    let save = |v: &Value| json!({"name":"meter", "revision":v["revision"]});
+    let stale = creative(&a, "stale", "plugin_save", save(&info), yes()).await;
+    assert!(stale.is_error && stale.content.contains("revision"));
+    let rejected = creative(
+        &a,
+        "reject",
+        "plugin_save",
+        save(&next),
+        Some(Answer::reject()),
+    )
+    .await;
+    assert!(rejected.is_error && !path.exists());
+    assert_eq!(a.call("count_up", json!({})).await, ok("11"));
+    parsed(creative(&a, "save", "plugin_save", save(&next), yes()).await);
+    assert_eq!(
+        std::fs::read_to_string(path.join("index.ts")).unwrap(),
+        edited
+    );
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    assert_eq!(a.call("count_up", json!({})).await, ok("12"));
+    assert!(
+        creative(&a, "over", "plugin_load", load, yes())
+            .await
+            .is_error
+    );
+    write(
+        dir,
+        "meter/index.ts",
+        &source("meter", "tool('count_up', () => 'disk')"),
+    );
+    a.answers("count_up", "disk").await;
+    a.stop().await;
+    let restarted = app(dir, FakeLlm::default(), js(dir)).await;
+    assert_eq!(restarted.call("count_up", json!({})).await, ok("disk"));
+    restarted.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creative_unloads_a_draft_and_refuses_unsafe_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let a = app(
+        dir,
+        FakeLlm::default(),
+        js_with(
+            dir,
+            "drafts=['demo']\n[plugin.js-host.grants.demo]\nevents=['tool.before']",
+        ),
+    )
+    .await;
+    let yes = || Some(Answer::approve());
+    let code = r#"import {approve} from 'mh';
+        export const manifest = {name:'demo', api:1, permissions:{events:['tool.before']}, requires:['tools.registry']};
+        export default ctx => {
+          ctx.require('tools.registry').register({name:'temporary', description:'test', parameters:{type:'object'}, sideEffect:false,run:()=>42});
+          ctx.on('tool.before', e => approve(e));
+        }"#;
+    let load = |name: &str| json!({"name":name,"code":code,"language":"js", "permissions":{"events":["tool.before"]}});
+    for (id, name) in [
+        ("escape", "../x"),
+        ("reserved", "node_modules"),
+        ("mismatch", "different"),
+    ] {
+        assert!(
+            creative(&a, id, "plugin_load", load(name), yes())
+                .await
+                .is_error
+        );
+    }
+    let info = parsed(creative(&a, "js", "plugin_load", load("demo"), yes()).await);
+    assert_eq!(a.call("temporary", json!({})).await, ok("42"));
+    // A draft handler cannot grant approval to a shell command. This call has no
+    // real session in which approval can be requested.
+    assert!(matches!(
+        a.call("shell", json!({"command":"echo hi"})).await,
+        Err(CallError::Rejected(_))
+    ));
+    let args = json!({"name":"demo","revision":info["revision"]});
+    let path = dir.join("mh/config/plugins/demo");
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        creative(&a, "collision", "plugin_save", args.clone(), yes())
+            .await
+            .is_error
+    );
+    assert!(!path.join("index.js").exists());
+    std::fs::remove_dir(path).unwrap();
+    parsed(creative(&a, "remove", "plugin_unload", args, yes()).await);
+    assert!(!a.has_tool("temporary"));
+    assert_eq!(
+        parsed(creative(&a, "empty", "plugin_list", json!({}), None).await),
+        json!([])
+    );
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_grants_are_scoped_to_the_reviewed_plugin_and_revocable() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let policy = r#"
+        drafts = ['meter']
+        [plugin.js-host.secrets.usage]
+        url = 'https://example.invalid/usage'
+        key_file = 'dummy-key'
+        [plugin.js-host.grants.meter]
+        secrets = ['usage']
+        tools = ['shell']
+        approve = true
+    "#;
+    let requested = json!({"secrets":["usage"]});
+    let body = "tool('meter_result', ({alias}) => ctx.secrets.request(alias));";
+    let code = requesting("meter", body, requested.clone());
+    // This directory cannot claim meter's permissions by using its manifest name.
+    write(
+        dir,
+        "other/index.ts",
+        &requesting("meter", "tool('other', () => 1)", requested.clone()),
+    );
+    let a = app(dir, FakeLlm::default(), js_with(dir, policy)).await;
+    assert!(!a.has_tool("other"));
+    let profile = parsed(
+        creative(
+            &a,
+            "policy",
+            "plugin_permissions",
+            json!({"name":"meter"}),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(profile["draft"]["secrets"], json!(["usage"]));
+    assert_eq!(profile["draft"]["tools"], json!([]));
+    assert_eq!(profile["draft"]["approve"], false);
+    assert!(!profile.to_string().contains("dummy-key"));
+    assert!(!profile.to_string().contains("example.invalid"));
+    let yes = || Some(Answer::approve());
+    let mismatch = creative(
+        &a,
+        "hidden",
+        "plugin_load",
+        json!({"name":"meter","code":code}),
+        yes(),
+    )
+    .await;
+    assert!(mismatch.is_error && mismatch.content.contains("must match"));
+    assert!(!a.has_tool("meter_result"));
+    let args = json!({"name":"meter", "code":code, "permissions":requested});
+    let info = parsed(creative(&a, "reviewed", "plugin_load", args, yes()).await);
+    // No key is configured; an ungranted alias fails before credential lookup.
+    let result = error(a.call("meter_result", json!({"alias":"usage"})).await);
+    assert!(result.contains("credential unavailable"), "{result}");
+    let other = error(a.call("meter_result", json!({"alias":"another"})).await);
+    assert!(other.contains("not granted"), "{other}");
+    let over = json!({"tools":["shell"]});
+    let change =
+        json!({"name":"meter", "code":requesting("meter",body,over.clone()), "permissions":over});
+    let denied = creative(&a, "expand", "plugin_load", change, yes()).await;
+    assert!(denied.is_error && denied.content.contains("permission denied"));
+    assert!(a.has_tool("meter_result"));
+    let save = json!({"name":"meter","revision":info["revision"]});
+    parsed(creative(&a, "save-reviewed", "plugin_save", save, yes()).await);
+    a.stop().await;
+    let installed = app(dir, FakeLlm::default(), js_with(dir, policy)).await;
+    assert!(installed.has_tool("meter_result"));
+    installed.stop().await;
+    let revoked = app(dir, FakeLlm::default(), js(dir)).await;
+    assert!(!revoked.has_tool("meter_result"));
+    revoked.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_implicit_host_permissions_even_if_the_profile_allows_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let body = r#"
+        manifest.permissions = {tools:['shell'],events:['tool.after'],secrets:['private']};
+        tool('read_key', () => ctx.secrets.request('private'));
+        tool('try_shell', (_, cx) => cx.call('shell', {command:'echo not-run'}));
+        tool('try_event', () => ctx.on('tool.after', () => {}));
+        tool('try_agent', () => ctx.require('agent.registry').register({id:'new-agent',description:'d',systemPrompt:'p'}));
+        tool('try_network', () => fetch('http://127.0.0.1:1'));
+    "#;
+    write(dir, "plain/index.ts", &source("plain", body));
+    let grants = r#"
+        [plugin.js-host.grants.plain]
+        events = ['tool.after']
+        network = ['http://127.0.0.1:1']
+        secrets = ['private']
+        tools = ['shell']
+        agents = true
+        [plugin.js-host.secrets.private]
+        key_file = 'not-present'
+        url = 'https://example.invalid/usage'
+    "#;
+    let a = app(dir, FakeLlm::default(), js_with(dir, grants)).await;
+    for tool in ["read_key", "try_event", "try_agent", "try_network"] {
+        let why = error(a.call(tool, json!({})).await);
+        assert!(why.contains("not granted"), "{tool}: {why}");
+    }
+    let why = error(a.call("try_shell", json!({})).await);
+    assert!(why.contains("shell"), "{why}");
+    // A direct call from the creative agent cannot use the shell either.
+    let output = creative(
+        &a,
+        "direct",
+        "shell",
+        json!({"command":"echo not-run"}),
+        None,
+    )
+    .await;
+    assert!(output.is_error);
+    a.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_is_bound_to_the_exact_origin_and_never_follows_redirects() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = format!("http://{}", target.local_addr().unwrap());
+    let body = "tool('http_probe', async ({url,headers}) => (await fetch(url,{headers})).status);";
+    write(
+        dir,
+        "probe/index.ts",
+        &requesting("probe", body, json!({"network":[url]})),
+    );
+    let policy = format!("[plugin.js-host.grants.probe]\nnetwork=['{url}']");
+    let a = app(dir, FakeLlm::default(), js_with(dir, &policy)).await;
+    for blocked in [
+        other.clone(),
+        url.replace("http:", "https:"),
+        url.replace("://", "://user@"),
+    ] {
+        let why = error(a.call("http_probe", json!({"url":blocked})).await);
+        assert!(why.contains("not granted"), "{why}");
+    }
+    assert!(
+        error(
+            a.call("http_probe", json!({"url":url,"headers":{"HoSt":"other"}}))
+                .await
+        )
+        .contains("host")
+    );
+    let serve = async {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let mut input = [0; 4];
+        stream.read_exact(&mut input).await.unwrap();
+        assert_eq!(&input, b"GET ");
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {other}/elsewhere\r\nContent-Length: 0\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    };
+    let ((), result) =
+        soon(async { tokio::join!(serve, a.call("http_probe", json!({"url":url}))) }).await;
+    assert_eq!(result, ok("302"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), target.accept())
+            .await
+            .is_err()
+    );
     a.stop().await;
 }

@@ -310,6 +310,7 @@ pub struct AgentDef {
 ```
 
 - `agent-default` 提供 `AgentRegistry`，並自己註冊 `default` 這個定義。
+- `tool-task` 註冊唯讀的 `explore`，`js-host` 註冊用來[開發插件的 `creative`](plugins.md#用-creative-開發插件)。七個插件管理工具只供 `creative` 直接呼叫。`creative` 無法呼叫 `shell`、`shell_*`、`run_script` 和 `task`。模型可見的工具清單和 registry 在呼叫前後的名稱檢查都套用這個限制。
 - 其他插件在 `apply` 裡註冊自己的定義。註冊照 [registry 的形狀](contracts.md#registry)，不用自己登記撤銷。
 - 插件卸載時，用它的 agent 定義的 session 會被取消目前的 turn。它掛在 `context.build` 和 `tool.before` 上的 handler 也會跟著消失，讓 turn 在少了這些 handler 的情況下跑完並不安全。
 - 定義不在的期間，這些 session 的 `prompt` 回傳 `AgentUnavailable`。定義回來後就能繼續對話。
@@ -584,7 +585,7 @@ pub const APPROVAL_PRIORITY: i32 = 1000;
 pub enum Mode {
     Ask,         // 有副作用的呼叫都問；跟第一版一樣
     AcceptEdits, // 只改 cwd 底下檔案的呼叫不問
-    Full,        // 都不問
+    Full,        // 只有插件管理的變更會問
     Plan,        // 步驟 8：有副作用的呼叫全部拒絕
 }
 
@@ -626,7 +627,8 @@ pub struct ToolBefore {
 - 使用者回答時可以選一條規則和它的範圍，`ApprovalResolved` 記下整個答案。
   - `Session`：只在這個 session 有效。它從 log 推導，不另外存。
   - `Directory`：這個目錄之後的 session 也有效。它存在 agent 那台機器資料目錄的 `rules.json`，鍵是 session 的 `project`，步驟 7 之前就是 `cwd`。
-- `approval-default` 遇到有副作用、還沒核准的呼叫時，依序看：
+- `plugin_load`、`plugin_save`、`plugin_unload` 例外：`approval-default` 在 Plan 模式拒絕，其餘模式一律詢問，不接受其他 handler 的預先核准，也不提供可記住的規則。
+- `approval-default` 遇到其他有副作用、還沒核准的呼叫時，依序看：
   1. 模式是 `Full`：核准。
   2. 模式是 `AcceptEdits`，而且 `effect` 是 `Files`：核准。
   3. 有一條規則相符：核准。

@@ -725,6 +725,22 @@ impl Row {
     fn wish(&self, tool: &Tool, cx: &App) -> AnyElement {
         let c = colors(cx);
         let inner = inner_box(cx);
+        if tool.name == "plugin_load" {
+            let name = tool.text("name").unwrap_or_default();
+            let language = tool.text("language").unwrap_or_else(|| "ts".into());
+            let script = tool.text("code").unwrap_or_default();
+            let requested = tool
+                .input
+                .get("permissions")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "none".into());
+            let permissions = format!("Requested permissions: {requested}");
+            return inner
+                .child(block("permissions", &permissions, cx))
+                .child(block("entry", &format!("{name}/index.{language}"), cx))
+                .child(block("code", &script, cx))
+                .into_any_element();
+        }
         match tool.kind() {
             Kind::Edit if !self.diff.is_empty() => {
                 let path = code(cx)
@@ -865,6 +881,9 @@ impl Row {
             (Kind::Edit, "write_file") => ("Write this file?", IconName::Pencil),
             (Kind::Edit, _) => ("Edit this file?", IconName::Pencil),
             (Kind::Script, _) => ("Run this script?", IconName::Braces),
+            (_, "plugin_load") => ("Run this temporary plugin?", IconName::Braces),
+            (_, "plugin_save") => ("Install this trusted plugin?", IconName::Braces),
+            (_, "plugin_unload") => ("Unload this temporary plugin?", IconName::Braces),
             _ => ("Allow this call?", IconName::Wrench),
         };
         // Which tool asks, and where a command would run.
@@ -901,6 +920,18 @@ impl Row {
             div().text_size(u(12.)).text_color(c.second).child(text)
         });
 
+        let warning = match tool.name.as_str() {
+            "plugin_load" => Some(
+                "Runs across sessions and replaces any draft of the same name. Check requested access to events, tools, network and authenticated requests.",
+            ),
+            "plugin_save" => Some(
+                "This plugin will start automatically. Saving does not grant additional permissions.",
+            ),
+            "plugin_unload" => {
+                Some("This removes the plugin from all sessions and discards its unsaved state.")
+            }
+            _ => None,
+        };
         let is_sent = self.answered.as_ref() == Some(approval);
         let has_keys = self.wants_keys || self.focus.is_focused(window);
         let answer = |answer: Answer| {
@@ -947,6 +978,15 @@ impl Row {
             .bg(c.amber_ground)
             .child(head)
             .children(from)
+            .children(warning.map(|text| {
+                div()
+                    .id("plugin-warning")
+                    .role(Role::Note)
+                    .aria_label(format!("{question} {text}"))
+                    .text_size(u(12.))
+                    .text_color(c.amber_text)
+                    .child(text)
+            }))
             .child(self.wish(tool, cx))
             .child(
                 h_flex()

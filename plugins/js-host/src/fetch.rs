@@ -6,6 +6,8 @@ use reqwest::{Client, Method};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::permissions::Permissions;
+
 /// The largest body of a response. It also has to fit into the memory of the plugin.
 const MAX_BODY: usize = 16 << 20;
 
@@ -19,15 +21,30 @@ pub struct Request {
 
 pub fn client() -> reqwest::Result<Client> {
     Client::builder()
+        // Neither regular nor authenticated requests may follow an unchecked redirect.
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .user_agent(concat!("mh/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
 /// `limit` is for the whole request with its response.
-pub async fn fetch(http: Client, request: Request, limit: Duration) -> Result<Value, String> {
+pub async fn fetch(
+    http: Client,
+    request: Request,
+    limit: Duration,
+    permissions: &Permissions,
+) -> Result<Value, String> {
+    let url = reqwest::Url::parse(&request.url).map_err(|_| "invalid fetch URL")?;
+    if !permissions.allows_url(&url) {
+        return Err("network origin not granted".into());
+    }
     let method: Method = request.method.to_uppercase().parse().map_err(text)?;
-    let mut builder = http.request(method, &request.url).timeout(limit);
+    let mut builder = http.request(method, url).timeout(limit);
     for (name, value) in &request.headers {
+        if name.eq_ignore_ascii_case("host") {
+            return Err("fetch cannot change the host".into());
+        }
         builder = builder.header(name, value);
     }
     if let Some(body) = request.body {

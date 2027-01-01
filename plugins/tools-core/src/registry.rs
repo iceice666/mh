@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use contract_session::{SessionId, ToolCallId, TurnId};
 use contract_tools::{
     Approval, CallError, RegisterError, ToolAfter, ToolBefore, ToolCall, ToolCx, ToolDef,
-    ToolFilter, ToolInfo, ToolOutput, ToolRegistry,
+    ToolFilter, ToolInfo, ToolOutput, ToolRegistry, available_to,
 };
 use mh_core::{Context, RejectCause, Rejected, async_trait};
 
@@ -49,7 +49,13 @@ impl Registry {
     }
 
     async fn run(&self, call: ToolCall, cx: &ToolCx) -> Result<ToolOutput, CallError> {
-        let tool = self.find(&call.name, &cx.allowed)?;
+        let find = |name: &str| {
+            if !available_to(&cx.agent, name, cx.parent.is_some()) {
+                return Err(CallError::NotAllowed(name.to_string()));
+            }
+            self.find(name, &cx.allowed)
+        };
+        let tool = find(&call.name)?;
         if call.is_too_deep() {
             return Ok(ToolOutput::error("the arguments are nested too deeply"));
         }
@@ -71,7 +77,7 @@ impl Registry {
 
         // A handler can have changed the call, also to another tool. Only the name and
         // the arguments of the event count.
-        let tool = self.find(&before.call.name, &cx.allowed)?;
+        let tool = find(&before.call.name)?;
         if tool.effect.is_some() && !before.is_approved() {
             let reason = match before.approval {
                 Approval::Undecided => {

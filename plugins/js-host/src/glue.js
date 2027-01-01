@@ -151,6 +151,9 @@
   let manifest;
 
   const ctx = {
+    secrets: {
+      request: async (alias) => host.later("secrets.request", alias),
+    },
     require: (name) => {
       if (!manifest.requires?.includes(name)) {
         throw new Error(`\`${name}\` is not in \`requires\` of the manifest`);

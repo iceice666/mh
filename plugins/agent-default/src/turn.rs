@@ -14,7 +14,7 @@ use contract_agent::{
 };
 use contract_llm::{Block, LlmEvent, LlmRequest, LlmSink, Reply, StopReason, ToolSpec};
 use contract_session::SessionStore;
-use contract_tools::{ProgressSink, ToolCall, ToolCx, ToolOutput};
+use contract_tools::{ProgressSink, ToolCall, ToolCx, ToolOutput, available_to};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt as _, StreamExt as _};
 use mh_core::CancellationToken;
@@ -345,6 +345,7 @@ impl Service {
             messages,
             allow_web_search: def.tools.allows("web_search"),
             tools: tools
+                .filter(|tool| available_to(&def.id, &tool.name, false))
                 .map(|tool| ToolSpec {
                     name: tool.name,
                     description: tool.description,

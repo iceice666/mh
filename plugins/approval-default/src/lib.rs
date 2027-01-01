@@ -1,9 +1,11 @@
 //! Asks the user before a tool with a side effect runs, unless the mode of the session
-//! or a rule of the user allows the call.
+//! or a rule of the user allows the call. Plugin changes always need a fresh answer
+//! outside plan mode, where they are rejected.
 
 use contract_agent::{Answer, ApprovalRequest, Approvals};
 use contract_tools::{
-    APPROVAL_PRIORITY, Effect, Mode, Rule, SHELL, ToolBefore, ToolCall, plain_command,
+    APPROVAL_PRIORITY, Effect, Mode, Rule, SHELL, ToolBefore, ToolCall, is_plugin_change,
+    plain_command,
 };
 use mh_core::{Context, HandlerOpts, Intercept, Manifest, Plugin, async_trait};
 
@@ -23,6 +25,9 @@ pub struct ApprovalDefault;
 
 /// The rules that the user can keep with an approval of this call.
 fn offers(call: &ToolCall) -> Vec<Rule> {
+    if is_plugin_change(&call.name) {
+        return Vec::new();
+    }
     if call.name != SHELL {
         return vec![Rule {
             tool: call.name.clone(),
@@ -47,15 +52,21 @@ fn offers(call: &ToolCall) -> Vec<Rule> {
     }
 }
 
-/// What the mode and the rules say about a call that nobody approved yet.
+/// How to handle the call after earlier handlers have seen it.
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
+    Continue,
     Approve,
     Reject(&'static str),
     Ask,
 }
 
 fn decide(event: &ToolBefore) -> Decision {
+    // A handler may have changed the name even if the original tool had no effect.
+    let plugin_change = is_plugin_change(&event.call.name);
+    if !plugin_change && (!event.effect.is_some() || event.is_approved()) {
+        return Decision::Continue;
+    }
     let allowed_by_mode = match event.mode {
         // Nothing is changed while a plan is made, whatever the user allowed before.
         Mode::Plan => {
@@ -64,6 +75,7 @@ fn decide(event: &ToolBefore) -> Decision {
                  in the plan instead.",
             );
         }
+        _ if plugin_change => return Decision::Ask,
         Mode::Full => true,
         Mode::AcceptEdits => event.effect == Effect::Files,
         Mode::Ask => false,
@@ -91,11 +103,8 @@ impl Plugin for ApprovalDefault {
         ctx.on_with::<ToolBefore>(opts, move |mut event: ToolBefore| {
             let approvals = approvals.clone();
             async move {
-                // Another handler can have approved the call already.
-                if !event.effect.is_some() || event.is_approved() {
-                    return Ok(Intercept::Continue(event));
-                }
                 match decide(&event) {
+                    Decision::Continue => return Ok(Intercept::Continue(event)),
                     Decision::Approve => {
                         event.approve(NAME);
                         return Ok(Intercept::Continue(event));
@@ -187,9 +196,8 @@ mod tests {
         assert_eq!(offers(&write), [rule("write_file", None)]);
     }
 
-    #[test]
-    fn the_mode_and_the_rules_decide_before_the_user() {
-        let event = |mode, effect, call: ToolCall, rules: Vec<Rule>| ToolBefore {
+    fn event(mode: Mode, effect: Effect, call: ToolCall, rules: Vec<Rule>) -> ToolBefore {
+        ToolBefore {
             session: SessionId::new("s"),
             agent: AgentId::new("a"),
             turn: TurnId::new("t"),
@@ -199,11 +207,53 @@ mod tests {
             approval: Approval::Undecided,
             mode,
             rules: rules.into(),
-        };
+        }
+    }
+
+    #[test]
+    fn plugin_changes_require_a_fresh_answer_and_offer_no_rules() {
+        for name in ["plugin_load", "plugin_save", "plugin_unload"] {
+            let call = ToolCall {
+                id: ToolCallId::new("c"),
+                name: name.into(),
+                arguments: json!({}),
+            };
+            assert!(offers(&call).is_empty());
+            let mut change = event(Mode::Ask, Effect::Any, call, vec![rule(name, None)]);
+            for mode in [Mode::Ask, Mode::AcceptEdits, Mode::Full] {
+                change.mode = mode;
+                change.approval = Approval::Undecided;
+                assert_eq!(decide(&change), Decision::Ask, "{name} {mode:?}");
+                change.approve("earlier");
+                assert_eq!(decide(&change), Decision::Ask, "{name} {mode:?}");
+            }
+            change.mode = Mode::Plan;
+            assert!(matches!(decide(&change), Decision::Reject(_)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rewritten_call_uses_the_final_name_even_without_an_original_effect() {
+        let mut call = event(Mode::Full, Effect::None, shell("ls"), vec![]);
+        assert_eq!(decide(&call), Decision::Continue);
+        call.call.name = "plugin_load".into();
+        assert_eq!(decide(&call), Decision::Ask);
+    }
+
+    #[test]
+    fn earlier_approval_still_counts_for_other_tools() {
+        let mut call = event(Mode::Ask, Effect::Any, shell("ls"), vec![]);
+        call.approve("earlier");
+        assert_eq!(decide(&call), Decision::Continue);
+    }
+
+    #[test]
+    fn the_mode_and_the_rules_decide_before_the_user() {
         let test = || vec![rule(SHELL, Some("cargo test"))];
         let decision = |mode, effect, command: &str, rules| {
             let decision = decide(&event(mode, effect, shell(command), rules));
             match decision {
+                Decision::Continue => "continue",
                 Decision::Reject(_) => "reject",
                 Decision::Approve => "approve",
                 Decision::Ask => "ask",

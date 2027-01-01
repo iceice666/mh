@@ -144,10 +144,40 @@ pub enum Mode {
     Ask,
     /// Calls with [`Effect::Files`] run without a question.
     AcceptEdits,
-    /// Nothing is asked about.
+    /// The default approval plugin asks only about plugin changes.
     Full,
     /// Every call with an effect is refused.
     Plan,
+}
+
+/// Management tools belong to direct calls of the creative agent, not nested scripts.
+pub const CREATIVE: &str = "creative";
+
+pub fn is_plugin_tool(name: &str) -> bool {
+    is_plugin_change(name)
+        || matches!(
+            name,
+            "plugin_list" | "plugin_read" | "plugin_logs" | "plugin_permissions"
+        )
+}
+
+/// Creative and its drafts cannot launch commands or delegate to another agent.
+pub fn is_execution_tool(name: &str) -> bool {
+    matches!(name, "shell" | "run_script" | "task") || name.starts_with("shell_")
+}
+
+/// Apply this both to model tool lists and to the resolved tool after interception.
+pub fn available_to(agent: &AgentId, name: &str, nested: bool) -> bool {
+    if agent.as_str() == CREATIVE {
+        !(is_execution_tool(name) || nested && is_plugin_tool(name))
+    } else {
+        !is_plugin_tool(name)
+    }
+}
+
+/// Whether this tool changes plugins and requires one-time user approval.
+pub fn is_plugin_change(name: &str) -> bool {
+    matches!(name, "plugin_load" | "plugin_save" | "plugin_unload")
 }
 
 /// The name of the tool whose rules can have a [`Rule::prefix`], and of its argument

@@ -1,7 +1,7 @@
 //! One version of one plugin, from its source to its end.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use js_engine::{Engine, InvokeError, InvokeOpts, Level, Program, StopReason};
 use mh_core::Context;
@@ -10,7 +10,26 @@ use serde_json::{Value, json};
 
 use crate::bridge::{Bridge, SERVICES, Scope};
 use crate::source::Source;
-use crate::{API, Shared};
+use crate::{API, Permissions, Shared};
+
+/// Recent diagnostics for one slot, across hot reloads. Bound both count and size.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<VecDeque<String>>>);
+
+impl Log {
+    pub fn push(&self, text: &str) {
+        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if lines.len() >= 100 {
+            lines.pop_front();
+        }
+        lines.push_back(text[..text.floor_char_boundary(2048)].to_string());
+    }
+
+    pub fn read(&self) -> Value {
+        let lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        json!(*lines)
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +39,8 @@ struct Manifest {
     _api: u64,
     #[serde(default)]
     requires: BTreeSet<String>,
+    #[serde(default)]
+    permissions: Permissions,
 }
 
 /// The modules of a plugin were run, but not its `apply`. It has registered nothing yet.
@@ -33,6 +54,7 @@ pub struct Loaded {
 pub struct Running {
     engine: Engine,
     ctx: Context,
+    pub permissions: Arc<Permissions>,
 }
 
 /// Stops an engine that did not come into a scope.
@@ -48,17 +70,26 @@ impl Drop for Guard {
 
 impl Loaded {
     /// `dir` is for the log, because the name is not known yet.
-    pub async fn new(shared: &Arc<Shared>, dir: &str, source: &Source) -> Result<Self, String> {
-        let bridge = Arc::new(Bridge::new(shared.clone()));
+    pub async fn new(
+        shared: &Arc<Shared>,
+        dir: &str,
+        source: &Source,
+        draft: Option<&Permissions>,
+        log: Log,
+    ) -> Result<Self, String> {
+        let bridge = Arc::new(Bridge::new(shared.clone(), log.clone()));
         let plugin = dir.to_string();
         let program = Program {
             glue: include_str!("glue.js"),
             modules: source.modules.clone(),
-            log: Box::new(move |level, text| match level {
-                Level::Debug => tracing::debug!(%plugin, "{text}"),
-                Level::Info => tracing::info!(%plugin, "{text}"),
-                Level::Warn => tracing::warn!(%plugin, "{text}"),
-                Level::Error => tracing::error!(%plugin, "{text}"),
+            log: Box::new(move |level, text| {
+                log.push(&format!("{level:?}: {text}"));
+                match level {
+                    Level::Debug => tracing::debug!(%plugin, "{text}"),
+                    Level::Info => tracing::info!(%plugin, "{text}"),
+                    Level::Warn => tracing::warn!(%plugin, "{text}"),
+                    Level::Error => tracing::error!(%plugin, "{text}"),
+                }
             }),
         };
         let name = format!("js-{dir}");
@@ -72,6 +103,9 @@ impl Loaded {
 
         let manifest = invoke(shared, &engine, "evaluate", json!(source.entry)).await?;
         let manifest = check(manifest)?;
+        shared
+            .policy
+            .check(dir, &manifest.name, &manifest.permissions, draft)?;
         guard.0 = None;
         Ok(Self {
             engine,
@@ -97,7 +131,9 @@ impl Loaded {
         };
         ctx.effect(close).map_err(|e| e.to_string())?;
         guard.0 = None;
+        let permissions = Arc::new(self.manifest.permissions);
         let scope = Scope {
+            permissions: permissions.clone(),
             ctx: ctx.clone(),
             requires: self.manifest.requires,
         };
@@ -112,6 +148,7 @@ impl Loaded {
         match result {
             Ok(_) => Ok(Running {
                 engine: self.engine,
+                permissions,
                 ctx,
             }),
             Err(error) => {

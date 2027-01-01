@@ -142,7 +142,11 @@ impl Render for Permissions {
                 "Accept edits",
                 "Changes of files in the working directory run. Everything else is asked about.",
             ),
-            (Mode::Full, "Full access", "Nothing is asked about."),
+            (
+                Mode::Full,
+                "Full access",
+                "Only plugin changes require approval.",
+            ),
         ];
         let about = modes.iter().find(|(mode, ..)| *mode == self.mode);
         let about = about.map(|(_, _, about)| *about).unwrap_or_default();

@@ -4,11 +4,15 @@
 //! engine (`crates/js-engine`), and a child scope that owns what it registered.
 
 mod bridge;
+mod creative;
 mod fetch;
+mod permissions;
 mod plugin;
+mod secret;
 mod slot;
 mod source;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +26,9 @@ use mh_core::{Context, Manifest, Plugin, async_trait};
 use mh_profile::{ConfigError, PluginConfig};
 use serde::Deserialize;
 
+use permissions::{Permissions, Policy};
+use secret::Binding;
+
 /// The version of the interface for plugins, `js/types`.
 pub const API: u64 = 1;
 
@@ -33,6 +40,9 @@ struct Settings {
     cpu_timeout_ms: u64,
     /// For a promise.
     await_timeout_ms: u64,
+    grants: BTreeMap<String, Permissions>,
+    drafts: BTreeSet<String>,
+    secrets: BTreeMap<String, Binding>,
 }
 
 impl Default for Settings {
@@ -41,6 +51,9 @@ impl Default for Settings {
             memory_limit_mb: 64,
             cpu_timeout_ms: 1000,
             await_timeout_ms: 30_000,
+            grants: BTreeMap::new(),
+            drafts: BTreeSet::new(),
+            secrets: BTreeMap::new(),
         }
     }
 }
@@ -49,7 +62,7 @@ impl Default for Settings {
 const LEAST_MEMORY_MB: usize = 4;
 
 pub struct JsHost {
-    dir: PathBuf,
+    policy: Arc<Policy>,
     limits: Limits,
     await_limit: Duration,
 }
@@ -65,8 +78,15 @@ impl JsHost {
         if settings.cpu_timeout_ms == 0 || settings.await_timeout_ms == 0 {
             return Err(config.error("a timeout must be more than 0"));
         }
+        let policy = Policy {
+            config_dir,
+            grants: settings.grants,
+            drafts: settings.drafts,
+            secrets: settings.secrets,
+        };
+        policy.validate().map_err(|e| config.error(e))?;
         Ok(Self {
-            dir: config_dir.join("plugins"),
+            policy: Arc::new(policy),
             limits: Limits {
                 memory: settings.memory_limit_mb.saturating_mul(1 << 20),
                 cpu: Duration::from_millis(settings.cpu_timeout_ms),
@@ -85,6 +105,7 @@ struct Shared {
     agents: Arc<dyn AgentRegistry>,
     ui: Arc<dyn UiRegistry>,
     http: reqwest::Client,
+    policy: Arc<Policy>,
     limits: Limits,
     await_limit: Duration,
 }
@@ -104,12 +125,13 @@ impl Plugin for JsHost {
             tools: ctx.require()?,
             agents: ctx.require()?,
             ui: ctx.require()?,
+            policy: self.policy.clone(),
             http: fetch::client().context("cannot make the HTTP client")?,
             limits: self.limits,
             await_limit: self.await_limit,
             ctx,
         };
-        slot::start(Arc::new(shared), self.dir.clone()).await
+        slot::start(Arc::new(shared), self.policy.config_dir.join("plugins")).await
     }
 }
 
@@ -120,7 +142,15 @@ mod tests {
     #[test]
     fn unknown_settings_are_refused() {
         PluginConfig::assert_no_unknown_fields::<Settings>(
-            "memory_limit_mb = 64\ncpu_timeout_ms = 1000\nawait_timeout_ms = 30000",
+            r#"memory_limit_mb = 64
+cpu_timeout_ms = 1000
+await_timeout_ms = 30000
+drafts = ['demo']
+[grants.demo]
+secrets = ['example']
+[secrets.example]
+env = 'DUMMY'
+url = 'https://example.invalid/usage'"#,
         );
     }
 }

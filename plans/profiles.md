@@ -276,6 +276,8 @@ BRAVE_SEARCH_API_KEY=...
 
 自訂 provider 用 `api_key_env` 指定的名稱。mh 依序查找行程的環境變數、設定目錄的 `.env`、個別金鑰檔（`keys/<provider>` 或 `brave-search.key`），取第一個非空值。每次請求都會重讀檔案。mh 不會搜尋專案目錄的 `.env`，也不會把設定目錄的 `.env` 匯出給 shell。
 
+JS 插件只能透過[插件權限和 Secret](plugins.md#插件權限和-secret)指定的認證請求使用金鑰，不能直接讀取明文。
+
 ## 網頁搜尋
 
 在跑 agent 的機器上設定。單機用 `~/.config/mh/desktop.toml`，遠端連線用 server 上的 `~/.config/mh/server.toml`，儲存後自動載入。以下範例同時啟用兩家原生搜尋，已有 profile 時只合併需要的欄位。Server 的 `extends` 改成 `"server"`。

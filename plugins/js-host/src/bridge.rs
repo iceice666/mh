@@ -27,7 +27,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::Shared;
+use crate::plugin::Log;
+use crate::{Permissions, Shared};
 
 /// The Services that a plugin can name in `requires`.
 pub const SERVICES: [&str; 3] = [TOOL_REGISTRY, AGENT_REGISTRY, UI_REGISTRY];
@@ -35,6 +36,7 @@ pub const SERVICES: [&str; 3] = [TOOL_REGISTRY, AGENT_REGISTRY, UI_REGISTRY];
 const UNDO_LIMIT: Duration = Duration::from_secs(1);
 
 pub struct Bridge {
+    log: Log,
     shared: Arc<Shared>,
     /// Set right after the engine was made.
     pub engine: OnceLock<Engine>,
@@ -44,6 +46,7 @@ pub struct Bridge {
 
 /// The scope of the plugin, and what it can use.
 pub struct Scope {
+    pub permissions: Arc<Permissions>,
     pub ctx: Context,
     pub requires: BTreeSet<String>,
 }
@@ -51,13 +54,17 @@ pub struct Scope {
 /// A function of the plugin.
 #[derive(Clone)]
 struct Function {
+    log: Log,
     engine: Engine,
     name: String,
 }
 
 impl Function {
     async fn call(&self, args: Value, opts: InvokeOpts) -> Result<Value, InvokeError> {
-        self.engine.invoke(&self.name, args, opts).await
+        self.engine
+            .invoke(&self.name, args, opts)
+            .await
+            .inspect_err(|error| self.log.push(&error.to_string()))
     }
 }
 
@@ -207,12 +214,20 @@ fn text(error: impl std::error::Error) -> String {
 }
 
 impl Bridge {
-    pub fn new(shared: Arc<Shared>) -> Self {
+    pub fn new(shared: Arc<Shared>, log: Log) -> Self {
         Self {
+            log,
             shared,
             engine: OnceLock::new(),
             scope: OnceLock::new(),
         }
+    }
+
+    fn permissions(&self) -> Result<&Arc<Permissions>, String> {
+        self.scope
+            .get()
+            .map(|scope| &scope.permissions)
+            .ok_or_else(|| "permissions unavailable before apply".into())
     }
 
     fn ctx(&self) -> Result<&Context, String> {
@@ -232,6 +247,7 @@ impl Bridge {
     fn function(&self, name: String) -> Result<Function, String> {
         let engine = self.engine.get().ok_or("the plugin was not started yet")?;
         Ok(Function {
+            log: self.log.clone(),
             engine: engine.clone(),
             name,
         })
@@ -241,7 +257,9 @@ impl Bridge {
         let ctx = self.ctx_for(TOOL_REGISTRY)?;
         let function = self.function(tool.run)?;
         let shared = self.shared.clone();
-        let run = ctx.callback(move |(call, cx): (ToolCall, ToolCx)| {
+        let permissions = self.permissions()?.clone();
+        let run = ctx.callback(move |(call, mut cx): (ToolCall, ToolCx)| {
+            cx.allowed = permissions.nested(&cx.allowed);
             run_tool(shared.clone(), function.clone(), call, cx)
         });
         let tool = ToolDef {
@@ -257,6 +275,9 @@ impl Bridge {
 
     fn register_agent(&self, agent: Agent) -> Result<(), String> {
         let ctx = self.ctx_for(AGENT_REGISTRY)?;
+        if !self.permissions()?.agents {
+            return Err("agent registration not granted".into());
+        }
         let agent = AgentDef {
             id: AgentId(agent.id),
             description: agent.description,
@@ -284,6 +305,11 @@ impl Bridge {
 
     fn on(&self, on: On) -> Result<(), String> {
         let ctx = self.ctx()?;
+        let permissions = self.permissions()?;
+        if !permissions.events.contains(&on.event) {
+            return Err(format!("event `{}` not granted", on.event));
+        }
+        let (approve, rewrite) = (permissions.approve, permissions.rewrite);
         let function = self.function(on.run)?;
         let mut opts = HandlerOpts {
             priority: on.priority,
@@ -293,11 +319,11 @@ impl Bridge {
             ToolBefore::NAME => {
                 let by = ctx.path().to_string();
                 ctx.on_with::<ToolBefore>(opts, move |event: ToolBefore| {
-                    tool_before(function.clone(), event, by.clone())
+                    tool_before(function.clone(), event, by.clone(), approve, rewrite)
                 })
             }
             ContextBuild::NAME => ctx.on_with::<ContextBuild>(opts, move |event: ContextBuild| {
-                context_build(function.clone(), event)
+                context_build(function.clone(), event, rewrite)
             }),
             ToolAfter::NAME => {
                 // The limit of the core for notifications.
@@ -358,9 +384,29 @@ impl Host for Bridge {
 
     fn later(&self, name: String, args: Value) -> BoxFuture<'static, Result<Value, String>> {
         let (http, limit) = (self.shared.http.clone(), self.shared.await_limit);
+        let permissions = self.permissions().cloned();
+        let policy = self.shared.policy.clone();
+        let stopped = self.scope.get().map(|s| s.ctx.cancel_token());
         async move {
+            let permissions = permissions?;
             match name.as_str() {
-                "fetch" => crate::fetch::fetch(http, read(args)?, limit).await,
+                "fetch" => crate::fetch::fetch(http, read(args)?, limit, &permissions).await,
+                "secrets.request" => {
+                    let alias = args.as_str().ok_or("expected a secret alias")?;
+                    if !permissions.secrets.contains(alias) {
+                        return Err("secret alias not granted".into());
+                    }
+                    let binding = policy
+                        .secrets
+                        .get(alias)
+                        .ok_or("secret binding unavailable")?;
+                    let stopped = stopped.ok_or("no active plugin")?;
+                    tokio::select! {
+                        biased;
+                        () = stopped.cancelled() => Err("plugin stopped".into()),
+                        result = binding.request(&policy.config_dir, &http, limit) => result,
+                    }
+                }
                 other => Err(format!("js-host does not know `{other}`")),
             }
         }
@@ -451,7 +497,13 @@ async fn tool_before(
     function: Function,
     mut event: ToolBefore,
     by: String,
+    approve: bool,
+    rewrite: bool,
 ) -> anyhow::Result<Intercept<ToolBefore>> {
+    // Even a broken handler must not block its own replacement or removal.
+    if contract_tools::is_plugin_tool(&event.call.name) {
+        return Ok(Intercept::Continue(event));
+    }
     let args = tool_event!(event, {
         "sideEffect": SideEffect::from(event.effect),
         "approved": event.is_approved(),
@@ -464,10 +516,15 @@ async fn tool_before(
         return Ok(Intercept::Reject(reason));
     }
     if let Some(call) = answer.changes {
+        anyhow::ensure!(rewrite, "tool rewrite not granted");
+        anyhow::ensure!(
+            !contract_tools::is_plugin_tool(&call.name),
+            "a handler cannot redirect to plugin management"
+        );
         event.call.name = call.name;
         event.call.arguments = call.args;
     }
-    if answer.approve {
+    if answer.approve && approve {
         event.approve(by);
     }
     Ok(Intercept::Continue(event))
@@ -476,6 +533,7 @@ async fn tool_before(
 async fn context_build(
     function: Function,
     mut event: ContextBuild,
+    rewrite: bool,
 ) -> anyhow::Result<Intercept<ContextBuild>> {
     let args = serde_json::to_value(&event)?;
     let answer = function.call(args, InvokeOpts::default()).await?;
@@ -485,6 +543,15 @@ async fn context_build(
     }
     anyhow::ensure!(!answer.approve, "only a tool call can be approved");
     if let Some(changed) = answer.changes {
+        if !rewrite {
+            // The JS bridge normally returns the original indices even if nothing changed.
+            let unchanged = changed.len() == event.messages.len()
+                && changed.iter().zip(&event.messages).all(|(item, original)| {
+                    matches!(item, ChangedMessage::Same(n) if event.messages.get(*n) == Some(original))
+                });
+            anyhow::ensure!(unchanged, "context rewrite not granted");
+            return Ok(Intercept::Continue(event));
+        }
         let old = std::mem::take(&mut event.messages);
         let messages = changed.into_iter().map(|message| match message {
             ChangedMessage::New(message) => Some(message),
@@ -496,6 +563,9 @@ async fn context_build(
 }
 
 async fn tool_after(function: Function, event: Arc<ToolAfter>) -> anyhow::Result<()> {
+    if contract_tools::is_plugin_tool(&event.call.name) {
+        return Ok(());
+    }
     let output = json!({
         "content": event.output.content,
         "isError": event.output.is_error,

@@ -196,7 +196,9 @@ impl Scripts {
         };
 
         let names = self.tools.list(&cx.allowed).into_iter().map(|t| t.name);
-        let names: Vec<_> = names.filter(|name| name != NAME).collect();
+        let names: Vec<_> = names
+            .filter(|name| name != NAME && !contract_tools::is_plugin_tool(name))
+            .collect();
         let called = Arc::new(Mutex::new(Vec::new()));
         let opts = InvokeOpts {
             limit: Some(self.limits.total),

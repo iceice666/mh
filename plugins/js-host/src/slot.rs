@@ -4,21 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use notify::{RecursiveMode, Watcher};
-use tokio::sync::watch;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::Shared;
-use crate::plugin::{Loaded, Running};
+use crate::plugin::{Loaded, Log, Running};
 use crate::source::{self, Source};
+use crate::{Permissions, Shared};
 
 /// An editor often writes a file in several steps.
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// One directory in `plugins`.
+/// One directory in `plugins`, or a draft that can become that directory.
 struct Slot {
     shared: Arc<Shared>,
     dir: PathBuf,
@@ -27,10 +28,19 @@ struct Slot {
     /// What was found the last time, also when it did not work.
     seen: Option<Result<Source, String>>,
     running: Option<(Running, Source)>,
+    /// Kept even when a limit stops the engine, for inspection or another edit.
+    draft: Option<Source>,
+    log: Log,
 }
 
 /// Loads all plugins, then watches the directory.
 pub async fn start(shared: Arc<Shared>, dir: PathBuf) -> anyhow::Result<()> {
+    let slots = Arc::new(Slots {
+        shared: shared.clone(),
+        dir: dir.clone(),
+        handles: Mutex::default(),
+    });
+    crate::creative::register(&shared, slots.clone())?;
     if let Err(error) = fs::create_dir_all(&dir) {
         tracing::warn!(dir = %dir.display(), %error, "there are no JS plugins");
         return Ok(());
@@ -44,7 +54,6 @@ pub async fn start(shared: Arc<Shared>, dir: PathBuf) -> anyhow::Result<()> {
             None
         }
     };
-    let mut slots = BTreeMap::new();
     let names = names(&dir).with_context(|| format!("cannot read {}", dir.display()))?;
     // One after the other, so that the same plugin wins every time when two of them
     // register the same name.
@@ -52,14 +61,14 @@ pub async fn start(shared: Arc<Shared>, dir: PathBuf) -> anyhow::Result<()> {
         if let Some(files) = &mut files {
             files.follow_link(&dir.join(&name));
         }
-        add(&shared, &dir, name, &mut slots).await?;
+        slots.request(&name, Command::Refresh).await?;
     }
     if let Some(files) = files {
         let stopped = shared.ctx.cancel_token();
         shared.ctx.clone().spawn(async move {
             tokio::select! {
                 () = stopped.cancelled() => {}
-                () = follow(&shared, &dir, slots, files, changes) => {}
+                () = follow(&slots, files, changes) => {}
             }
         })?;
     }
@@ -127,89 +136,237 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-type Slots = BTreeMap<String, watch::Sender<()>>;
+pub enum Command {
+    Refresh,
+    Info,
+    Read,
+    Logs,
+    Load {
+        entry: &'static str,
+        code: String,
+        permissions: Permissions,
+    },
+    Save(String),
+    Unload(String),
+}
 
-async fn add(
-    shared: &Arc<Shared>,
-    dir: &Path,
-    name: String,
-    slots: &mut Slots,
-) -> anyhow::Result<()> {
-    let mut slot = Slot {
-        shared: shared.clone(),
-        dir: dir.join(&name),
-        name: name.clone(),
-        seen: None,
-        running: None,
-    };
-    slot.update().await;
-    let (change, changes) = watch::channel(());
-    slots.insert(name, change);
-    let stopped = shared.ctx.cancel_token();
-    shared.ctx.spawn(async move {
-        tokio::select! {
-            () = stopped.cancelled() => {}
-            () = slot.run(changes) => {}
+type Request = (Command, oneshot::Sender<anyhow::Result<Value>>);
+
+struct Handle {
+    change: watch::Sender<()>,
+    requests: mpsc::Sender<Request>,
+}
+
+pub struct Slots {
+    shared: Arc<Shared>,
+    dir: PathBuf,
+    handles: Mutex<BTreeMap<String, Handle>>,
+}
+
+impl Slots {
+    fn open(&self, name: &str, create: bool) -> anyhow::Result<mpsc::Sender<Request>> {
+        let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = handles.get(name) {
+            return Ok(handle.requests.clone());
         }
-    })?;
-    Ok(())
+        anyhow::ensure!(create, "no such plugin: {name}");
+        let slot = Slot {
+            shared: self.shared.clone(),
+            dir: self.dir.join(name),
+            name: name.into(),
+            seen: None,
+            running: None,
+            draft: None,
+            log: Log::default(),
+        };
+        let (change, changes) = watch::channel(());
+        let (requests, receive) = mpsc::channel(8);
+        let stopped = self.shared.ctx.cancel_token();
+        self.shared.ctx.spawn(async move {
+            tokio::select! {
+                () = stopped.cancelled() => {}
+                () = slot.run(changes, receive) => {}
+            }
+        })?;
+        handles.insert(
+            name.into(),
+            Handle {
+                change,
+                requests: requests.clone(),
+            },
+        );
+        Ok(requests)
+    }
+
+    pub async fn request(&self, name: &str, cmd: Command) -> anyhow::Result<Value> {
+        let requests = self.open(name, matches!(cmd, Command::Refresh | Command::Load { .. }))?;
+        let (send, result) = oneshot::channel();
+        requests
+            .send((cmd, send))
+            .await
+            .map_err(|_| anyhow::anyhow!("js-host stopped"))?;
+        result.await?
+    }
+
+    pub fn permissions(&self, name: &str) -> Value {
+        let policy = &self.shared.policy;
+        json!({"draft":policy.ceiling(name, true), "installed":policy.ceiling(name, false)})
+    }
+
+    pub async fn list(&self) -> anyhow::Result<Value> {
+        let names: Vec<_> = self
+            .handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let mut plugins = Vec::new();
+        for name in names {
+            let info = self.request(&name, Command::Info).await?;
+            if !info.is_null() {
+                plugins.push(info);
+            }
+        }
+        Ok(Value::Array(plugins))
+    }
 }
 
 /// Tells all plugins about every change. Each finds out itself whether it is new.
-async fn follow(
-    shared: &Arc<Shared>,
-    dir: &Path,
-    mut slots: Slots,
-    mut files: Files,
-    mut changes: watch::Receiver<()>,
-) {
+async fn follow(slots: &Slots, mut files: Files, mut changes: watch::Receiver<()>) {
     while changes.changed().await.is_ok() {
         tokio::time::sleep(DEBOUNCE).await;
         changes.mark_unchanged();
-        let names = names(dir).unwrap_or_default();
-        for name in &names {
-            files.follow_link(&dir.join(name));
-        }
-        for slot in slots.values() {
-            slot.send_replace(());
-        }
-        for name in names {
-            if !slots.contains_key(&name) && add(shared, dir, name, &mut slots).await.is_err() {
+        for name in names(&slots.dir).unwrap_or_default() {
+            files.follow_link(&slots.dir.join(&name));
+            if slots.open(&name, true).is_err() {
                 return;
             }
+        }
+        for slot in slots
+            .handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            slot.change.send_replace(());
         }
     }
 }
 
 impl Slot {
-    async fn run(mut self, mut changes: watch::Receiver<()>) {
+    async fn run(
+        mut self,
+        mut changes: watch::Receiver<()>,
+        mut requests: mpsc::Receiver<Request>,
+    ) {
         loop {
-            // Without a watcher there are no changes, but the plugin still has to be stopped
-            // when it breaks a limit.
-            let changed = async {
-                match changes.changed().await {
-                    Ok(()) => {}
-                    Err(_) => std::future::pending().await,
-                }
-            };
             let stopped = async {
                 match &self.running {
                     Some((running, _)) => running.stopped().await,
                     None => std::future::pending().await,
                 }
             };
-            let reason = tokio::select! {
-                () = changed => None,
-                reason = stopped => Some(reason),
-            };
-            match reason {
-                None => self.update().await,
-                Some(reason) => self.abort(reason).await,
+            tokio::select! {
+                Ok(()) = changes.changed() => self.update().await,
+                reason = stopped => self.abort(reason).await,
+                request = requests.recv() => {
+                    let Some((cmd, send)) = request else { return };
+                    if !send.is_closed() {
+                        let result = self.command(cmd).await;
+                        if let Err(error) = &result {
+                            self.log.push(&format!("Error: {error}"));
+                        }
+                        let _ = send.send(result);
+                    }
+                }
             }
         }
     }
 
+    fn info(&self) -> Value {
+        if self.draft.is_none() && self.seen.is_none() {
+            return Value::Null;
+        }
+        json!({
+            "name": self.name,
+            "temporary": self.draft.is_some(),
+            "running": self.running.is_some(),
+            "revision": self.draft.as_ref().map(Source::revision),
+            "permissions": self.running.as_ref().map(|(running, _)| running.permissions.as_ref()),
+        })
+    }
+
+    fn draft(&self, revision: &str) -> anyhow::Result<&Source> {
+        let source = self.draft.as_ref().context("not a temporary plugin")?;
+        anyhow::ensure!(
+            source.revision() == revision,
+            "the revision changed; read the plugin again"
+        );
+        Ok(source)
+    }
+
+    async fn command(&mut self, cmd: Command) -> anyhow::Result<Value> {
+        match cmd {
+            Command::Refresh => self.update().await,
+            Command::Info => (),
+            Command::Logs => return Ok(self.log.read()),
+            Command::Read => {
+                let source = self
+                    .draft
+                    .as_ref()
+                    .or_else(|| self.running.as_ref().map(|(_, source)| source))
+                    .context("no loaded source")?;
+                let mut info = self.info();
+                info["entry"] = json!(source.entry);
+                info["code"] = json!(source.original.as_ref());
+                return Ok(info);
+            }
+            Command::Load {
+                entry,
+                code,
+                permissions,
+            } => {
+                anyhow::ensure!(
+                    self.seen.is_none() && !self.dir.try_exists()? && !self.dir.is_symlink(),
+                    "a plugin directory already exists"
+                );
+                let source = tokio::task::spawn_blocking(move || Source::memory(entry, code))
+                    .await?
+                    .map_err(anyhow::Error::msg)?;
+                self.replace(source.clone(), Some(&permissions))
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                self.draft = Some(source);
+            }
+            Command::Save(revision) => {
+                let source = self.draft(&revision)?.clone();
+                anyhow::ensure!(
+                    self.running.is_some(),
+                    "reload the stopped plugin before saving"
+                );
+                let dir = self.dir.clone();
+                tokio::task::spawn_blocking(move || source.install(&dir)).await??;
+                // The watcher will see exactly this version; do not run apply twice.
+                self.seen = self.draft.take().map(Ok);
+                return Ok(json!({"installed": self.dir}));
+            }
+            Command::Unload(revision) => {
+                self.draft(&revision)?;
+                if let Some((running, _)) = self.running.take() {
+                    running.dispose().await;
+                }
+                self.draft = None;
+                // A directory may have appeared while the draft was active.
+                self.update().await;
+                return Ok(json!({"unloaded": self.name}));
+            }
+        }
+        Ok(self.info())
+    }
+
     async fn abort(&mut self, reason: js_engine::StopReason) {
+        self.log.push(&format!("Stopped: {reason}"));
         tracing::warn!(
             plugin = %self.name,
             "a JS plugin was stopped: {reason}. It is loaded again when its files change"
@@ -221,6 +378,9 @@ impl Slot {
 
     /// Reads the files and changes to the new version, when there is one.
     async fn update(&mut self) {
+        if self.draft.is_some() {
+            return;
+        }
         let dir = self.dir.clone();
         let found = tokio::task::spawn_blocking(move || source::read(&dir)).await;
         let found = match found.unwrap_or_else(|e| Err(e.to_string())) {
@@ -240,10 +400,11 @@ impl Slot {
         }
         self.seen = Some(found.clone());
         let result = match found {
-            Ok(source) => self.replace(source).await,
+            Ok(source) => self.replace(source, None).await,
             Err(error) => Err(error),
         };
         if let Err(error) = result {
+            self.log.push(&format!("Error: {error}"));
             let kept = match self.running {
                 Some(_) => ", so the earlier version stays",
                 None => "",
@@ -252,15 +413,17 @@ impl Slot {
         }
     }
 
-    async fn replace(&mut self, source: Source) -> Result<(), String> {
+    async fn replace(&mut self, source: Source, draft: Option<&Permissions>) -> Result<(), String> {
         // The new version can still fail here without any harm.
-        let loaded = Loaded::new(&self.shared, &self.name, &source).await?;
+        let loaded =
+            Loaded::new(&self.shared, &self.name, &source, draft, self.log.clone()).await?;
         // Both versions would register the same names.
         let old = self.running.take();
         let old = match old {
             Some((running, source)) => {
+                let previous = draft.map(|_| running.permissions.clone());
                 running.dispose().await;
-                Some(source)
+                Some((source, previous))
             }
             None => None,
         };
@@ -277,8 +440,16 @@ impl Slot {
             }
             Err(error) => error,
         };
-        if let Some(old) = old {
-            let again = match Loaded::new(&self.shared, &self.name, &old).await {
+        if let Some((old, previous)) = old {
+            let again = match Loaded::new(
+                &self.shared,
+                &self.name,
+                &old,
+                previous.as_deref(),
+                self.log.clone(),
+            )
+            .await
+            {
                 Ok(loaded) => loaded.apply(&self.shared).await,
                 Err(error) => Err(error),
             };

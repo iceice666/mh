@@ -14,6 +14,23 @@ declare module "mh" {
     api: 1;
     /** What the plugin uses with `ctx.require`. */
     requires?: (keyof Services)[];
+    /** Must fit the user's profile grant. Omitted capabilities are denied. */
+    permissions?: Permissions;
+  }
+
+  export interface Permissions {
+    /** Exact HTTP(S) origins without paths or trailing slashes, for fetch. */
+    network?: string[];
+    /** Host-defined authenticated GET operations, independent of network. */
+    secrets?: string[];
+    /** Exact tool names for cx.call. The caller's own restrictions still apply. */
+    tools?: string[];
+    /** Observe these events across sessions. Interceptions can reject. */
+    events?: (keyof Interceptions | keyof Notifications)[];
+    /** Installed plugins only: register agents, rewrite events, approve calls. */
+    agents?: boolean;
+    rewrite?: boolean;
+    approve?: boolean;
   }
 
   /**
@@ -21,6 +38,11 @@ declare module "mh" {
    * does not have to clean up.
    */
   export interface Context {
+    /** The host supplies credentials and fixes the URL and headers. No key access. */
+    readonly secrets: {
+      /** Returns parsed JSON, never raw headers. No redirects or request overrides. */
+      request(alias: string): Promise<Json>;
+    };
     /** Throws when `name` is not in `requires` of the manifest. */
     require<K extends keyof Services>(name: K): Services[K];
 
@@ -231,7 +253,7 @@ declare module "mh" {
 
   /** The handlers after this one do not run. The model or the user sees the reason. */
   export function reject(reason: string): Decision;
-  /** Approves a tool call as it is now, so that nobody is asked. */
+  /** Only effective for installed plugins with the approve permission. */
   export function approve(event: ToolBefore): Decision;
 
   type MaybePromise<T> = T | Promise<T>;
@@ -251,7 +273,7 @@ declare function setTimeout<A extends unknown[]>(
 ): number;
 declare function clearTimeout(id: number): void;
 
-/** The response is text of at most 16 MB. */
+/** Requires a network origin grant. No redirects. Response text is at most 16 MB. */
 declare function fetch(
   url: string,
   options?: {

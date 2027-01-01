@@ -3,6 +3,7 @@ import { reject, type Component, type Context, type Manifest } from "mh";
 export const manifest: Manifest = {
   name: "word-count",
   api: 1,
+  permissions: { events: ["tool.before"] },
   requires: ["tools.registry", "ui.registry"],
 };
 
