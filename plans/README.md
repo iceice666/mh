@@ -15,7 +15,7 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 | 檔案 | 內容 |
 | --- | --- |
 | [milestones.md](milestones.md) | 開工前的實驗和結果、八個步驟和完成條件；實作進度記在這裡 |
-| [execution.md](execution.md) | 增強 agent 執行能力的提案、交付順序和驗收條件 |
+| [execution.md](execution.md) | 執行能力：背景命令、本機 MCP 已實作；跨 turn 子 agent、長任務上下文待做 |
 | [auto-mode.md](auto-mode.md) | 自動審查研究與提案：授權依據、單次裁決、沙箱如何影響判斷 |
 | [capos-integration.md](capos-integration.md) | capOS 整合提案：可選的 shell 執行後端、能力上限、變更審閱與驗收 |
 | [decisions.md](decisions.md) | 每個決策的選擇和狀態、還沒確認的建議值 |
@@ -26,7 +26,7 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 | [agent.md](agent.md) | `AgentService`、session 事件、agent loop、tool、tool 核准 |
 | [llm-auth.md](llm-auth.md) | LLM provider、Sign in with ChatGPT、在 server 上登入 |
 | [remote.md](remote.md) | `rpc-server`、`rpc-client`、訊息格式、連線狀態、失敗語意 |
-| [remote-control.md](remote-control.md) | 手機遙控計畫：透過 VPN 接手 daemon 上的任務、開新 session；RC1 到 RC6 的驗收條件 |
+| [remote-control.md](remote-control.md) | 手機遙控：RC1～RC3 已實作，使用者實測可用；[啟用與配對](profiles.md#手機遙控) |
 | [ui.md](ui.md) | Slot、貢獻、執行緒、gpui；步驟 6 到 8 的版面、設定、通知和 UI 插件 |
 | [workspace.md](workspace.md) | 步驟 7：`WorkspaceService`、快照、worktree、`TerminalService` |
 | [mockups/](mockups/) | 視窗的 mockup：HTML 和截圖 |

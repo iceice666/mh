@@ -163,7 +163,9 @@ pub fn is_plugin_tool(name: &str) -> bool {
 
 /// Creative and its drafts cannot launch commands or delegate to another agent.
 pub fn is_execution_tool(name: &str) -> bool {
-    matches!(name, "shell" | "run_script" | "task") || name.starts_with("shell_")
+    matches!(name, "shell" | "run_script" | "task")
+        || name.starts_with("shell_")
+        || name.starts_with("mcp__")
 }
 
 /// Apply this both to model tool lists and to the resolved tool after interception.

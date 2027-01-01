@@ -38,6 +38,7 @@ pub(crate) fn with_editor(
     // services. Only constructors and manifest checks run here.
     let mut validation = host.clone();
     validation.runtime = Runtime::new();
+    validation.validating = true;
     validation.keep = Arc::default();
     host.editor = Some(ui_shell::ProfileEditor {
         profiles: files.clone(),

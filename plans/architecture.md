@@ -85,6 +85,7 @@ mh/
 │   ├── tools-core/              # ToolRegistry、tool 呼叫的流程、read_output
 │   ├── tool-fs/
 │   ├── tool-shell/
+│   ├── tool-mcp/                # 可選：本機 stdio server 的工具
 │   ├── tool-ask/                # 步驟 8：ask_user
 │   ├── tool-plan/               # 步驟 8：update_plan、propose_plan
 │   ├── tool-task/               # 步驟 8：task 和 explore 這個 agent 定義
@@ -92,6 +93,7 @@ mh/
 │   ├── terminal-pty/            # 步驟 7：提供 TerminalService
 │   ├── ptc-quickjs/             # run_script tool
 │   ├── js-host/                 # QuickJS、oxc 轉譯
+│   ├── remote-web/              # 可選：手機網頁、裝置授權、JSON 和 SSE
 │   ├── rpc-server/
 │   ├── rpc-client/
 │   ├── cli-run/                 # 命令列前端：送 prompt、印事件、回答核准
@@ -110,6 +112,7 @@ mh/
 │   ├── server.toml
 │   └── remote.toml
 ├── js/
+│   ├── mobile-web/              # 手機瀏覽器靜態資源，不在 js-host 執行
 │   ├── types/                   # 給 JS 和 TS 插件用的 .d.ts 和 tsconfig.json
 │   └── examples/                # 範例插件
 ├── packaging/

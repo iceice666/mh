@@ -451,6 +451,10 @@ Handler 出問題不能當成使用者拒絕。例如核准插件在等使用者
 - Process 在 turn 中途死掉時，下次啟動照[不變式](#log-的不變式)補齊。這個補救假設資料目錄只有一個 process 在寫，由[資料目錄的鎖](profiles.md#檔案位置)保證。
 - 核准政策是一個監聽 `tool.before` 的插件，不寫在 agent loop 裡。
 
+## MCP 工具
+
+選用的 `tool-mcp` 從可信 profile 啟動本機 stdio server。外部工具名為 `mcp__<server>__<tool>`，不並行，固定 `Effect::Any`，不採信自稱唯讀的註記；沿用 `ToolRegistry`、模式和核准規則。`explore`、`creative` 及暫存 JS 插件不增加這項能力。取消或逾時不保證外部副作用已回滾，不能自動重送。見[設定與限制](execution.md#b-接入-mcp-工具p0本機-stdio-已實作)。
+
 ## 背景命令
 
 `tool-shell` 另有一組本機的背景命令工具，預設關閉。Profile 要在 `[plugin.tool-shell]` 寫 `background = true` 才註冊；`mh run` 永遠不提供，因為它只跑一個 prompt 就結束。唯讀的 `explore` 沒有這四個工具。

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#102f36">
+  <title>mh · 遠端任務</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header><b>mh</b><span id="host"></span><span id="status" role="status">連線中</span></header>
+  <div id="warning" class="row" hidden><span>資料可能已過期，正在重連…</span><button id="retry">立即重連</button></div>
+  <main id="loading"><p>正在連接電腦…</p></main>
+  <main hidden id="pair">
+    <h1>配對這支手機</h1>
+    <form id="claim" class="panel stack">
+      <p>在電腦的終端機執行</p><code>mh remote pair</code>
+      <label>12 碼配對碼<input id="code" required pattern="[a-fA-F0-9]{12}" maxlength="12" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="0–9、a–f"></label>
+      <button class="primary">下一步</button>
+    </form>
+    <div hidden id="confirm" class="panel stack">
+      <strong>請回到電腦確認</strong><p>確認上方主機正確，再執行：</p><code id="command"></code>
+      <p>等待電腦確認中，完成後會自動進入收件匣。</p><button id="restart">重新配對</button>
+    </div>
+    <p class="error" id="pairError" role="alert"></p>
+    <small>配對後可以讀取對話並核准指令。只在信任的裝置上使用。</small>
+  </main>
+  <main hidden id="home">
+    <div class="row"><h1>收件匣</h1><button class="primary" id="create">＋ 新任務</button></div>
+    <div class="tabs"><button id="inbox">動態</button><button id="all">全部對話</button></div>
+    <p id="homeNote" role="status"></p><div id="cards"></div>
+  </main>
+  <main hidden id="new">
+    <div class="row"><button class="back">‹ 收件匣</button><h1>新任務</h1></div>
+    <fieldset id="settings" class="stack panel">
+      <div class="row"><strong>工作目錄</strong><button id="browse">選擇專案</button></div>
+      <code id="cwd"></code><div id="picker" hidden></div>
+      <label>Agent<select id="agent"></select></label>
+      <label>模型<select id="model"></select></label>
+      <label>模式<select id="mode"><option value="ask">Ask · 操作前詢問</option><option value="plan">Plan · 僅規劃</option></select></label>
+    </fieldset>
+    <p id="configError" class="error" role="status"></p><button id="reload" hidden>重新載入設定</button>
+    <div id="first"></div>
+  </main>
+  <main hidden id="chat">
+    <div class="top">
+      <div class="row"><button class="back">‹ 收件匣</button><strong id="title"></strong><span id="state" class="pill"></span></div>
+      <details><summary id="project"></summary><code id="path"></code><small id="meta"></small></details>
+    </div>
+    <div id="scroll" tabindex="0" aria-label="對話記錄">
+      <div id="log"></div><div id="live" class="message"></div><p id="progress"></p><div id="pending"></div>
+    </div>
+    <button hidden id="latest">↓ 最新訊息</button>
+    <div class="dock"><div id="composer"></div></div>
+  </main>
+  <template id="editor">
+    <div class="stack editor">
+      <textarea rows="2" aria-label="訊息" placeholder="輸入訊息…"></textarea>
+      <div class="row"><button class="stop danger">停止本輪</button><select aria-label="執行時傳送方式"><option value="queue">排隊</option><option value="steer">插話</option></select>
+      <button class="discard">放棄重試</button><button class="primary send"></button></div>
+      <small role="status"></small>
+    </div>
+  </template>
+</body>
+</html>

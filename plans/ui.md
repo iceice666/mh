@@ -480,6 +480,6 @@ GUI 用 gpui，從 crates.io 上的 0.3.0 開始。
 
 - TUI 和 Web 前端。
 - 讓插件宣告自己的 slot，例如檔案樹的右鍵選單。
-- [手機遙控](remote-control.md#三個畫面)另排為手機網頁，不把桌面視窗縮小。首頁是 Inbox，從這裡進對話或開新任務。
+- [手機遙控](remote-control.md#三個畫面)是 `js/mobile-web/` 的獨立手機網頁，由 `remote-web` 同源提供。Inbox 分組列出等待、執行、失敗與完成的任務；進入對話才能核准一次、拒絕、回答或停止該輪。新任務先選電腦的目錄，再選 Agent、模型與 Ask／Plan。斷線停用寫入，重連補歷史，未確認的請求由使用者決定是否重試。
 - 主流有、但[決定先不做](decisions.md#2026-12-30-重新設計-gui-之後)的：內建瀏覽器、分割檢視和多視窗、語音輸入、PR 和 CI 的畫面。
 - 釘選 session、把好幾台機器的 session 列在同一個清單、分 session 的 StatusItem。

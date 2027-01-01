@@ -1,6 +1,6 @@
 # Remote Control：手機遙控
 
-2027-01-01 · 方向已確認，尚未實作。進度記在 [milestones.md](milestones.md#手機遙控)。RC1 到 RC3 是第一版；RC4 到 RC6 分別改善日常操作、通知和變更審閱。
+2027-01-01 · RC1～RC3 已實作並通過本機整合測試，使用者回報實測可用。[設定和配對](profiles.md#手機遙控)。進度記在 [milestones.md](milestones.md#手機遙控)。RC1 到 RC3 是第一版；RC4 到 RC6 分別改善日常操作、通知和變更審閱。
 
 手機和電腦看到的是同一個 session。離開電腦時不必交接控制權；回來也不用把對話同步回去。手機版優先讓人看出哪些任務在等自己、做出決定、交代下一件事，不照搬桌面的工作區。
 
@@ -50,10 +50,11 @@ Daemon 沒有預設工作目錄。畫面在送出前列出實際路徑；後端�
 
 ## Web API
 
-以下是第一版的路由草案，前綴 `/api/v1`。只公開列出的操作，不接受任意 RPC 方法名稱。先沿用 [AgentService](agent.md#agentservice)，不為手機另做 agent loop 或要求變更 contract。
+以下是第一版的路由，前綴 `/api/v1`。所有 POST 使用 JSON、同源 Origin 和 `X-MH-Request: 1`，請求上限 1 MiB。只公開列出的操作，不接受任意 RPC 方法名稱。先沿用 [AgentService](agent.md#agentservice)，不為手機另做 agent loop 或要求變更 contract。
 
 | 路由 | 對應的操作 |
 | --- | --- |
+| `POST /pair` | 唯一不需登入的 API。用一次性 `code` 換取待確認 Cookie 和 `challenge`；必須由電腦端確認 |
 | `GET /sessions`、`GET /sessions/{id}` | `list_sessions` 取得清單；單筆摘要從可見的 session 清單取，不假設有 `get_session` |
 | `GET /events` | SSE：`watch_sessions` 的初始清單和之後的變更 |
 | `GET /sessions/{id}/events` | SSE：`subscribe(session, after)` 重播對話、補上等待中的請求、接收即時輸出 |
@@ -64,6 +65,10 @@ Daemon 沒有預設工作目錄。畫面在送出前列出實際路徑；後端�
 | `POST /sessions/{id}/respond` | `respond`，帶 `ApprovalId`，允許時 `remember` 必須是 `None` |
 | `POST /sessions/{id}/answer` | `answer`，帶 `QuestionId` 和 `Reply` |
 | `POST /sessions/{id}/cancel` | 先核對 `TurnId` 屬於這個 session，再 `cancel(turn)` |
+
+實作限制：`/projects?path=…` 只列出範圍內目錄，建立時必須傳入畫面上的真實路徑。`/agents` 和 `/models` 回傳 ID 列表。排除 `creative` 及其 session；既有 Full 模式不接受手機 prompt。建立只收 `{key,cwd,agent,model,mode}`，訊息只收 `{key,text,busy}`，兩個 key 是不同 UUID。核准只收 `{approval,allow,note?}`，由 server 組成一次性答覆。問答用 `{question,reply}`，停止用 `{turn}`。衝突時 409 帶回已知答案，手機不覆寫。草稿和待確認的操作暫存於分頁的 `sessionStorage`，不自動重送。關閉分頁前先核對結果。
+
+清單 SSE 的第一個 `snapshot` 含完整可見清單，再以 `session` 或 `removed` 更新。對話 SSE 以 `?after=<seq>` 續接，`ready` 取代尚未完成的回覆；`reset` 清空後重播。既有的待處理卡保留到對應的答覆或結束事件為止，沒有歷史就從 0 重建。兩種串流都有心跳，送出事件前重驗裝置，對話還會重驗專案與 cwd。
 
 回傳給手機的是顯示需要的欄位，不是整份內部事件或 provider 資料。首版先量長對話在手機重播的時間和記憶體，再決定是否要加歷史分頁或快照。
 
@@ -84,7 +89,7 @@ Daemon 沒有預設工作目錄。畫面在送出前列出實際路徑；後端�
 
 VPN 解決「連不連得到」，不等於這支手機有權讀對話或下指令。即使沒開 Terminal，能送 prompt 和核准工具的裝置也能讓電腦執行命令。
 
-- 預設不啟用。明確指定 VPN 位址及手機信任的 HTTPS 憑證，或只綁 loopback，由 VPN 內的 HTTPS reverse proxy 轉送。設定不完整不退回公開監聽或明文遠端連線。
+- 預設不啟用。目前只綁 loopback，由 VPN 內的 HTTPS reverse proxy 轉送，沒有直接對外的 TLS listener。設定不完整不退回公開監聽或明文遠端連線。
 - RC1 就要有裝置認證和撤銷方式。由電腦端發起一次性、短效配對，確認新裝置後才建立獨立登入狀態。RC4 的 QR Code 只是簡化這個流程。永久憑證不放在 URL、配對碼、前端設定或 log 裡。
 - 同源提供頁面和 API。使用 `Secure`、`HttpOnly`、`SameSite` Cookie，驗證寫入請求的 Origin 並防範 CSRF。所有資料路由和 SSE 都檢查登入狀態；撤銷裝置要讓既有串流失效。對話與工具輸出當作不可信內容顯示，不執行內嵌 HTML 或腳本。
 - 專案與目錄範圍由 daemon 核對，清單、單筆讀取、事件和操作套用相同限制。檢查解析符號連結後的真實路徑，不能直接信任手機傳來的 `cwd` 或 ID。這是 Web 存取限制，不取代工具的授權或沙箱。

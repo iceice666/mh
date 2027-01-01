@@ -59,11 +59,13 @@ llm-core = { path = "../../plugins/llm-core" }
 llm-openai-chat = { path = "../../plugins/llm-openai-chat" }
 llm-openai-responses = { path = "../../plugins/llm-openai-responses" }
 ptc-quickjs = { path = "../../plugins/ptc-quickjs" }
+remote-web = { path = "../../plugins/remote-web" }
 rpc-client = { path = "../../plugins/rpc-client" }
 rpc-server = { path = "../../plugins/rpc-server" }
 session-sqlite = { path = "../../plugins/session-sqlite" }
 tool-ask = { path = "../../plugins/tool-ask" }
 tool-fs = { path = "../../plugins/tool-fs" }
+tool-mcp = { path = "../../plugins/tool-mcp" }
 tool-plan = { path = "../../plugins/tool-plan" }
 terminal-pty = { path = "../../plugins/terminal-pty" }
 tool-shell = { path = "../../plugins/tool-shell" }

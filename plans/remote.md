@@ -4,7 +4,7 @@
 
 標著步驟 6、7 的內容是 [2026-12-30 重新設計 GUI](decisions.md#2026-12-30-重新設計-gui-之後)之後的規格，還沒實作。
 
-[手機遙控](remote-control.md#架構)另有計畫，還沒實作。手機版不經過 `rpc-client`：daemon 裡的 `remote-web` 直接用同一個 `AgentService`，以 HTTP JSON 和 SSE 提供有限的操作。它沿用下面的重送和重連語意，但有自己的裝置認證，不改桌面 RPC 的握手和匯出清單。
+[手機遙控](remote-control.md#架構)已實作 RC1～RC3，需另行[設定配對](profiles.md#手機遙控)。手機版不經過 `rpc-client`：daemon 裡的 `remote-web` 直接用同一個 `AgentService`，以 HTTP JSON 和 SSE 提供有限的操作。它沿用下面的重送和重連語意，但有自己的裝置認證，不改桌面 RPC 的握手和匯出清單。
 
 ## 兩個插件
 

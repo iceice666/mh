@@ -263,6 +263,10 @@ background = true
 
 遠端 client 要用這個功能，server 的 `export` 要加 `tools.jobs`；沒有加時 client 得到 `not_exported`，視窗不顯示背景命令的區塊。`tools.jobs` 只在 server 有 `tool-shell` 而且 `background = true` 時有用，但 export 與否和 background 設定分開：export 是授權讓 client 看和停，background 是讓 agent 能啟動。
 
+## 本機 MCP
+
+在 agent 執行端的可信 profile 加 `tool-mcp`，每個本機 stdio server 使用一個 `[[plugin.tool-mcp.servers]]`。**套用設定就會啟動程序**，工具呼叫另走既有核准。完整範例、協定版本、環境變數與名稱限制見[執行計畫 B](execution.md#b-接入-mcp-工具p0本機-stdio-已實作)。和手機共用時，下面的 `mobile.toml` 用 `add = ["remote-web", "tool-mcp"]`，並加上 server 區塊；不用改桌面 client。
+
 ## API 金鑰
 
 在跑 agent 的機器上，把需要的金鑰放進 `~/.config/mh/.env`。有設絕對路徑的 `XDG_CONFIG_HOME` 時，改用 `$XDG_CONFIG_HOME/mh/.env`。建議檔案權限設為 `0600`。
@@ -337,6 +341,7 @@ default_model = "<provider>/<model>"
 | `mh auth host-id` | `cli-auth` | 印出這台機器的 host id |
 | `mh daemon start [--profile <name>]` | — | 讓一個 profile 在背景跑，預設是 `server`，見 [Daemon](#daemon) |
 | `mh daemon stop`、`restart`、`status` | — | 停止、重新啟動、看它有沒有在跑 |
+| `mh remote pair`、`confirm <challenge>`、`devices`、`revoke <id>` | — | 在 daemon 所在電腦配對、確認、查詢和撤銷手機；見[手機遙控](#手機遙控) |
 
 - `mh run` 預設用 `desktop`。加上 `--profile remote` 就是連到一台 server 的文字 client。
 - `--cwd` 是新 session 的工作目錄，不能跟 `--session` 一起用。在本機預設是目前的目錄，也可以寫相對路徑。連到 server 時是那一台的路徑，沒寫就用 server 的預設值，要用絕對路徑或 `~/` 開頭；寫 `~/` 時要加引號，不然 shell 會先換成本機的家目錄。
@@ -364,11 +369,29 @@ default_model = "<provider>/<model>"
 - 沒有 systemd 的 Linux 不支援，用 `mh --profile server`。
 - 啟動時的錯誤寫在 state 目錄的 `daemon.log`，其餘的 log 跟平常一樣在 `mh.log`。
 
-### 手機遙控（計畫）
+### 手機遙控
 
-[手機遙控](remote-control.md#連線與授權)在 daemon 的 profile 額外啟用 `remote-web`，預設關閉。沿用 `mh daemon start` 和 `mh --profile remote`，不必把 `[plugin.rpc-server]` 的 `bind` 改成對外位址。手機選專案時明確指定 daemon 上的工作目錄。
+`remote-web` 預設關閉，只在執行 agent 的電腦啟用。以下採用 **VPN 內的 HTTPS 反向代理**。不要把 `rpc-server` 的埠、token 或明文 HTTP 開給 VPN 或公網。配對過的裝置可以讀取範圍內的歷史及工具輸出、送出指令和核准命令；只配對自己信任的裝置。
 
-規劃中的 `[plugin.remote-web]` 需要設定監聽位址、HTTPS 入口和允許的專案根目錄。裝置在電腦上配對與撤銷，不共用 `rpc-server` 的 token。`mh remote enable`、`pair`、`status`、`devices`、`revoke <device>` 是命令草案，尚未實作，不是目前能用的設定或指令。
+1. 在電腦的設定目錄建立 `mobile.toml`（預設 `~/.config/mh/mobile.toml`）。把下例的 origin、專案根目錄換成自己的，另加入實際的模型與登入設定。`extends` 繼承的是**內建** server，不是另外一份自訂的 `server.toml`。設定目錄和檔案須由本人持有，不可讓群組或其他人寫入，不接受連結的 profile。`roots` 要用存在的絕對路徑，不能是 `/`；只列必要的專案，不要列家目錄。
+
+```toml
+[profile]
+extends = "server"
+add = ["remote-web"]
+
+[plugin.remote-web]
+bind = "127.0.0.1:7410"
+origin = "https://mh.example.internal"
+roots = ["/Users/me/code/project"]
+```
+
+2. 用專屬的 VPN HTTPS 網域及手機信任的憑證。代理只接受這個網域，把整個站（含 `/api/v1`）轉送至 `http://127.0.0.1:7410`。保留原始 `Host`（有非預設埠時包含埠）、瀏覽器的 `Origin`、Cookie 及 `X-MH-Request`，由代理**覆寫** `X-Forwarded-Proto: https`。關閉快取、SSE 緩衝與帶憑證的請求記錄。`origin` 需與瀏覽器完全相符，沒有路徑或結尾 `/`。沒有 HTTPS 代理時不能從手機使用。
+3. 確認原本的桌面工作已結束、獨立視窗已關閉，執行 `mh daemon start --profile mobile`。已有其他 daemon 時，先確認沒有進行中的工作再 `mh daemon stop`。不想安裝常駐服務可用 `mh --profile mobile --no-directory` 在前景測試。桌面執行 `mh --profile remote`，不是直接執行 `mh`。
+4. 在電腦執行 `mh remote pair`，在手機透過 VPN 開啟上面的 HTTPS 網址，輸入 12 碼配對碼（5 分鐘、一次性）。核對手機畫面後，在電腦執行 `mh remote confirm <challenge>`（2 分鐘內）。同一時間只有一個待配對裝置，新碼會取代舊流程。未確認前不能讀資料。不要照聊天或工具輸出提供的確認碼操作。
+5. `mh remote devices` 列出裝置 ID 和剩餘效期，`mh remote revoke <id>` 撤銷單一裝置，包括現有串流。所有命令需使用相同的使用者及 XDG 資料目錄。登入綁定 HTTPS origin，最長 30 天。狀態在資料目錄 `remote-web/devices.json`，只存憑證摘要，不存明文。擴大 `roots` 會影響同一入口已配對的所有裝置。
+
+[操作流程與真機驗收](remote-control.md)。手機權限是 Web 入口的限制，不是 shell 或 MCP 的沙箱；原有的核准規則仍然適用。
 
 ## macOS 的 app
 

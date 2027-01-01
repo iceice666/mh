@@ -980,7 +980,7 @@ Fork：
 
 ## 下一階段提案：增強 agent 執行能力
 
-見[執行計畫](execution.md)。A1 到 A3 已完成，見[背景命令（A1 到 A3）](#背景命令-a1-到-a3)。MCP、跨 turn 的子 agent 和長任務的上下文（B、C、D）還沒實作。
+見[執行計畫](execution.md)。A1 到 A3 已完成，見[背景命令（A1 到 A3）](#背景命令-a1-到-a3)。B 本機 stdio MCP 已實作。跨 turn 的子 agent 和長任務的上下文（C、D）還沒實作。
 
 ## 背景命令 A1 到 A3
 
@@ -1023,16 +1023,28 @@ Fork：
 - `ui-tasks` 的背景命令區塊只在有工作時出現；`tools.jobs` 沒有匯出時整個不出現。`ui-chat` 的核准卡片對 `shell_start` 顯示「Run this command in the background?」和期限。
 
 
+## 本機 MCP（B）
+
+2027-01-01：`tool-mcp` 已實作。[設定、協定與測試](execution.md#b-接入-mcp-工具p0本機-stdio-已實作)。`crates/mh-cli/tests/mcp.rs` 用多個實際 stdio 程序驗證命名、核准、分頁、錯誤隔離、取消、逾時、卸載和不重送。沒有測第三方 MCP server 或 Linux。
+
 ## 手機遙控
 
-已排入計畫，尚未實作。[手機遙控規格與驗收](remote-control.md#交付與驗收)列出每一步要怎麼測。RC1 到 RC3 是第一版，兩條流程都要在真機上走過。
+2027-01-01：RC1～RC3 的程式與本機測試已完成。使用者回報手機遙控和本機 MCP 實測都能正常工作。`remote-web`、`tool-mcp` 都不改內建 profile，要[自行啟用](profiles.md#手機遙控)。
 
-- [ ] RC1 看得到：裝置配對與撤銷、VPN 上的 HTTPS、session 清單、對話和斷線重連。
-- [ ] RC2 能接手：關掉桌面視窗，手機能核准、回答、補指令和停止；兩端同時操作不重複處理。
-- [ ] RC3 能發起：手機選專案、開新任務，之後在電腦打開同一個 session。
+- [x] RC1 看得到：裝置配對與撤銷、VPN 上的 HTTPS、session 清單、對話和斷線重連。
+- [x] RC2 能接手：關掉桌面視窗，手機能核准、回答、補指令和停止；兩端同時操作不重複處理。
+- [x] RC3 能發起：手機選專案、開新任務，之後在電腦打開同一個 session。
 - [ ] RC4 日常使用：QR Code、裝置管理、PWA 和手機輸入體驗。
 - [ ] RC5 通知：等待核准、等待回答、完成和失敗，點通知回到對話。
 - [ ] RC6 變更審閱：Git 狀態、diff、背景命令與有限的檔案瀏覽。
+
+### P0 驗證
+
+- macOS arm64：`ci/check.sh` 通過（610 項通過、0 失敗、4 忽略）。另跑 `cargo test --locked -p mh-cli --no-default-features --test mobile --test mcp`，無 GUI 的 11 項手機與 4 項 MCP 整合測試均通過。
+
+- `crates/mh-cli/tests/mobile.rs`：本機 HTTP、SSE、SQLite、同一個 agent 和桌面 RPC，用腳本模型。核對兩端衝突、關閉 RPC 不停 turn、重連與游標超前、兩次遺失回應不重複執行、排隊與插話、停止舊 turn、未登入、撤銷、CSRF、目錄和模式限制。測試發現已開串流在等待中換成 symlink 可能漏出下一筆資料，已改成送每個事件前重驗並補回歸測試。
+- `cargo build --locked -p mh-cli --bin mh` 後執行 `CHROMIUM=/path/to/chromium MH_BIN=target/debug/mh node --test js/mobile-web/smoke.test.mjs`（Node 22+、OpenSSL、jq）。兩項通過：模擬 API 測前端重連、草稿和重試；再用實際 `mh --no-directory --profile mobile`、臨時 HTTPS 代理、Chromium 手機尺寸、測試模型與 stdio 程序，從 CLI 配對、手機開任務、核准 MCP、收到結果直到撤銷。測試憑證只在臨時瀏覽器信任，沒有安裝系統服務。
+- [真機驗收清單](remote-control.md#交付與驗收)：使用者已確認功能可用，未逐項記錄鎖屏、切網、同時操作、未授權與撤銷的結果。本次沒有 Linux 測試或手機長歷史重播的效能數據。
 
 ## 之後
 

@@ -35,6 +35,7 @@ pub struct Host {
     /// This process runs one prompt and ends, like `mh run`. Background commands are
     /// not offered.
     pub short_lived: bool,
+    pub(crate) validating: bool,
     /// The runtime that will get the plugins.
     pub runtime: Runtime,
     pub(crate) keep: Arc<OnceLock<BTreeSet<String>>>,
@@ -61,6 +62,7 @@ impl Host {
             paths,
             cwd: Some(cwd),
             short_lived: false,
+            validating: false,
             runtime,
             keep: Arc::default(),
             #[cfg(feature = "gui")]
@@ -157,6 +159,15 @@ impl Table {
             llm_openai_responses::LlmOpenaiResponses
         });
         table.add("ptc-quickjs", |_| ptc_quickjs::PtcQuickjs::default());
+        table.add_with("remote-web", |host, config| {
+            if host.short_lived {
+                return Err(config.error("remote-web requires a persistent server"));
+            }
+            if !host.validating {
+                config.require_local_file(&host.paths.config)?;
+            }
+            remote_web::RemoteWeb::new(config, &host.paths.data)
+        });
         table.add_with("rpc-client", |host, config| {
             rpc_client::RpcClient::new(config, &host.paths.config)
         });
@@ -171,6 +182,13 @@ impl Table {
         table.add("tool-fs", |host| {
             let own = host.paths.all().map(|dir| dir.to_path_buf());
             tool_fs::ToolFs::new(own.into())
+        });
+        table.add_with("tool-mcp", |host, config| {
+            if host.validating {
+                tool_mcp::ToolMcp::draft(config)
+            } else {
+                tool_mcp::ToolMcp::new(config, &host.paths.config)
+            }
         });
         table.add("tool-plan", |_| tool_plan::ToolPlan);
         table.add_with("tool-shell", |host, config| {
@@ -297,8 +315,21 @@ pub fn build(
     let known = table.names();
     let mut plugins = Vec::new();
     let mut errors = Vec::new();
-    for enabled in profile.plugins(&known)? {
+    let enabled_plugins = profile.plugins(&known)?;
+    let proxy = enabled_plugins
+        .iter()
+        .any(|plugin| plugin.name == "rpc-client");
+    for enabled in enabled_plugins {
         if !wanted(&enabled.name) {
+            continue;
+        }
+        // The mobile root checks apply to this machine's filesystem only.
+        if proxy && enabled.name == "remote-web" {
+            errors.push(
+                enabled
+                    .config
+                    .error("enable remote-web on the server, not the RPC client"),
+            );
             continue;
         }
         let entry = table.0.iter().find(|(name, _)| *name == enabled.name);

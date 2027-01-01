@@ -53,6 +53,65 @@ enum Command {
     /// Keep an agent running in the background, for `--profile remote`
     #[command(subcommand)]
     Daemon(Daemon),
+    /// Manage browser access to remote control on this machine
+    #[command(subcommand)]
+    Remote(Remote),
+}
+
+#[derive(Subcommand)]
+enum Remote {
+    /// Issue a one-use code, replacing any unfinished pairing
+    Pair,
+    /// Authorize the device showing this challenge
+    Confirm { challenge: String },
+    /// List authorized devices and how long their access lasts
+    Devices,
+    /// Remove a device by its id from `mh remote devices`
+    Revoke { id: String },
+}
+
+fn remote(paths: &Paths, command: Remote) -> anyhow::Result<ExitCode> {
+    use remote_web::auth::{CHALLENGE_SECONDS, CODE_SECONDS, DEVICE_SECONDS, Devices};
+
+    let devices = Devices::new(&paths.data)?;
+    match command {
+        Remote::Pair => {
+            let code = devices.pair()?;
+            println!("Pairing code: {code}");
+            println!("Enter it once on your phone within {CODE_SECONDS} seconds.");
+            println!("Only confirm the challenge shown on your own phone.");
+            println!("Within {CHALLENGE_SECONDS} seconds of pairing, run:");
+            println!("  mh remote confirm <challenge>");
+        }
+        Remote::Confirm { challenge } => {
+            let id = devices.confirm(&challenge)?;
+            println!(
+                "Authorized device {id} for {} days. Retry on your phone.",
+                DEVICE_SECONDS / 86400
+            );
+        }
+        Remote::Devices => {
+            let active = devices.list()?;
+            if active.is_empty() {
+                println!("No authorized devices.");
+            }
+            for (id, seconds) in active {
+                let minutes = seconds.div_ceil(60);
+                let hours = minutes / 60;
+                println!(
+                    "{id}  expires in {}d {}h {}m",
+                    hours / 24,
+                    hours % 24,
+                    minutes % 60
+                );
+            }
+        }
+        Remote::Revoke { id } => {
+            devices.revoke(&id)?;
+            println!("Revoked device {id}.");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[derive(Subcommand)]
@@ -192,6 +251,7 @@ fn with_window(runtime: tokio::runtime::Runtime, mut launch: Launch) -> ExitCode
 async fn start(args: Args, paths: Paths) -> anyhow::Result<ExitCode> {
     let launch = |profile| Launch::new(paths.clone(), profile);
     match args.command {
+        Some(Command::Remote(command)) => remote(&paths, command),
         Some(Command::Daemon(daemon)) => {
             let (request, profile) = match daemon {
                 Daemon::Start { profile } => (DaemonRequest::Start, profile),

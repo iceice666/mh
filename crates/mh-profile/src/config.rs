@@ -26,6 +26,15 @@ impl<'a> PluginConfig<'a> {
         Self { sources, value }
     }
 
+    /// For sensitive opt-in plugins. A parsed draft is not authority to execute.
+    pub fn require_local_file(&self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        if self.sources.trusted_local(dir) {
+            Ok(())
+        } else {
+            Err(self.error("requires a trusted local profile in the mh config directory (owned, not linked or writable by others)"))
+        }
+    }
+
     /// Reads the settings. The error names the file and the line.
     pub fn parse<T: DeserializeOwned>(&self) -> Result<T, ConfigError> {
         T::deserialize(ValueDeserializer::from(self.value.clone())).map_err(|e| {

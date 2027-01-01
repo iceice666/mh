@@ -47,6 +47,47 @@ struct File {
 }
 
 impl Sources {
+    /// Reopen the local layer, not an inherited block or the display name of a
+    /// draft. Check the same bytes we parsed, even across an editor rename.
+    pub(crate) fn trusted_local(&self, dir: &std::path::Path) -> bool {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let Some(main) = self.files.first() else {
+            return false;
+        };
+        let path = std::path::Path::new(&main.name);
+        if !dir.is_absolute() || path.parent() != Some(dir) {
+            return false;
+        }
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let Ok(root) = open(dir, flags | OFlags::DIRECTORY, Mode::empty()) else {
+            return false;
+        };
+        let root = std::fs::File::from(root);
+        let owned = |meta: &std::fs::Metadata| {
+            meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+        };
+        if !root.metadata().is_ok_and(|m| owned(&m)) {
+            return false;
+        }
+        let Ok(file) = openat(&root, name, flags, Mode::empty()) else {
+            return false;
+        };
+        let file = std::fs::File::from(file);
+        let mut text = String::new();
+        file.metadata()
+            .is_ok_and(|m| m.is_file() && owned(&m) && m.nlink() == 1)
+            && file
+                .take(main.text.len() as u64 + 1)
+                .read_to_string(&mut text)
+                .is_ok()
+            && text == main.text
+    }
+
     pub(crate) fn add(&mut self, name: impl Into<String>, text: impl Into<String>) -> usize {
         let start = self.files.last().map_or(0, |f| f.start + f.text.len() + 1);
         self.files.push(File {

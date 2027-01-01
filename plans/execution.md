@@ -1,6 +1,6 @@
 # 增強 agent 的執行能力（提案）
 
-接在[里程碑](milestones.md)的步驟 8 和網頁搜尋之後。以下是建議順序。A1 到 A3 在 2026-12-31 做完，結果見[里程碑](milestones.md#背景命令-a1-到-a3)；B、C、D 還沒實作。每一段都能單獨交付，預設不替現有 profile 增加執行權限。
+接在[里程碑](milestones.md)的步驟 8 和網頁搜尋之後。以下是建議順序。A1 到 A3 在 2026-12-31 做完，結果見[里程碑](milestones.md#背景命令-a1-到-a3)；B 的本機 stdio 版已實作，C、D 還沒實作。每一段都能單獨交付，預設不替現有 profile 增加執行權限。
 
 第一個要跑通的例子：使用者請 agent 開一個開發伺服器、修一個錯誤、跑測試。Agent 不必等伺服器退出就能繼續；下一個 turn 能查同一份輸出，使用者在 agent 閒置時也能停掉它。這不是讓 agent 自動排程或在使用者離開後一直呼叫模型。
 
@@ -34,13 +34,35 @@
 
 驗收：斷線時命令繼續；重連看得到期間的退出結果；兩個 client 同時停止仍只有一個終態。用 GUI 測試確認 agent 閒置時也能操作。
 
-## B. 接入 MCP 工具
+## B. 接入 MCP 工具（P0，本機 stdio 已實作）
 
-先做一個可選的 `tool-mcp` 插件，第一版只連使用者在可信 profile 明列的本機 stdio server，只做工具列舉和呼叫。不自動執行 repo 提供的設定，不做遠端登入、資源或提示詞。實作前另記協定版本和相容性測試。
+`tool-mcp` 是選用插件，依賴 `tools-core` 的 `ToolRegistry`。內建 profile 都沒啟用。要試用，建立 `$XDG_CONFIG_HOME/mh/local-tools.toml`（預設 `~/.config/mh/local-tools.toml`），把下例的路徑與參數換成自己審查過的程式，再執行 `mh --profile local-tools`：
 
-沿用 `ToolRegistry`，名稱包含 server 識別；外部工具預設按有副作用處理，不因自稱唯讀就放進 `explore`。啟動 server 和允許呼叫工具是兩件事。限制輸出、等待時間與傳入的環境變數；中斷後不自動重送可能有副作用的呼叫。
+```toml
+[profile]
+extends = "desktop"
+add = ["tool-mcp"]
 
-驗收：用兩個本機測試 server 測同名工具、拒絕、格式錯誤、逾時、取消、崩潰與卸載。單一 server 壞掉不影響內建工具。
+[[plugin.tool-mcp.servers]]
+id = "notes"
+command = "/opt/notes/bin/mcp-server"
+args = ["--stdio"]
+env = []
+timeout_ms = 10000
+```
+
+**儲存並套用設定就授權啟動程式**，不必等第一次工具呼叫。`mh-profile` 核對磁碟內容、擁有者與權限；設定目錄和檔案須屬於目前使用者、不可供群組或其他人寫入、不可是符號連結。檔案須為單一連結的普通檔案；Home Manager 連結請改用另存的本機 profile。`mh-cli` 的編輯器驗證草稿不啟動程序。不要把設定目錄指向不可信的 repo；不讀專案的 MCP 設定，也不經過工作區的 direnv。
+
+- 每個 `[[plugin.tool-mcp.servers]]` 一個程序，共 1–8 個。`id` 唯一，限 1–20 個 ASCII 英數或 `-`。`command` 必須是絕對路徑，直接執行，工作目錄 `/`。`args` 是逐項傳入的字串，不做 shell 展開。`env` 最多列 16 個環境變數名稱，只從 mh 程序複製這些變數；兩個陣列預設都空。不要傳入不可信的 `PATH`、載入器設定或不必要的金鑰。**這不是沙箱**：程式有使用者的系統權限，且同一 runtime 的 session 共用 server。
+- `notes` 的 `search` 登記成 `mcp__notes__search`。只接受 ASCII 英數、`_`、`-` 的工具名，含前綴最長 64 字元，不合者跳過，不縮寫或改名。外部工具一律 `Effect::Any`、不併行，忽略 `readOnlyHint`。啟動不等於核准呼叫；沿用既有模式、規則與核准流程，沒有核准者就拒絕。`explore` 不增加工具，`creative` 和暫存 JS 插件不能藉 MCP 執行命令。更換 server 時請用新 id，以免沿用相同工具名的核准規則。
+- `timeout_ms` 預設 10000，範圍 1–60000；分別限制整次探索及每次呼叫（含排隊）。每行收發上限 1 MiB，每個 server 的目錄合計最多 1 MiB、32 頁、128 個工具。stderr 丟棄。正常工具錯誤和 JSON-RPC 錯誤回報給呼叫者；協定損壞、崩潰或執行中的呼叫中斷就停用該連線。其他 server 和內建工具仍可用。
+- 逾時、取消或卸載時，對已送出且尚未回覆的請求盡力送 `notifications/cancelled`（不取消 `initialize`），關閉管線，依序以 TERM、KILL 清理同組程序並等待直接子程序退出。強制殺掉 mh 或子程序自行離組時無法保證回收。**中斷不代表沒有副作用**。不自動重連或重送；已登記的名稱仍可能列出但呼叫會失敗。先核對外部狀態，再手動重載插件或重啟 mh。
+
+### 協定與相容性測試
+
+固定 MCP **2025-06-18**，依官方 [生命週期](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)、[stdio 傳輸](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)、[工具](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)、[分頁](https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/pagination)與[取消](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation)。UTF-8、每行一個 JSON-RPC 2.0 訊息。`initialize` 核對版本和 `tools` 能力 → `notifications/initialized` → `tools/list` 原樣傳遞 cursor 到末頁 → `tools/call`。處理 ping，忽略通知；工具清單只在啟動時取得。傳遞物件型 `inputSchema`；呈現文字、結構化 JSON 與 `isError`，影音只留提示。不驗證完整 JSON Schema，不抓取資源、不支援 prompts、HTTP、遠端登入或其他版本。
+
+`cargo test --locked -p mh-cli --test mcp` 使用 `/bin/sh` 和開發環境的 `jq` 啟動多個實際 stdio 程序，測兩台同名工具、核准拒絕、唯讀 agent、環境與工作目錄、分頁及重複 cursor、格式錯誤、錯誤 id、超大回覆、逾時、取消、崩潰、卸載、故障隔離與不重送。macOS arm64 上已通過這組測試、無 GUI 的同組測試與 `ci/check.sh`。未在 Linux 或第三方 server 上實測。
 
 ## C. 跨 turn 的子 agent
 
