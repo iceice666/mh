@@ -17,6 +17,50 @@ fn count(screen: &mut Screen, exactly: &str) -> usize {
 }
 
 #[test]
+fn switching_sessions_and_starting_over_keeps_each_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    llm.push([
+        Step::Reply(vec![text("First reply.")]),
+        Step::Reply(vec![text("Second reply.")]),
+    ]);
+    let (runtime, plugins) = test.plugins(dir.path(), "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    for (title, answer, draft) in [
+        ("Alpha", "Answer: First reply.", "draft A"),
+        ("Beta", "Answer: Second reply.", "draft B"),
+    ] {
+        test.screen.click("Message");
+        test.screen.write(title);
+        test.screen.press("enter");
+        test.screen.shows(answer);
+        test.screen.click("Message");
+        test.screen.write(draft);
+        test.screen.click("New session");
+        test.screen.shows("What should the agent work on?");
+    }
+    test.screen.click("Message");
+    test.screen.write("draft C");
+    // Don't wait for the first history to arrive before picking the next one.
+    for title in ["Alpha", "Beta", "Alpha", "Beta", "New session"] {
+        test.screen.click(title);
+    }
+    test.screen.shows("What should the agent work on?");
+    test.screen.shows("draft C");
+    assert!(!test.screen.has("Answer:"));
+    test.screen.click("Beta");
+    test.screen.shows("Answer: Second reply.");
+    test.screen.shows("draft B");
+    assert!(!test.screen.has("Answer: First reply."));
+    test.screen.click("Alpha");
+    test.screen.shows("Answer: First reply.");
+    test.screen.shows("draft A");
+    assert!(!test.screen.has("Answer: Second reply."));
+    test.wait(async move { runtime.shutdown().await });
+}
+
+#[test]
 fn a_copy_of_a_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let mut test = Test::new(Screen::new());

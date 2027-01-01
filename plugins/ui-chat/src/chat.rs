@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use contract_agent::{
     AgentError, AgentId, AgentInfo, AgentService, Answer, Effort, Image, MAX_INPUT_BYTES, Mode,
-    ModelId, ModelInfo, QueueKind, RequestKey, Seq, SessionEvent, SessionId, SessionItem, TurnId,
+    ModelId, ModelInfo, QueueKind, RequestKey, Seq, SessionEvent, SessionId, SessionItem,
     UnqueueReason, WhenBusy,
 };
 use contract_remote::Connections;
@@ -41,15 +41,15 @@ use ui_native_api::{Followed, follow, on_runtime};
 use crate::choice::{Choice, Choices};
 use crate::directory::{Directory, Done};
 use crate::machine::Machine;
-use crate::row::{Changed, Row, RowEvent};
+use crate::row::{Changed, Row, RowEvent, is_asking};
 use crate::send::{self, Prompt, Start, answer, respond};
 use crate::transcript::{
     Change, Entry, LayoutItem, Returned, Transcript, Waiting, readable, tokens,
 };
 use crate::tree::Tree;
 
-/// How many events are applied before the next frame.
-const BATCH: usize = 512;
+/// How many live events to take in one update.
+const BATCH: usize = 64;
 
 /// The key of the drafts in the state of the window.
 const DRAFTS: &str = "chat.drafts";
@@ -95,10 +95,8 @@ pub struct Chat {
     /// `None` is a new session.
     session: Option<SessionId>,
     transcript: Transcript,
-    /// One row for each entry of the transcript, in the order of the entries.
-    rows: Vec<Entity<Row>>,
-    /// One row for the summary of each finished turn's work.
-    summaries: Vec<Entity<Row>>,
+    /// Rows the scroller has asked for, plus any that needed focus or file counts.
+    rows: HashMap<LayoutItem, Entity<Row>>,
     /// What the conversation shows: entries and the summaries of finished work.
     visible: Vec<LayoutItem>,
     /// Where each entry is in `visible`, when it is shown.
@@ -144,9 +142,6 @@ pub struct Chat {
     commands: Vec<Contribution>,
     /// Which command of the list after a `/` is picked, counted from 0.
     command_at: usize,
-    /// The last turn that ended in the part of the conversation that was there
-    /// before. Its row gets the number of the files that it changed.
-    ended: Option<TurnId>,
     /// The message that the user wants to see, until its session is all there.
     wanted: Option<(SessionId, Seq)>,
     /// The home directory on the machine of the agent, for short paths.
@@ -286,7 +281,7 @@ impl Chat {
         });
         // A message that another plugin of the window wants to show.
         let mut messages = shell.shown_messages();
-        let take_messages = cx.spawn(async move |chat, cx| {
+        let take_messages = cx.spawn_in(window, async move |chat, cx| {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 let wanted = match messages.recv().await {
@@ -294,9 +289,9 @@ impl Chat {
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => return,
                 };
-                let taken = chat.update(cx, |chat: &mut Self, cx| {
+                let taken = chat.update_in(cx, |chat: &mut Self, window, cx| {
                     chat.wanted = Some(wanted);
-                    chat.go_to_wanted(cx);
+                    chat.go_to_wanted(window, cx);
                 });
                 if taken.is_err() {
                     return;
@@ -340,8 +335,7 @@ impl Chat {
             shell,
             session: None,
             transcript: Transcript::default(),
-            rows: Vec::new(),
-            summaries: Vec::new(),
+            rows: HashMap::new(),
             visible: Vec::new(),
             entry_at: Vec::new(),
             work_at: Vec::new(),
@@ -367,7 +361,6 @@ impl Chat {
             search: 0,
             commands: Vec::new(),
             command_at: 0,
-            ended: None,
             wanted: None,
             home: None,
             _follow: None,
@@ -847,14 +840,18 @@ impl Chat {
     }
 
     /// Asks what a turn changed, for the row at its end.
-    fn count_changes(&mut self, turn: TurnId, cx: &mut Context<Self>) {
+    fn count_changes(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let is_end = |row: &&Entity<Row>| row.read(cx).is_footer();
-        let Some(row) = self.rows.iter().rev().find(is_end).cloned() else {
+        let mut entries = self.transcript.entries().iter().enumerate();
+        let Some((at, Entry::Footer(footer))) =
+            entries.rfind(|(_, e)| matches!(e, Entry::Footer(_)))
+        else {
             return;
         };
+        let turn = footer.turn.clone();
+        let row = self.row(LayoutItem::Entry(at), window, cx);
         let files = self.files.clone();
         let changes = on_runtime(&self.plugin, async move {
             files.changes(session, Scope::Turn(turn)).await
@@ -875,7 +872,7 @@ impl Chat {
 
     /// Brings the message that the user asked for into view, as soon as the whole
     /// conversation is there: before that, new rows would move it away again.
-    fn go_to_wanted(&mut self, cx: &mut Context<Self>) {
+    fn go_to_wanted(&mut self, window: &Window, cx: &mut Context<Self>) {
         let is_here = |(session, _): &(SessionId, Seq)| self.session.as_ref() == Some(session);
         if !self.transcript.is_complete || !self.wanted.as_ref().is_some_and(is_here) {
             return;
@@ -887,8 +884,8 @@ impl Chat {
             // A message in the work of a finished turn is folded: open it first.
             if self.entry_at.get(at).copied().flatten().is_none()
                 && let Some(group) = self.transcript.work_of(at)
-                && let Some(row) = self.summaries.get(group).cloned()
             {
+                let row = self.row(LayoutItem::Work(group), window, cx);
                 row.update(cx, |row, cx| row.set_open(true, cx));
                 self.relayout(cx);
             }
@@ -900,19 +897,57 @@ impl Chat {
         }
     }
 
-    fn clear_rows(&mut self, cx: &mut Context<Self>) {
+    /// In particular, do not create Markdown parsers, timers or diffs for the
+    /// folded work of every past turn when opening a conversation.
+    fn row(&mut self, item: LayoutItem, window: &Window, cx: &mut Context<Self>) -> Entity<Row> {
+        if let Some(row) = self.rows.get(&item) {
+            return row.clone();
+        }
+        let (entry, place) = match item {
+            LayoutItem::Entry(at) => (self.transcript.entries()[at].clone(), self.cwd()),
+            LayoutItem::Work(group) => (Entry::Work(self.transcript.summary(group)), None),
+        };
+        let row = cx.new(|cx| Row::new(entry, place, cx));
+        cx.subscribe_in(&row, window, Self::on_row).detach();
+        self.rows.insert(item, row.clone());
+        row
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        // Releasing a long session's tool outputs and pictures is work too.
+        let previous = std::mem::take(&mut self.transcript);
+        if !previous.entries().is_empty() {
+            cx.background_spawn(async move { drop(previous) }).detach();
+        }
         self.rows.clear();
-        self.summaries.clear();
         self.visible.clear();
         self.entry_at.clear();
         self.work_at.clear();
         self.scroller.update(cx, |state, cx| state.reset(0, cx));
     }
 
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        self.ended = None;
-        self.transcript = Transcript::default();
-        self.clear_rows(cx);
+    fn loaded(&mut self, history: Transcript, window: &mut Window, cx: &mut Context<Self>) {
+        self.transcript = history;
+        self.relayout(cx);
+        // A request that was waiting when the user came takes the keys too.
+        if let Some(at) = self
+            .transcript
+            .entries()
+            .iter()
+            .rposition(|e| is_asking(e).is_some())
+        {
+            self.focus_request(at, window, cx);
+        }
+        self.count_changes(window, cx);
+        self.returned(window, cx);
+        self.go_to_wanted(window, cx);
+        cx.notify();
+    }
+
+    fn returned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for back in std::mem::take(&mut self.transcript.returned) {
+            self.came_back(back, window, cx);
+        }
     }
 
     fn apply(
@@ -922,7 +957,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         match item {
-            Followed::Start => {
+            Followed::Start | Followed::Item(SessionItem::Reset) => {
                 self.error = None;
                 self.clear(cx);
             }
@@ -935,36 +970,20 @@ impl Chat {
             }
             Followed::Failed(error) => self.error = Some(error.to_string()),
             Followed::Item(item) => {
-                let was_complete = self.transcript.is_complete;
-                if let SessionItem::Durable { event, .. } = &item
-                    && let SessionEvent::TurnEnded { turn, .. } = event
-                {
-                    self.ended = Some(turn.clone());
-                }
+                let ended = matches!(
+                    item,
+                    SessionItem::Durable {
+                        event: SessionEvent::TurnEnded { .. },
+                        ..
+                    }
+                );
                 for change in self.transcript.apply(item) {
                     self.change(change, window, cx);
                 }
-                // A question that was there before the user came still waits: it gets
-                // the keys now, like one that arrives later.
-                let is_typing = !self.input.read(cx).value().is_empty();
-                if !was_complete && self.transcript.is_complete && !is_typing {
-                    let asks = |row: &&Entity<Row>| row.read(cx).asks();
-                    if let Some(row) = self.rows.iter().rev().find(asks).cloned() {
-                        row.update(cx, |row, cx| row.take_keys(cx));
-                    }
+                if ended {
+                    self.count_changes(window, cx);
                 }
-                // Only the last turn of what was there before, and each one that
-                // ends while the user looks.
-                if self.transcript.is_complete
-                    && let Some(turn) = self.ended.take()
-                {
-                    self.count_changes(turn, cx);
-                }
-                let returned = std::mem::take(&mut self.transcript.returned);
-                for back in returned {
-                    self.came_back(back, window, cx);
-                }
-                self.go_to_wanted(cx);
+                self.returned(window, cx);
             }
         }
         cx.notify();
@@ -973,17 +992,14 @@ impl Chat {
     /// Rebuilds what the conversation shows from the transcript and the open work
     /// summaries, and tells the scroller how the list changed.
     fn relayout(&mut self, cx: &mut Context<Self>) {
-        let open: Vec<bool> = self
-            .summaries
-            .iter()
-            .map(|row| row.read(cx).is_open())
-            .collect();
-        let items = self
-            .transcript
-            .layout(|group| open.get(group).copied().unwrap_or(false));
+        let items = self.transcript.layout(|group| {
+            self.rows
+                .get(&LayoutItem::Work(group))
+                .is_some_and(|row| row.read(cx).is_open())
+        });
         let old = std::mem::replace(&mut self.visible, items);
         self.entry_at = vec![None; self.transcript.entries().len()];
-        self.work_at = vec![None; self.summaries.len()];
+        self.work_at = vec![None; self.transcript.works().len()];
         for (pos, item) in self.visible.iter().enumerate() {
             match item {
                 LayoutItem::Entry(at) => {
@@ -1033,29 +1049,19 @@ impl Chat {
 
     fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         let at = match change {
-            Change::Cleared => {
-                self.clear_rows(cx);
-                return;
-            }
+            Change::Cleared => return self.clear(cx),
             Change::New => {
-                // Several changes of one event: the entry can be complete by now.
-                let at = self.rows.len();
-                let entry = self.transcript.entries()[at].clone();
-                let place = self.cwd();
-                let row = cx.new(|cx| Row::new(entry, place, cx));
-                cx.subscribe_in(&row, window, Self::on_row).detach();
-                self.rows.push(row);
-                self.entry_at.push(None);
-                let pos = self.visible.len();
+                let at = self.entry_at.len();
+                self.entry_at.push(Some(self.visible.len()));
                 self.visible.push(LayoutItem::Entry(at));
-                self.entry_at[at] = Some(pos);
                 self.scroller.update(cx, |state, cx| state.append(1, cx));
                 at
             }
             Change::Changed(at) => {
-                // It comes after the change that made the row.
-                let entry = self.transcript.entries()[at].clone();
-                self.rows[at].update(cx, |row, cx| row.set(entry, cx));
+                if let Some(row) = self.rows.get(&LayoutItem::Entry(at)) {
+                    let entry = self.transcript.entries()[at].clone();
+                    row.update(cx, |row, cx| row.set(entry, cx));
+                }
                 if let Some(pos) = self.entry_at.get(at).copied().flatten() {
                     self.scroller
                         .update(cx, |state, cx| state.remeasure_items(pos..pos + 1, cx));
@@ -1063,13 +1069,9 @@ impl Chat {
                 at
             }
             Change::Work(group) => {
-                let summary = self.transcript.summary(group);
-                if let Some(row) = self.summaries.get(group) {
+                if let Some(row) = self.rows.get(&LayoutItem::Work(group)) {
+                    let summary = self.transcript.summary(group);
                     row.update(cx, |row, cx| row.set(Entry::Work(summary), cx));
-                } else {
-                    let row = cx.new(|cx| Row::new(Entry::Work(summary), None, cx));
-                    cx.subscribe_in(&row, window, Self::on_row).detach();
-                    self.summaries.push(row);
                 }
                 let following = self.scroller.read(cx).is_following_tail();
                 self.relayout(cx);
@@ -1080,11 +1082,18 @@ impl Chat {
                 return;
             }
         };
-        // A question gets the keys, so that Enter and Escape answer it. Not while the
-        // user types: a key for the text must not become an answer.
-        let is_typing = !self.input.read(cx).value().is_empty();
-        if self.transcript.is_complete && !is_typing && self.rows[at].read(cx).asks() {
-            self.rows[at].update(cx, |row, cx| row.take_keys(cx));
+        if is_asking(&self.transcript.entries()[at]).is_some() {
+            self.focus_request(at, window, cx);
+        }
+    }
+
+    fn focus_request(&mut self, at: usize, window: &Window, cx: &mut Context<Self>) {
+        // Not while the user types: a key for the text must not become an answer.
+        if self.input.read(cx).value().is_empty() {
+            let row = self.row(LayoutItem::Entry(at), window, cx);
+            if row.read(cx).asks() {
+                row.update(cx, |row, cx| row.take_keys(cx));
+            }
         }
     }
 
@@ -1130,14 +1139,11 @@ impl Chat {
                 self.input.update(cx, |input, cx| input.focus(window, cx));
             }
             RowEvent::Resized => {
-                let pos = match self.rows.iter().position(|other| other == row) {
-                    Some(at) => self.entry_at.get(at).copied().flatten(),
-                    None => self
-                        .summaries
-                        .iter()
-                        .position(|other| other == row)
-                        .and_then(|group| self.work_at.get(group).copied().flatten()),
-                };
+                let item = self.rows.iter().find(|(_, other)| *other == row);
+                let pos = item.and_then(|(item, _)| match *item {
+                    LayoutItem::Entry(at) => self.entry_at[at],
+                    LayoutItem::Work(group) => self.work_at[group],
+                });
                 if let Some(pos) = pos {
                     self.scroller
                         .update(cx, |state, cx| state.remeasure_items(pos..pos + 1, cx));
@@ -1537,7 +1543,7 @@ impl Chat {
                     directory.set_home(listing.path, cx);
                 });
                 let place = chat.cwd();
-                for row in &chat.rows {
+                for row in chat.rows.values() {
                     row.update(cx, |row, cx| row.set_place(place.clone(), cx));
                 }
                 cx.notify();
@@ -2181,17 +2187,60 @@ fn drafts(shell: &Arc<dyn UiShell>) -> HashMap<Option<SessionId>, String> {
     drafts.collect()
 }
 
-/// Applies the events until the view shows another session.
-async fn read(mut items: Items, chat: gpui::WeakEntity<Chat>, cx: &mut gpui::AsyncWindowContext) {
-    let mut batch = Vec::new();
-    while items.recv_many(&mut batch, BATCH).await > 0 {
-        let applied = chat.update_in(cx, |chat, window, cx| {
-            for item in batch.drain(..) {
-                chat.apply(item, window, cx);
+/// Reconstruct the transcript off the UI thread, without drawing intermediate
+/// versions of old turns. Give the same receiver back at the first snapshot so
+/// that live events already in the channel are neither lost nor replayed.
+async fn replay(mut items: Items) -> Option<(Items, Result<Transcript, AgentError>)> {
+    let mut history = Transcript::default();
+    loop {
+        match items.recv().await? {
+            Followed::Start => history = Transcript::default(),
+            Followed::Failed(error) => return Some((items, Err(error))),
+            Followed::Item(item) => {
+                history.apply(item);
+                if history.is_complete {
+                    return Some((items, Ok(history)));
+                }
             }
+        }
+    }
+}
+
+/// Applies the events until the view shows another session. Dropping this task
+/// also cancels a replay in progress and drops the old subscription.
+async fn read(mut items: Items, chat: gpui::WeakEntity<Chat>, cx: &mut gpui::AsyncWindowContext) {
+    while let Some(first) = items.recv().await {
+        let applied = chat.update_in(cx, |chat, window, cx| {
+            let more = std::iter::from_fn(|| items.try_recv().ok());
+            for item in std::iter::once(first).chain(more).take(BATCH) {
+                let restart = matches!(item, Followed::Start | Followed::Item(SessionItem::Reset));
+                chat.apply(item, window, cx);
+                if restart {
+                    return true;
+                }
+            }
+            false
         });
-        if applied.is_err() {
+        let Ok(restart) = applied else {
             return;
+        };
+        if restart {
+            let Some((rest, result)) = cx.background_spawn(replay(items)).await else {
+                return;
+            };
+            items = rest;
+            let loaded = chat.update_in(cx, |chat, window, cx| match result {
+                Ok(history) => chat.loaded(history, window, cx),
+                Err(error) => chat.apply(Followed::Failed(error), window, cx),
+            });
+            if loaded.is_err() {
+                return;
+            }
+        }
+        // A ready receiver can otherwise keep this task on the UI thread
+        // across arbitrarily many batches without letting a click through.
+        if !items.is_empty() {
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -2212,12 +2261,9 @@ impl Render for Chat {
         if self.session.is_none() {
             return view.child(self.start_screen(window, cx));
         }
-        let rows = RefCell::new(cx.processor(|chat: &mut Self, at: usize, _, _| {
-            let row = match chat.visible.get(at) {
-                Some(LayoutItem::Entry(entry)) => chat.rows.get(*entry).cloned(),
-                Some(LayoutItem::Work(group)) => chat.summaries.get(*group).cloned(),
-                None => None,
-            };
+        let rows = RefCell::new(cx.processor(|chat: &mut Self, at: usize, window, cx| {
+            let item = chat.visible.get(at).copied();
+            let row = item.map(|item| chat.row(item, window, cx));
             div().children(row).into_any_element()
         }));
         let list = MessageScroller::new("chat", self.scroller.clone(), move |at, window, cx| {
@@ -2249,6 +2295,41 @@ impl Render for Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replay_stops_at_the_snapshot_and_keeps_the_live_tail() {
+        use contract_agent::{Timestamp, UserInput};
+
+        let message = |seq, text: &str| {
+            Followed::Item(SessionItem::Durable {
+                seq,
+                at: Timestamp(seq),
+                event: SessionEvent::UserMessage {
+                    input: UserInput::new(text),
+                    queued: None,
+                },
+            })
+        };
+        let (send, items) = mpsc::channel(8);
+        for item in [
+            message(1, "before reconnect"),
+            Followed::Start,
+            message(2, "before reset"),
+            Followed::Item(SessionItem::Reset),
+            message(3, "history"),
+            Followed::Item(SessionItem::Snapshot(None)),
+            message(4, "live"),
+        ] {
+            send.try_send(item).unwrap();
+        }
+        drop(send);
+        let (mut items, history) = replay(items).await.unwrap();
+        let history = history.unwrap();
+        assert!(history.is_complete);
+        assert_eq!(history.sent, ["history"]);
+        assert_eq!(history.message(3), Some(0));
+        assert_eq!(items.try_recv().unwrap(), message(4, "live"));
+    }
 
     #[test]
     fn what_is_typed_after_an_at_sign() {

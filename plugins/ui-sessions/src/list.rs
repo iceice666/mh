@@ -1,5 +1,6 @@
 //! The sessions from `watch_sessions`, and what the list shows of them.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -7,9 +8,44 @@ use contract_agent::{Outcome, Seq, SessionId, SessionInfo, SessionState, Timesta
 use contract_ui::AlertKind;
 use serde::{Deserialize, Serialize};
 
+/// For each top-level session, the positions and depths of all its descendants.
+/// The rows and the filter counts share this index across frames and selections.
+#[derive(Default)]
+struct Families(HashMap<SessionId, Vec<(usize, usize)>>);
+
+impl Families {
+    fn build(sessions: &[SessionInfo]) -> Self {
+        let mut children: HashMap<_, Vec<_>> = HashMap::new();
+        for (at, session) in sessions.iter().enumerate() {
+            if let Some(parent) = &session.parent {
+                children.entry(&parent.session).or_default().push(at);
+            }
+        }
+        // Only walk down from roots. Orphans and cycles cannot reach the list.
+        let mut families = Self::default();
+        for top in sessions.iter().filter(|s| s.parent.is_none()) {
+            let Some(direct) = children.remove(&top.id) else {
+                continue;
+            };
+            let mut below: Vec<_> = direct.into_iter().map(|at| (at, 1)).collect();
+            let mut next = 0;
+            while next < below.len() {
+                let (at, depth) = below[next];
+                if let Some(more) = children.remove(&sessions[at].id) {
+                    below.extend(more.into_iter().map(|at| (at, depth + 1)));
+                }
+                next += 1;
+            }
+            families.0.insert(top.id.clone(), below);
+        }
+        families
+    }
+}
+
 #[derive(Default)]
 pub struct List {
     sessions: Vec<SessionInfo>,
+    families: OnceCell<Families>,
     /// The sessions in the snapshot that is arriving.
     arriving: HashSet<SessionId>,
     /// The first snapshot is complete.
@@ -152,9 +188,13 @@ impl List {
         self.arriving.insert(session.id.clone());
         let old = self.sessions.iter_mut().find(|s| s.id == session.id);
         let Some(old) = old else {
+            self.families.take();
             self.sessions.push(session);
             return None;
         };
+        if old.parent != session.parent {
+            self.families.take();
+        }
         let before = std::mem::replace(old, session.clone());
         // What a child session does is a part of the turn above it.
         if session.parent.is_some() {
@@ -177,6 +217,7 @@ impl List {
     }
 
     pub fn end(&mut self) {
+        self.families.take();
         let arrived = std::mem::take(&mut self.arriving);
         self.sessions
             .retain(|session| arrived.contains(&session.id));
@@ -191,13 +232,12 @@ impl List {
             }
         }
         self.is_live = true;
-        let sessions = &self.sessions;
-        self.seen
-            .retain(|id, _| sessions.iter().any(|s| s.id == *id));
+        self.seen.retain(|id, _| arrived.contains(id));
     }
 
     /// The session was deleted.
     pub fn remove(&mut self, id: &SessionId) {
+        self.families.take();
         self.sessions.retain(|session| session.id != *id);
         self.seen.remove(id);
     }
@@ -222,30 +262,24 @@ impl List {
         has_news && session.outcome.is_some() && session.state == SessionState::Idle
     }
 
-    /// The session that the user made, for a session at any depth, and that depth.
-    fn root<'a>(&'a self, session: &'a SessionInfo) -> (&'a SessionInfo, usize) {
-        let (mut top, mut depth) = (session, 0);
-        while let Some(parent) = &top.parent
-            && let Some(above) = self.get(&parent.session)
-            // A log that somebody broke cannot keep the list in a loop.
-            && depth < self.sessions.len()
-        {
-            (top, depth) = (above, depth + 1);
-        }
-        (top, depth)
-    }
-
     /// The sessions below this one, at any depth.
-    fn below<'a>(&'a self, top: &'a SessionInfo) -> impl Iterator<Item = &'a SessionInfo> {
-        let is_below = |s: &&SessionInfo| s.parent.is_some() && self.root(s).0.id == top.id;
-        self.sessions.iter().filter(is_below)
+    fn below(&self, top: &SessionInfo) -> impl Iterator<Item = (&SessionInfo, usize)> {
+        let families = self
+            .families
+            .get_or_init(|| Families::build(&self.sessions));
+        families
+            .0
+            .get(&top.id)
+            .into_iter()
+            .flatten()
+            .map(|&(at, depth)| (&self.sessions[at], depth))
     }
 
     /// The mark of a session that the user made. A call in a session below it that
     /// waits for an answer counts for it.
     pub fn mark(&self, session: &SessionInfo) -> Mark {
         let waits = |s: &SessionInfo| waits_for_user(s.state);
-        if waits(session) || self.below(session).any(waits) {
+        if waits(session) || self.below(session).any(|(s, _)| waits(s)) {
             Mark::NeedsYou
         } else if session.state == SessionState::Running {
             Mark::Running
@@ -262,7 +296,7 @@ impl List {
     /// answer a question. It can be in a session below it.
     pub fn wants(&self, session: &SessionInfo) -> &'static str {
         let is_asked = |s: &SessionInfo| s.state == SessionState::WaitingApproval;
-        match is_asked(session) || self.below(session).any(is_asked) {
+        match is_asked(session) || self.below(session).any(|(s, _)| is_asked(s)) {
             true => "Approve",
             false => "Answer",
         }
@@ -287,39 +321,47 @@ impl List {
     /// session in a worktree is under the repository that the worktree is of.
     pub fn rows(&self, filter: Filter, query: &str, closed: &HashSet<PathBuf>) -> Vec<Row> {
         let query = query.trim().to_lowercase();
-        let fits = |session: &SessionInfo, mark: Mark| {
+        let fits = |session: &SessionInfo| {
+            if query.is_empty() {
+                return true;
+            }
             let dir = session.cwd.to_string_lossy().to_lowercase();
             let project = session.project.to_string_lossy().to_lowercase();
-            let has_query = title(session).to_lowercase().contains(&query)
+            title(session).to_lowercase().contains(&query)
                 || dir.contains(&query)
-                || project.contains(&query);
-            filter.takes(mark) && has_query
+                || project.contains(&query)
         };
         let mut tops: Vec<(&SessionInfo, Mark)> = Vec::new();
         for session in &self.sessions {
+            if session.parent.is_some() || session.archived || !fits(session) {
+                continue;
+            }
             let mark = self.mark(session);
-            if session.parent.is_none() && !session.archived && fits(session, mark) {
+            if filter.takes(mark) {
                 tops.push((session, mark));
             }
         }
-        let newest = |s: &SessionInfo| std::cmp::Reverse((s.active_at, s.id.clone()));
-        tops.sort_by_key(|(session, _)| newest(session));
+        tops.sort_by_key(|(s, _)| std::cmp::Reverse((s.active_at, &s.id)));
 
         // The directory of the newest session comes first.
-        let mut dirs: Vec<&PathBuf> = Vec::new();
-        for (session, _) in &tops {
-            if !dirs.contains(&&session.project) {
-                dirs.push(&session.project);
-            }
+        let mut dirs = Vec::new();
+        let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+        for (session, mark) in tops {
+            let dir = &session.project;
+            let group = groups.entry(dir).or_insert_with(|| {
+                dirs.push(dir);
+                Vec::new()
+            });
+            group.push((session, mark));
         }
         let mut rows = Vec::new();
         for dir in dirs {
-            let of_dir = tops.iter().filter(|(session, _)| session.project == *dir);
+            let of_dir = &groups[dir];
             let is_open = !closed.contains(dir);
             rows.push(Row::Group {
                 dir: dir.clone(),
                 title: dir_title(dir),
-                count: of_dir.clone().count(),
+                count: of_dir.len(),
                 is_open,
             });
             if !is_open {
@@ -336,8 +378,8 @@ impl List {
                     continue;
                 }
                 let mut below: Vec<_> = self.below(session).collect();
-                below.sort_by_key(|s| (s.active_at, s.id.clone()));
-                for child in below {
+                below.sort_by_key(|(s, _)| (s.active_at, &s.id));
+                for (child, depth) in below {
                     let mark = match child.state {
                         SessionState::WaitingApproval | SessionState::WaitingAnswer => {
                             Mark::NeedsYou
@@ -347,7 +389,7 @@ impl List {
                     };
                     rows.push(Row::Session {
                         info: Box::new(child.clone()),
-                        depth: self.root(child).1,
+                        depth,
                         mark,
                     });
                 }
@@ -409,6 +451,40 @@ mod tests {
             }
         };
         rows.into_iter().map(line).collect()
+    }
+
+    #[test]
+    fn switching_with_many_child_sessions() {
+        let mut list = List::default();
+        list.start();
+        for n in 0..500 {
+            let parent = format!("parent-{n}");
+            list.set(session(&parent, n));
+            list.set(below(&format!("child-{n}"), &parent, n));
+        }
+        list.end();
+        list.look(&SessionId::new("parent-1"));
+        assert_eq!(list.rows(Filter::All, "", &HashSet::new()).len(), 501);
+        let counts = [Filter::All, Filter::NeedsYou, Filter::Running].map(|f| list.count(f));
+        assert_eq!(counts, [500, 0, 0]);
+
+        // A state change keeps the index but its ancestors see the new mark.
+        let waiting = |parent| SessionInfo {
+            state: SessionState::WaitingApproval,
+            ..below("child-1", parent, 1)
+        };
+        list.set(waiting("parent-1"));
+        let mark =
+            |list: &List, n| list.mark(list.get(&SessionId::new(format!("parent-{n}"))).unwrap());
+        assert_eq!(mark(&list, 1), Mark::NeedsYou);
+        // Both reparenting and removal can invalidate the cached positions.
+        list.set(waiting("parent-2"));
+        assert_eq!(mark(&list, 1), Mark::None);
+        assert_eq!(mark(&list, 2), Mark::NeedsYou);
+        list.remove(&SessionId::new("child-0"));
+        assert_eq!(mark(&list, 2), Mark::NeedsYou);
+        list.remove(&SessionId::new("child-1"));
+        assert_eq!(list.count(Filter::NeedsYou), 0);
     }
 
     #[test]

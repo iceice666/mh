@@ -90,14 +90,14 @@ fn read<V: 'static>(
     })
 }
 
-/// Makes the rows again when the value changes.
+/// The selection or the settings of the window changed.
 fn on_change<T: Send + Sync + 'static>(
     mut value: watch::Receiver<T>,
     cx: &mut Context<Sessions>,
 ) -> Task<()> {
     cx.spawn(async move |this, cx| {
         while value.changed().await.is_ok() {
-            if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+            if this.update(cx, Sessions::selection).is_err() {
                 return;
             }
         }
@@ -272,7 +272,7 @@ impl Sessions {
             read(items, cx, Self::apply, Self::refresh),
             follow_current(&shell, cx, |this, id, cx| {
                 this.current = id;
-                this.refresh(cx);
+                this.selection(cx);
             }),
             focus,
             on_change(workspace.clone(), cx),
@@ -544,16 +544,33 @@ impl Sessions {
         }
     }
 
-    /// Makes the rows again, and keeps what the next window needs.
+    fn mark_seen(&mut self) -> bool {
+        *self.workspace.borrow() == "chat"
+            && self.current.as_ref().is_some_and(|id| self.list.look(id))
+    }
+
+    /// The highlight is drawn from `current`. Switching between sessions that
+    /// were already read need not rebuild the rows or serialize all seen marks.
+    fn selection(&mut self, cx: &mut Context<Self>) {
+        if *self.placed.borrow() != self.place {
+            self.refresh(cx);
+        } else if self.mark_seen() {
+            self.rebuild(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.follow_place() {
             self.look(cx);
         }
-        if *self.workspace.borrow() == "chat"
-            && let Some(current) = &self.current
-        {
-            self.list.look(current);
-        }
+        self.mark_seen();
+        self.rebuild(cx);
+    }
+
+    /// Makes the rows again, and keeps what the next window needs.
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().to_string();
         self.rows = self.list.rows(self.filter, &query, &self.closed);
         let kept = Kept {

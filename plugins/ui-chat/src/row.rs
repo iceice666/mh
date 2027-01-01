@@ -133,7 +133,7 @@ fn asked(entry: &Entry) -> Option<(&QuestionId, &Question)> {
     }
 }
 
-fn is_asking(entry: &Entry) -> Option<&ApprovalId> {
+pub fn is_asking(entry: &Entry) -> Option<&ApprovalId> {
     match entry {
         Entry::Tool(Tool {
             state: ToolState::Asking { approval, .. },
@@ -272,11 +272,6 @@ impl Row {
         self.restore = saved.map_or(Restore::No, Restore::Done);
         cx.emit(RowEvent::Resized);
         cx.notify();
-    }
-
-    /// The row at the end of a turn.
-    pub fn is_footer(&self) -> bool {
-        matches!(self.entry, Entry::Footer(_))
     }
 
     /// What the turn changed.

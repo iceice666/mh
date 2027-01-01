@@ -107,7 +107,7 @@ pub struct WorkSummary {
 }
 
 /// One row of what the view shows, when the work of finished turns can be folded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LayoutItem {
     /// The entry at this place in `Transcript::entries`.
     Entry(usize),
