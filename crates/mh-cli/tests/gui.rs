@@ -80,6 +80,34 @@ fn a_conversation_on_the_desktop() {
 }
 
 #[test]
+fn quitting_saves_the_last_draft_without_waiting_for_task_timeouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut test = Test::new(Screen::new());
+    let (runtime, plugins) = test.profile(dir.path(), "desktop", &FakeLlm::default());
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.click("New conversation");
+    test.screen.click("Message");
+    test.screen.write("not sent yet");
+    test.screen.press("secondary-q");
+    test.screen
+        .until("quit", |_| test.closed.try_recv().is_ok());
+
+    let elapsed = test.wait(async move {
+        let start = std::time::Instant::now();
+        mh_cli::stop(&runtime).await;
+        start.elapsed()
+    });
+    assert_eq!(test.screen.windows(), 0);
+    let path = dir.path().join("mh/state/native-window.json");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(state["chat.drafts"][""], "not sent yet");
+    assert!(
+        elapsed < mh_core::Limits::default().task_grace,
+        "quit took {elapsed:?}"
+    );
+}
+
+#[test]
 fn the_window_keeps_its_layout() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("mh/state/window.json");

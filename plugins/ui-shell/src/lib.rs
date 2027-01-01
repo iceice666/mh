@@ -202,10 +202,17 @@ impl Shared {
 }
 
 /// Writes the state a moment after it changed, so that a drag is one write.
-async fn keep_state(shared: Arc<Shared>) {
+async fn keep_state(ctx: Context, shared: Arc<Shared>) {
+    let stop = ctx.cancel_token();
     loop {
-        shared.dirty.notified().await;
-        tokio::time::sleep(WRITE_AFTER).await;
+        let wait = async {
+            shared.dirty.notified().await;
+            tokio::time::sleep(WRITE_AFTER).await;
+        };
+        if stop.run_until_cancelled(wait).await.is_none() {
+            return;
+        }
+        // Finish an in-flight write before the final save uses the same file.
         let writer = shared.clone();
         let _ = tokio::task::spawn_blocking(move || writer.write_state()).await;
     }
@@ -273,7 +280,7 @@ impl Plugin for UiShellPlugin {
                 let _ = tokio::task::spawn_blocking(move || shared.write_state()).await;
             }
         })?;
-        ctx.spawn(keep_state(shared.clone()))?;
+        ctx.spawn(keep_state(ctx.clone(), shared.clone()))?;
         // `rpc-client` waits for this handler before it connects to another server. So
         // nothing of the new server arrives while the state is the one of before.
         let moved = shared.clone();

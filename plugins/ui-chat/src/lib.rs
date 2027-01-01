@@ -43,7 +43,12 @@ impl Plugin for UiChat {
         let shell = ctx.require::<dyn UiShell>()?;
         let views = ctx.require::<dyn ViewHost>()?;
         let choices = Choices::load(shell.clone());
-        ctx.spawn(choices.clone().follow())?;
+        // The shell owns the model channel and outlives this plugin.
+        let stop = ctx.cancel_token();
+        let follow = choices.clone().follow();
+        ctx.spawn(async move {
+            stop.run_until_cancelled(follow).await;
+        })?;
 
         // Only the client of a server gets an answer.
         let (answer, mut answers) = mpsc::unbounded_channel();
