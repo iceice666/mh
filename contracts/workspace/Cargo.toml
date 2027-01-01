@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 contract-session.workspace = true
 futures-util.workspace = true
 serde.workspace = true

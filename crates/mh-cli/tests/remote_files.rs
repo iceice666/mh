@@ -175,6 +175,43 @@ impl Far {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pictures_come_from_the_workspace_of_the_server() {
+    use contract_workspace::MAX_IMAGE;
+    use std::os::unix::fs::symlink;
+
+    let far = far(&["agent.service", "workspace.service"]).await;
+    let session = far.session().await;
+    let read = |name: &str| far.files.read_image(session.clone(), name.into());
+    let gif = include_bytes!("../../../probes/image-input/assets/two.gif");
+    std::fs::write(far.work.join("shift.gif"), gif).unwrap();
+    let image = read("shift.gif").await.unwrap();
+    assert_eq!(image.media_type(), Some("image/gif"));
+    assert_eq!(image.0, gif);
+
+    far.write("not.png", "not an image");
+    assert!(matches!(
+        read("not.png").await,
+        Err(WorkspaceError::Invalid(_))
+    ));
+    let file = std::fs::File::options()
+        .write(true)
+        .open(far.work.join("shift.gif"))
+        .unwrap();
+    file.set_len(MAX_IMAGE as u64 + 1).unwrap();
+    assert!(matches!(
+        read("shift.gif").await,
+        Err(WorkspaceError::Invalid(_))
+    ));
+
+    std::fs::write(far.work.join("../outside.gif"), gif).unwrap();
+    symlink("../outside.gif", far.work.join("link.gif")).unwrap();
+    for name in ["../outside.gif", "link.gif"] {
+        assert!(matches!(read(name).await, Err(WorkspaceError::Denied(_))));
+    }
+    far.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_files_of_a_server() {
     let far = far(&["agent.service", "workspace.service"]).await;
     let session = far.session().await;

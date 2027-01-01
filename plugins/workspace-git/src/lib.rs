@@ -20,9 +20,9 @@ use contract_agent::{SessionEvent, TurnEnd};
 use contract_session::{RequestKey, Seq, SessionId, SessionStore, TurnId};
 use contract_tools::{APPROVAL_PRIORITY, ToolBefore};
 use contract_workspace::{
-    Branch, Change, ChangeKind, ChangeStream, CommitId, FileDiff, FileText, Listing, MAX_FOUND,
-    RepoStatus, RestorePoint, Result, Revert, Scope, SnapshotId, WorkspaceError, WorkspaceService,
-    Worktree,
+    Branch, Change, ChangeKind, ChangeStream, CommitId, FileDiff, FileImage, FileText, Listing,
+    MAX_FOUND, RepoStatus, RestorePoint, Result, Revert, Scope, SnapshotId, WorkspaceError,
+    WorkspaceService, Worktree,
 };
 use fs_confine::{Access, Confine};
 use mh_core::{Context, HandlerOpts, Intercept, Manifest, Plugin, async_trait};
@@ -567,6 +567,13 @@ impl WorkspaceService for Service {
         let path = files::relative(&path)?.to_string();
         let confine = self.confine.clone();
         blocking(move || files::read(&confine, &cwd, &path)).await
+    }
+
+    async fn read_image(&self, session: SessionId, path: PathBuf) -> Result<FileImage> {
+        let cwd = self.cwd(&session).await?;
+        let path = files::relative(&path)?.to_string();
+        let confine = self.confine.clone();
+        blocking(move || files::read_image(&confine, &cwd, &path)).await
     }
 
     async fn find(&self, session: SessionId, query: String, limit: u32) -> Result<Vec<PathBuf>> {

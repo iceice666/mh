@@ -60,6 +60,7 @@ toml = "1.2.3"
 toml_edit = "0.25"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 
 contract-agent = { path = "contracts/agent" }

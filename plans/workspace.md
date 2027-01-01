@@ -16,6 +16,7 @@ pub trait WorkspaceService: Send + Sync {
     // 檔案。路徑都相對於 session 的 cwd。
     async fn list(&self, session: SessionId, dir: PathBuf) -> Result<Vec<Entry>>;
     async fn read(&self, session: SessionId, path: PathBuf) -> Result<FileText>;
+    async fn read_image(&self, session: SessionId, path: PathBuf) -> Result<FileImage>;
     /// 用名稱的片段找檔案，給輸入框的 `@` 用。
     async fn find(&self, session: SessionId, query: String, limit: u32)
         -> Result<Vec<PathBuf>>;
@@ -67,6 +68,7 @@ pub enum Revert {
 
 - `list` 一次最多 2000 個項目（建議值）。被 `.gitignore` 排除的照樣列出，另外標明，讓 UI 能畫成灰色。
 - `read` 只回傳文字，最多 1 MB（建議值），超過就截斷並標明。不是 UTF-8 的檔案只回傳種類和大小。
+- 聊天視窗用 `read_image` 讀 Markdown 裡的圖片。依檔頭辨識 PNG、JPEG、GIF 和 WebP，超過 8 MiB 就拒絕，不截斷。只有走 RPC 時才轉成 base64。
 - `find` 照 `.gitignore` 略過，最多 50 個結果（建議值）。
 - `watch` 的訊號不帶內容，也沒有 `seq`。Client 收到後重新要它正在看的東西；重新訂閱之後也自己重新要一次。變動之後等 300 毫秒才送（建議值），所以一次存很多檔案只會有一個訊號。
 

@@ -1423,6 +1423,7 @@ name = "contract-workspace"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "contract-session",
  "futures-util",
  "serde",
@@ -8971,6 +8972,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "ui-native-api",
+ "url",
  "uuid",
 ]
 

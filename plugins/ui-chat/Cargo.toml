@@ -24,6 +24,7 @@ contract-llm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
+url.workspace = true
 uuid.workspace = true
 contract-tools = { workspace = true, optional = true }
 

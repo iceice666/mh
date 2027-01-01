@@ -5,7 +5,8 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use contract_workspace::{
-    Entry, EntryKind, FileText, Listing, MAX_ENTRIES, MAX_READ, WorkspaceError,
+    Entry, EntryKind, FileImage, FileText, Listing, MAX_ENTRIES, MAX_IMAGE, MAX_READ,
+    WorkspaceError,
 };
 use fs_confine::{Access, Confine};
 use rustix::fs::{Dir, FileType};
@@ -15,6 +16,7 @@ pub fn error(error: io::Error) -> WorkspaceError {
         io::ErrorKind::PermissionDenied => WorkspaceError::Denied(error.to_string()),
         io::ErrorKind::NotFound => WorkspaceError::NotFound("file".to_string()),
         io::ErrorKind::NotADirectory => WorkspaceError::Invalid("not a directory".to_string()),
+        io::ErrorKind::InvalidData => WorkspaceError::Invalid(error.to_string()),
         _ => WorkspaceError::Internal(error.to_string()),
     }
 }
@@ -90,6 +92,27 @@ pub fn read(confine: &Confine, cwd: &Path, path: &str) -> io::Result<FileText> {
         Some(text) => FileText::Text { text, size, is_cut },
         None => FileText::Binary { size },
     })
+}
+
+pub fn read_image(confine: &Confine, cwd: &Path, path: &str) -> io::Result<FileImage> {
+    let file = confine.open(cwd, path, Access::Read)?;
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "image too large");
+    if file.metadata()?.len() > MAX_IMAGE as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_IMAGE {
+        return Err(too_large());
+    }
+    let image = FileImage(bytes);
+    if image.media_type().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a supported image",
+        ));
+    }
+    Ok(image)
 }
 
 /// The paths that have every word of `query` in them, the best first: a match in the

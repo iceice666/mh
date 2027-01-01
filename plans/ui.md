@@ -170,7 +170,8 @@ pub enum DataContribution {
   - 目錄不能用時，打好的訊息還在，改掉目錄再送一次就好。
 - 已經開始的 session 顯示它的工作目錄，不能改。
 - 核准請求顯示整份參數，按鈕是 Approve 和 Reject。
-- 回覆用 markdown 顯示。mh 沒有給 gpui HTTP client，所以回覆裡的遠端圖片不會被下載。這是故意的：模型可以把對話的內容放進圖片的網址。
+- 回覆和計畫用 Markdown 顯示。圖片可以內嵌（`data:`），也可以指向 session 工作目錄內的檔案。相對路徑、絕對路徑和 `file:` 網址都由[工作區](workspace.md#workspaceservice)讀取；遠端 session 讀的是 agent 那台機器上的檔案。載入失敗時顯示替代文字。
+- 不下載網路圖片，也不給 gpui HTTP client，因為模型可以把對話的內容放進圖片的網址。
 
 第一版只用到 `workspace.tabs`、`sidebar.left`、`statusbar` 三個 slot。其餘三個有定義，但沒有插件往裡面放東西。終端機和檔案樹的插件不在第一版，本機和遠端都一樣；它們排在步驟 7。
 

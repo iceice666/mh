@@ -135,7 +135,7 @@ pub mod workspace {
     use std::path::PathBuf;
 
     use contract_workspace::{
-        Branch, Change, CommitId, FileDiff, FileText, Listing, RepoStatus, RequestKey,
+        Branch, Change, CommitId, FileDiff, FileImage, FileText, Listing, RepoStatus, RequestKey,
         RestorePoint, Revert, Scope, SessionId, SnapshotId, WORKSPACE_SERVICE, WorkspaceError,
         WorkspaceService, Worktree,
     };
@@ -143,6 +143,7 @@ pub mod workspace {
     crate::remote_service! { WORKSPACE_SERVICE, WorkspaceService, WorkspaceError;
         call "workspace.service.list" List => list(session: SessionId, dir: PathBuf) -> Listing;
         call "workspace.service.read" Read => read(session: SessionId, path: PathBuf) -> FileText;
+        call "workspace.service.read_image" ReadImage => read_image(session: SessionId, path: PathBuf) -> FileImage;
         call "workspace.service.find" Find => find(session: SessionId, query: String, limit: u32) -> Vec<PathBuf>;
         call "workspace.service.status" Status => status(session: SessionId) -> Option<RepoStatus>;
         call "workspace.service.changes" Changes => changes(session: SessionId, scope: Scope) -> Vec<Change>;

@@ -1,4 +1,4 @@
-//! Pictures in the window: the user pastes one, and the model gets it.
+//! Pictures in the window: the user pastes one, or the model shows one in Markdown.
 
 mod common;
 #[path = "common/window.rs"]
@@ -31,6 +31,43 @@ fn models() -> Vec<ModelInfo> {
         model("fake/default", &["image/png", "image/jpeg"]),
         model("fake/blind", &[]),
     ]
+}
+
+#[test]
+fn a_reply_shows_images_from_the_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let target = cwd.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let png = include_bytes!("../../../probes/image-input/assets/two.png");
+    let gif = include_bytes!("../../../probes/image-input/assets/two.gif");
+    std::fs::write(target.join("new gear.png"), png).unwrap();
+    std::fs::write(target.join("shift.gif"), gif).unwrap();
+    let reply = format!(
+        "![新版排檔](target/new%20gear.png)\n\n![換檔動畫概念]({}/shift.gif)",
+        target.display()
+    );
+    let mut test = Test::new(Screen::new());
+    let llm = FakeLlm::default();
+    llm.push([Step::Reply(vec![text(&reply)])]);
+    let (runtime, plugins) = test.plugins(&cwd, "desktop", &llm);
+    let runtime = test.wait(launch(runtime, plugins)).unwrap();
+    test.screen.shows("New session");
+    test.screen.resize(1300., 1000.);
+    test.screen.write("Show me the pictures");
+    test.screen.press("enter");
+    test.screen.shows(&format!("Answer: {reply}"));
+    // The label alone also matches two broken-image icons. The two 128px
+    // pictures must actually push the footer down below the prompt.
+    test.screen.until("both images in the reply", |screen| {
+        if !screen.can_click("Copy the reply") || !screen.can_click("Copy the message") {
+            return false;
+        }
+        let top = screen.center("Copy the message").1;
+        let bottom = screen.center("Copy the reply").1;
+        bottom - top > 300.
+    });
+    test.wait(async move { runtime.shutdown().await });
 }
 
 #[test]

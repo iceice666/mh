@@ -1,11 +1,13 @@
 //! The files and the git repository of a session, for the panels of the window.
 //!
-//! The specification is `plans/workspace.md`. The model cannot call this contract: the
-//! user presses the buttons, so nothing here goes through an approval.
+//! The specification is `plans/workspace.md`. Only the user requests changes, so
+//! they need no further approval. Paths in Markdown images come from the model.
 
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 pub use contract_session::{RequestKey, SessionId, TurnId};
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,8 @@ pub const WORKSPACE_SERVICE: &str = "workspace.service";
 pub const MAX_ENTRIES: usize = 2000;
 /// The most bytes of a file that `read` returns.
 pub const MAX_READ: usize = 1024 * 1024;
+/// A whole picture, still below the RPC message limit after base64 encoding.
+pub const MAX_IMAGE: usize = 8 * 1024 * 1024;
 /// The most paths that `find` returns, whatever the caller asks for.
 pub const MAX_FOUND: u32 = 50;
 /// A diff with more lines than this has only a summary.
@@ -60,6 +64,44 @@ pub enum FileText {
     },
     /// Not UTF-8.
     Binary { size: u64 },
+}
+
+/// An image file for the window. Only the wire format needs base64.
+pub struct FileImage(pub Vec<u8>);
+
+impl FileImage {
+    /// Check the contents, not the extension supplied by the model.
+    pub fn media_type(&self) -> Option<&'static str> {
+        let bytes = &self.0;
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some("image/png")
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            Some("image/jpeg")
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some("image/gif")
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            Some("image/webp")
+        } else {
+            None
+        }
+    }
+}
+
+impl Serialize for FileImage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for FileImage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = String::deserialize(deserializer)?;
+        let bytes = STANDARD.decode(data).map_err(serde::de::Error::custom)?;
+        if bytes.len() > MAX_IMAGE {
+            return Err(serde::de::Error::custom("image too large"));
+        }
+        Ok(Self(bytes))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +303,8 @@ pub trait WorkspaceService: Send + Sync {
     // Files. The paths are relative to the working directory of the session.
     async fn list(&self, session: SessionId, dir: PathBuf) -> Result<Listing>;
     async fn read(&self, session: SessionId, path: PathBuf) -> Result<FileText>;
+    /// A PNG, JPEG, GIF or WebP file of at most [`MAX_IMAGE`] bytes. Never truncated.
+    async fn read_image(&self, session: SessionId, path: PathBuf) -> Result<FileImage>;
     /// The files whose path has `query` in it, the best first. Files that `.gitignore`
     /// leaves out are not found.
     async fn find(&self, session: SessionId, query: String, limit: u32) -> Result<Vec<PathBuf>>;

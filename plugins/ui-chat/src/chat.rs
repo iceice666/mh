@@ -1,4 +1,5 @@
 mod effort;
+mod images;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1097,6 +1098,7 @@ impl Chat {
         match event {
             RowEvent::Show(session) => self.shell.show_session(Some(session.clone())),
             RowEvent::Review => self.shell.reveal(REVIEW),
+            RowEvent::Image(uri) => self.load_image(row, uri.clone(), cx),
             RowEvent::Job(id) => self.shell.show_job(id.clone()),
             RowEvent::Fork(seq) => self.fork(*seq, cx),
             RowEvent::AskRestore(turn) => {

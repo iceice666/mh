@@ -1,5 +1,7 @@
 //! One entry of the conversation, as the user sees it.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contract_agent::{
@@ -10,9 +12,9 @@ use contract_llm::SearchStatus;
 use contract_workspace::SnapshotId;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
-    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, Role, SharedString, Stateful, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, Subscription, Task, Window, div,
+    FocusHandle, FontWeight, ImageCacheError, ImageSource, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, RenderImage, Role, SharedString, SharedUri, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
@@ -55,6 +57,8 @@ pub enum RowEvent {
     Job(String),
     /// The user opened or closed the work of a finished turn.
     WorkToggled,
+    /// A Markdown image is visible for the first time.
+    Image(SharedUri),
     /// The row has another height now.
     Resized,
 }
@@ -67,6 +71,8 @@ pub struct Changed {
     pub removed: usize,
 }
 
+type LoadedImage = Result<Arc<RenderImage>, ImageCacheError>;
+
 /// One entry of the conversation. It is an entity of its own, so that new text draws
 /// only this one again.
 pub struct Row {
@@ -77,6 +83,8 @@ pub struct Row {
     place: Option<SharedString>,
     /// The parsed text of the model.
     markdown: Option<Entity<TextViewState>>,
+    /// Shared by measurement and painting, including during streaming. None while loading.
+    images: HashMap<SharedUri, Option<LoadedImage>>,
     /// The lines of the change that the call makes.
     diff: Vec<(Sign, SharedString)>,
     /// Shows what a short row leaves out. `None` until the user has decided.
@@ -230,6 +238,7 @@ impl Row {
             label: (Role::Note, SharedString::default()),
             place,
             markdown: None,
+            images: HashMap::new(),
             diff: Vec::new(),
             is_open: None,
             answered: None,
@@ -580,6 +589,46 @@ impl Row {
             .into_any_element()
     }
 
+    /// The first layout requests the file. Further layouts and animation frames
+    /// reuse it until this row leaves the conversation.
+    fn image(&mut self, uri: &SharedUri, cx: &mut Context<Self>) -> Option<LoadedImage> {
+        if let Some(image) = self.images.get(uri) {
+            return image.clone();
+        }
+        self.images.insert(uri.clone(), None);
+        cx.emit(RowEvent::Image(uri.clone()));
+        None
+    }
+
+    fn markdown(&self, size: f32, cx: &Context<Self>) -> Option<TextView> {
+        let row = cx.weak_entity();
+        let text = TextView::new(self.markdown.as_ref()?)
+            .selectable(true)
+            .text_size(u(size))
+            .inline_code_style(inline_code(cx))
+            .image_source(move |uri| {
+                // Only inline data belongs to the document itself. Never let GPUI
+                // fetch a model-provided URL or open a file on the client.
+                if uri
+                    .split_once(':')
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("data"))
+                {
+                    return uri.clone().into();
+                }
+                let (row, uri) = (row.clone(), uri.clone());
+                ImageSource::from(move |_: &mut Window, cx: &mut App| {
+                    row.upgrade()?.update(cx, |row, cx| row.image(&uri, cx))
+                })
+            });
+        Some(text)
+    }
+
+    pub fn set_image(&mut self, uri: SharedUri, image: LoadedImage, cx: &mut Context<Self>) {
+        self.images.insert(uri, Some(image));
+        cx.emit(RowEvent::Resized);
+        cx.notify();
+    }
+
     /// A plan that the agent wants to follow, and what the user says to it.
     fn proposal(
         &mut self,
@@ -605,10 +654,7 @@ impl Row {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             );
-        let plan = self.markdown.as_ref().map(|plan| {
-            let text = TextView::new(plan).selectable(true).text_size(u(13.));
-            text.inline_code_style(inline_code(cx))
-        });
+        let plan = self.markdown(13., cx);
         if let Some(reply) = reply {
             return activity()
                 .p(u(12.))
@@ -1691,13 +1737,7 @@ impl Row {
         let c = colors(cx);
         Some(match entry {
             Entry::User(text) => self.message(text, cx),
-            Entry::Assistant(_) => {
-                let text = TextView::new(self.markdown.as_ref()?);
-                text.selectable(true)
-                    .text_size(u(15.))
-                    .inline_code_style(inline_code(cx))
-                    .into_any_element()
-            }
+            Entry::Assistant(_) => self.markdown(15., cx)?.into_any_element(),
             Entry::Thought { text, seconds } => self.thought(text, *seconds, cx),
             Entry::WebSearch { status, query } => self.web_search(*status, query.as_deref(), cx),
             Entry::Tool(tool) => self.tool(tool, window, cx),
