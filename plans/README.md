@@ -16,6 +16,8 @@ mh 是一個用插件組出 agent harness 的 Rust runtime。Coding agent、原�
 | --- | --- |
 | [milestones.md](milestones.md) | 開工前的實驗和結果、八個步驟和完成條件；實作進度記在這裡 |
 | [execution.md](execution.md) | 增強 agent 執行能力的提案、交付順序和驗收條件 |
+| [auto-mode.md](auto-mode.md) | 自動審查研究與提案：授權依據、單次裁決、沙箱如何影響判斷 |
+| [capos-integration.md](capos-integration.md) | capOS 整合提案：可選的 shell 執行後端、能力上限、變更審閱與驗收 |
 | [decisions.md](decisions.md) | 每個決策的選擇和狀態、還沒確認的建議值 |
 | [architecture.md](architecture.md) | Process 之間的關係、Repository 結構、依賴規則 |
 | [runtime-core.md](runtime-core.md) | `mh-core`：Plugin、primitive、生命週期、事件 |
